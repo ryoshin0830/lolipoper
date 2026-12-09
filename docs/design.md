@@ -1,0 +1,120 @@
+# lolipoper design
+
+lolipoper is an unofficial launcher made by a user of Lolipop! AI Gateway.
+It lets you pick a gateway API key, then starts [herdr](https://github.com/herdrdev/herdr)
+(a terminal workspace manager). Inside that herdr session, typing `claude`, `codex`
+or `pi` runs the CLI through the gateway.
+
+## Goals
+
+- `npx lolipoper` or `curl ... | sh`, then run `lolipoper`.
+- Every start shows an explanation screen and a key picker (full-screen TUI).
+- Inside the herdr session, `claude` / `codex` / `pi` use the gateway with no extra setup.
+- **Nothing outside lolipoper changes.** Using `claude`, `codex`, `pi` or herdr outside
+  lolipoper behaves exactly as before.
+
+## Non-goals
+
+- Forking or patching herdr.
+- Installing Claude Code, Codex or pi. If one is missing, lolipoper shows how to install it.
+- Windows native. Other gateways. Telemetry.
+
+## herdr
+
+- Not forked. lolipoper downloads the official release binary from
+  `https://github.com/herdrdev/herdr/releases`, checks its SHA-256 digest against a value
+  pinned in the source, and stores it in lolipoper's own directory.
+- The version is pinned (currently `0.9.5`). Updating it is a pull request that changes the
+  version and digests.
+- herdr starts as `herdr --session lolipoper` with `HERDR_CONFIG_PATH` pointing at
+  lolipoper's own `config.toml`:
+  - `[terminal] default_shell` = lolipoper's shell wrapper.
+  - `[update] version_check = false` (the version is pinned).
+- The shell wrapper starts the user's own shell as a login shell and puts a directory of
+  per-CLI shims first in `PATH`. Because login/rc files often prepend to `PATH`, the
+  wrapper re-applies the shim directory after the user's rc files run (zsh via `ZDOTDIR`,
+  bash via `--rcfile`, fish via `--init-command`). The user's rc files are only sourced,
+  never edited.
+
+## Shims
+
+Each shim is a tiny script that calls `lolipoper shim <cli> "$@"`. The shim reads the
+selected key from the key store right before starting the real CLI, and passes it only to
+that process. The key is never exported into pane environments.
+
+### Claude Code
+
+- `ANTHROPIC_BASE_URL=https://ai-gateway.lolipop.jp`
+- `ANTHROPIC_AUTH_TOKEN=<key>`
+- `ANTHROPIC_API_KEY` is removed from the child environment. The gateway rejects requests
+  that carry more than one auth header, so `apiKeyHelper` (which sends two) is not used.
+- Model: `ANTHROPIC_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL` (see Models).
+
+### Codex CLI
+
+Configured only with `-c` overrides on the command line; `~/.codex` is not written and
+`codex login` is not used:
+
+- `model_provider="lolipop"`
+- `model_providers.lolipop` = `{ name, base_url = "https://ai-gateway.lolipop.jp/v1",
+  wire_api = "responses", auth = { command = <lolipoper>, args = ["token"] } }`
+
+`auth.command` prints the key on stdout when Codex asks for it, so the key is not in any
+environment variable.
+
+### pi
+
+pi reads its config from an agent directory, which can be moved with
+`PI_CODING_AGENT_DIR`. The shim points it at lolipoper's own directory, which holds a
+`models.json` generated from `GET /v1/models`. `~/.pi` is not read or written, so model
+changes made inside lolipoper (which pi saves to `settings.json`) stay inside lolipoper.
+The provider's `apiKey` uses pi's `!command` form to call `lolipoper token`.
+
+## Gateway API
+
+Base URL is fixed to `https://ai-gateway.lolipop.jp`.
+
+- `GET /v1/key` — same shape as OpenRouter's `/api/v1/key`; amounts are in JPY.
+  `data` has `label`, `limit`, `limit_remaining`, `limit_reset`, `include_byok_in_limit`,
+  `budgets`, `effective_budget`, `usage`, `expires_at`.
+- `GET /v1/models` — `{ object: "list", data: [{ id, object, created, owned_by,
+  output_modality, byokRequired, zdr }] }`. The first entry is `auto`.
+
+## Models
+
+At launch lolipoper calls `GET /v1/models`. For each CLI, if the CLI's own default model
+is in the list it is used as is; otherwise the closest one is chosen (`claude-*` for
+Claude Code, `gpt-*` for Codex). Users switch models with each CLI's `/model`.
+
+## Key storage
+
+- macOS: Keychain via the `security` command. When saving, `-w` is the last argument and
+  the value is written to stdin, so it never appears in `argv`.
+- Linux / WSL2: a file under `~/.config/lolipoper/` with mode `0600`.
+- No extra keyring dependency.
+
+The non-secret list (key id, label) and the last used key live in
+`~/.config/lolipoper/state.json`.
+
+## TUI
+
+Full-screen, built with ratatui. Japanese when `LANG` starts with `ja`, English otherwise.
+
+1. Explanation (every start): what lolipoper does, what happens on start, where keys are
+   stored, and that it is unofficial.
+2. Key picker: saved keys with label, usage / limit and expiry. The cursor starts on the
+   last used key. `Enter` launches, keys to add and delete.
+3. Add key: paste the key. lolipoper calls `GET /v1/key`; on success the returned
+   `data.label` becomes the key's name. On failure nothing is saved.
+
+## Distribution
+
+- Rust + ratatui.
+- [dist](https://github.com/axodotdev/cargo-dist) builds an npm package (`lolipoper`) and a
+  shell installer for macOS arm64/x64 and Linux arm64/x64.
+- release-please opens a release PR; merging it tags a release and CI runs dist to publish
+  the GitHub Release and the npm package (npm Trusted Publishing, no npm token).
+
+## License
+
+MIT.
