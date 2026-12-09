@@ -1,0 +1,29 @@
+# Opens the release PR. Merging it creates a draft release and its tag, then
+# starts release.yml (dist), which uploads the artifacts and publishes the release.
+# A tag pushed with GITHUB_TOKEN does not start other workflows, but
+# workflow_dispatch does, so release.yml is started explicitly.
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  release-please:
+    # Inert until the maintainer sets the repository variable RELEASE_ENABLED=true.
+    if: vars.RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v5
+        id: rp
+      - if: steps.rp.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rp.outputs.tag_name }}
+        run: gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"

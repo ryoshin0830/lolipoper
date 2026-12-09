@@ -1,0 +1,30 @@
+# Called by release.yml (dist custom publish job).
+name: Publish to npm
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  npm:
+    # Inert until npm Trusted Publishing is set up and NPM_PUBLISH_ENABLED=true.
+    if: vars.NPM_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Fetch npm package from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ inputs.plan }}
+        run: |
+          tag=$(echo "$PLAN" | jq -r '.announcement_tag')
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p '*-npm-package.tar.gz'
+      # Trusted Publishing: npm exchanges the OIDC token, so no NPM_TOKEN is stored.
+      - run: npm install -g npm@latest
+      - run: npm publish --access public ./*-npm-package.tar.gz

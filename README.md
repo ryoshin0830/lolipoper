@@ -20,6 +20,8 @@ or
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ryoshin0830/lolipoper/releases/latest/download/lolipoper-installer.sh | sh
 ```
 
+The installer puts `lolipoper` in `~/.local/bin` and adds it to `PATH` in your shell profile. Set `LOLIPOPER_NO_MODIFY_PATH=1` to skip that.
+
 Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 
 ## What it changes, and what it does not

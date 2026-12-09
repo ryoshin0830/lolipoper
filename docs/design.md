@@ -135,8 +135,17 @@ Full-screen, built with ratatui. Japanese when `LANG` starts with `ja`, English 
 - Rust + ratatui.
 - [dist](https://github.com/axodotdev/cargo-dist) builds an npm package (`lolipoper`) and a
   shell installer for macOS arm64/x64 and Linux arm64/x64.
-- release-please opens a release PR; merging it tags a release and CI runs dist to publish
-  the GitHub Release and the npm package (npm Trusted Publishing, no npm token).
+- release-please opens a release PR. Merging it creates a **draft** GitHub Release and its
+  tag (`force-tag-creation`), then starts `release.yml` with `workflow_dispatch` (a tag
+  pushed with `GITHUB_TOKEN` does not start other workflows; `workflow_dispatch` does).
+- dist (`dispatch-releases = true`, `create-release = false`) builds the artifacts, uploads
+  them to that draft and publishes it, then runs `publish-npm.yml`, which publishes the
+  npm package with npm Trusted Publishing (OIDC, no npm token stored).
+- Both steps are off until the maintainer turns them on with repository variables:
+  `RELEASE_ENABLED=true` (release-please) and `NPM_PUBLISH_ENABLED=true` (npm, after
+  Trusted Publishing is configured for the package on npmjs.com).
+- The shell installer puts `lolipoper` in `~/.local/bin` and, like other dist installers,
+  adds that directory to `PATH` in shell profiles unless `LOLIPOPER_NO_MODIFY_PATH=1`.
 
 ## License
 

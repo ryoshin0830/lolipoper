@@ -2,11 +2,15 @@
 name = "lolipoper"
 version = "0.1.0"
 edition = "2024"
-description = "Unofficial launcher by a Lolipop! AI Gateway user: run Claude Code, Codex and pi through the gateway inside herdr"
+description = "ロリポップ！AIゲートウェイの利用者による非公式ツール / Unofficial tool by a Lolipop! AI Gateway user: run Claude Code, Codex and pi through the gateway inside herdr"
 license = "MIT"
 repository = "https://github.com/ryoshin0830/lolipoper"
 readme = "README.md"
 publish = false
+
+[package.metadata.dist]
+# `publish = false` keeps it off crates.io; dist still releases the binary.
+dist = true
 
 [dependencies]
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
@@ -15,3 +19,8 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 ureq = { version = "3.6.0", features = ["json"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
