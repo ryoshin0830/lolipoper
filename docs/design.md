@@ -88,8 +88,10 @@ Claude Code, `gpt-*` for Codex). Users switch models with each CLI's `/model`.
 
 ## Key storage
 
-- macOS: Keychain via the `security` command. When saving, `-w` is the last argument and
-  the value is written to stdin, so it never appears in `argv`.
+- macOS: Keychain via the `security` command. When saving, the `add-generic-password`
+  command (with the value hex-encoded via `-X`) is written to `security -i` on stdin, so
+  the value never appears in any `argv`. (`-w` as the last argument was rejected: when a
+  terminal exists, `security` reads that prompt from `/dev/tty` instead of stdin and hangs.)
 - Linux / WSL2: a file under `~/.config/lolipoper/` with mode `0600`.
 - No extra keyring dependency.
 
