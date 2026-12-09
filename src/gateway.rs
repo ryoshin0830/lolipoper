@@ -6,6 +6,16 @@ use std::time::Duration;
 
 pub const BASE_URL: &str = "https://ai-gateway.lolipop.jp";
 
+/// The gateway. Release builds always use `BASE_URL`; debug builds accept
+/// `LOLIPOPER_DEBUG_BASE_URL` so a local mock can stand in for manual checks.
+pub fn base_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(u) = std::env::var("LOLIPOPER_DEBUG_BASE_URL") {
+        return u;
+    }
+    BASE_URL.to_string()
+}
+
 /// `data` of `GET /v1/key` (OpenRouter's `/api/v1/key` shape; amounts in JPY).
 /// Only the fields lolipoper shows are kept.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -13,7 +23,6 @@ pub struct KeyInfo {
     #[serde(default)]
     pub label: String,
     pub limit: Option<f64>,
-    pub limit_remaining: Option<f64>,
     pub usage: Option<f64>,
     pub expires_at: Option<String>,
 }
@@ -89,7 +98,7 @@ pub mod mock {
                         auth.push(v.trim().to_string());
                     }
                 }
-                tx.send(auth.join(",")).unwrap();
+                let _ = tx.send(auth.join(","));
                 write!(
                     s,
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -119,7 +128,6 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), "Bearer test-key");
         assert_eq!(k.label, "dev");
         assert_eq!(k.limit, Some(1000.0));
-        assert_eq!(k.limit_remaining, Some(750.5));
         assert_eq!(k.usage, Some(249.5));
         assert_eq!(k.expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
     }

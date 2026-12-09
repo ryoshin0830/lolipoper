@@ -34,6 +34,16 @@ pub struct State {
     /// Id of the key used last; also the key the shims use.
     #[serde(default)]
     pub last: Option<String>,
+    /// Models picked from `GET /v1/models` at the last launch.
+    #[serde(default)]
+    pub models: Models,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Models {
+    pub claude: Option<String>,
+    pub claude_haiku: Option<String>,
+    pub codex: Option<String>,
 }
 
 impl State {
@@ -231,6 +241,7 @@ mod tests {
                 label: "dev".into(),
             }],
             last: Some("k1".into()),
+            ..State::default()
         };
         s.save(&dir).unwrap();
         let t = State::load(&dir).unwrap();

@@ -30,6 +30,12 @@ or `pi` runs the CLI through the gateway.
   lolipoper's own `config.toml`:
   - `[terminal] default_shell` = lolipoper's shell wrapper.
   - `[update] version_check = false` (the version is pinned).
+  - `onboarding = false`: herdr's first-run setup offers to install agent integrations,
+    which write to `~/.claude`, `~/.codex` and similar, so it is skipped.
+  - herdr writes its own settings (theme and so on) back to this file, so lolipoper only
+    sets these keys and keeps the rest.
+- `HERDR_*` variables are removed before starting herdr, so running lolipoper inside
+  another herdr pane does not attach to that server.
 - The shell wrapper starts the user's own shell as a login shell and puts a directory of
   per-CLI shims first in `PATH`. Because login/rc files often prepend to `PATH`, the
   wrapper re-applies the shim directory after the user's rc files run (zsh via `ZDOTDIR`,
@@ -38,9 +44,13 @@ or `pi` runs the CLI through the gateway.
 
 ## Shims
 
-Each shim is a tiny script that calls `lolipoper shim <cli> "$@"`. The shim reads the
-selected key from the key store right before starting the real CLI, and passes it only to
-that process. The key is never exported into pane environments.
+Each shim is a tiny script that calls `lolipoper shim <cli> "$@"`. The shim finds the real
+CLI on `PATH` (skipping the shim directory), reads the selected key right before starting
+it, and passes it only to that process. The key is never exported into pane environments.
+If the CLI is not installed, the shim prints the official install command and exits.
+
+lolipoper copies its own binary to `~/.config/lolipoper/bin/` on every start, so shims keep
+working after an `npx` cache is cleaned.
 
 ### Claude Code
 
@@ -61,6 +71,7 @@ Configured only with `-c` overrides on the command line; `~/.codex` is not writt
 
 `auth.command` prints the key on stdout when Codex asks for it, so the key is not in any
 environment variable.
+- Model: `-c model="<id>"` (see Models).
 
 ### pi
 
@@ -68,11 +79,15 @@ pi reads its config from an agent directory, which can be moved with
 `PI_CODING_AGENT_DIR`. The shim points it at lolipoper's own directory, which holds a
 `models.json` generated from `GET /v1/models`. `~/.pi` is not read or written, so model
 changes made inside lolipoper (which pi saves to `settings.json`) stay inside lolipoper.
-The provider's `apiKey` uses pi's `!command` form to call `lolipoper token`.
+The provider (`lolipop`, `openai-completions` API) uses pi's `!command` form for
+`apiKey` to call `lolipoper token`. pi has no default model of its own here, so on the
+first start lolipoper writes `settings.json` with `auto` (or the first listed model);
+after that, choices made with `/model` are kept.
 
 ## Gateway API
 
-Base URL is fixed to `https://ai-gateway.lolipop.jp`.
+Base URL is fixed to `https://ai-gateway.lolipop.jp`. Only debug builds read
+`LOLIPOPER_DEBUG_BASE_URL`, so the whole flow can be checked against a local mock.
 
 - `GET /v1/key` — same shape as OpenRouter's `/api/v1/key`; amounts are in JPY.
   `data` has `label`, `limit`, `limit_remaining`, `limit_reset`, `include_byok_in_limit`,
@@ -83,8 +98,14 @@ Base URL is fixed to `https://ai-gateway.lolipop.jp`.
 ## Models
 
 At launch lolipoper calls `GET /v1/models`. For each CLI, if the CLI's own default model
-is in the list it is used as is; otherwise the closest one is chosen (`claude-*` for
-Claude Code, `gpt-*` for Codex). Users switch models with each CLI's `/model`.
+is in the list it is used as is; otherwise the model with the same prefix (`claude-` for
+Claude Code, `gpt-` for Codex) that shares the longest start with the default is chosen.
+Users switch models with each CLI's `/model`.
+
+The defaults are pinned in the source and updated by pull request, like herdr:
+`claude-opus-5-5` / `claude-haiku-5-5` (Claude Code's documented default) and
+`gpt-6.2-sol` (the first picker model in `codex debug models` for Codex 0.169).
+If listing models fails, the previous choice is kept.
 
 ## Key storage
 

@@ -406,7 +406,7 @@ pub fn run(dir: &Path) -> Result<Option<String>> {
         let (tx, id, dir) = (tx.clone(), k.id.clone(), dir.to_path_buf());
         std::thread::spawn(move || {
             let r = store::get_secret(&dir, &id)
-                .and_then(|s| gateway::key_info(gateway::BASE_URL, &s))
+                .and_then(|s| gateway::key_info(&gateway::base_url(), &s))
                 .map_err(|e| e.to_string());
             let _ = tx.send((id, r));
         });
@@ -442,7 +442,7 @@ pub fn run(dir: &Path) -> Result<Option<String>> {
                 Effect::Check(secret) => {
                     // Show "checking…" while the request blocks.
                     term.draw(|f| app.render(f))?;
-                    let r = gateway::key_info(gateway::BASE_URL, &secret)
+                    let r = gateway::key_info(&gateway::base_url(), &secret)
                         .and_then(|info| Ok((app.state.add(dir, &info.label, &secret)?, info)))
                         .map_err(|e| e.to_string());
                     app.checked(r);
@@ -477,6 +477,7 @@ mod tests {
                 })
                 .collect(),
             last: last.map(String::from),
+            ..State::default()
         }
     }
 
@@ -529,7 +530,6 @@ mod tests {
             Ok(KeyInfo {
                 label: "key0".into(),
                 limit: Some(1000.0),
-                limit_remaining: Some(750.0),
                 usage: Some(250.5),
                 expires_at: Some("2027-01-31T00:00:00Z".into()),
             }),
