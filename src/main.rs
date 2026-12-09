@@ -1,10 +1,17 @@
-#[allow(dead_code)] // wired up by the TUI (M3)
+#[allow(dead_code)] // `models` is used by the launcher (M4)
 mod gateway;
-#[allow(dead_code)]
 mod store;
+mod tui;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn main() {
-    println!("lolipoper {}", env!("CARGO_PKG_VERSION"));
+    match tui::run(&store::config_dir()) {
+        Ok(Some(id)) => println!("selected key {id}"),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("lolipoper: {e}");
+            std::process::exit(1);
+        }
+    }
 }
