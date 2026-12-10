@@ -11,6 +11,7 @@ const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 128;
 
 /// Returns true only for loopback URLs (`http(s)://127.0.0.1`, `localhost`, `[::1]`) (S-12).
+#[cfg(any(debug_assertions, test))]
 pub fn is_loopback_url(u: &str) -> bool {
     let Ok(uri) = u.parse::<ureq::http::Uri>() else {
         return false;
