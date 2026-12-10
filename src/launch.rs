@@ -1528,6 +1528,8 @@ fn shim_command(
                     toml_str(&me.to_string_lossy()),
                     toml_str(&dir.to_string_lossy()),
                 ),
+                "-c",
+                "features.apps=false",
             ]);
             if let Some(x) = active {
                 if !args_specify_model(cli_args, true) {
@@ -1896,9 +1898,11 @@ mod tests {
             .collect();
         assert_eq!(args[1], "model_provider=\"lolipop\"");
         assert!(args[3].contains("args=[\"--dir\",\"/d\",\"token\"]"));
-        assert_eq!(args[4], "--model=claude-sonnet-5-5");
-        assert_eq!(args[5], "-c");
-        assert_eq!(args[6], "web_search=\"disabled\"");
+        assert_eq!(args[4], "-c");
+        assert_eq!(args[5], "features.apps=false");
+        assert_eq!(args[6], "--model=claude-sonnet-5-5");
+        assert_eq!(args[7], "-c");
+        assert_eq!(args[8], "web_search=\"disabled\"");
 
         // Codex with non-Claude model passes raw `/v1/models` ID without disabling web_search.
         let m_oa = Models {
@@ -1918,7 +1922,9 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(oa_args[4], "--model=openai/gpt-6-sol");
+        assert_eq!(oa_args[4], "-c");
+        assert_eq!(oa_args[5], "features.apps=false");
+        assert_eq!(oa_args[6], "--model=openai/gpt-6-sol");
         assert!(!oa_args.iter().any(|a| a.contains("web_search")));
 
         let pi = shim_command(

@@ -86,10 +86,13 @@ Configured only with `-c` overrides on the command line; `~/.codex` is not writt
 - `model_provider="lolipop"`
 - `model_providers.lolipop` = `{ name, base_url = "https://ai-gateway.lolipop.jp/v1",
   wire_api = "responses", auth = { command = <lolipoper>, args = ["token"] } }`
+- `features.apps=false`: always disables ChatGPT app connectors (`mcp__codex_apps__*`),
+  which otherwise inject ~500 tools—exceeding Gemini's 512-tool limit (HTTP 400) and
+  inflating Claude input past 500k tokens.
 
 `auth.command` prints the key on stdout when Codex asks for it, so the key is not in any
 environment variable.
-- Model: passes `-m <id>` with the gateway `/v1/models` ID directly (no prefix stripping
+- Model: passes `--model=<id>` with the gateway `/v1/models` ID directly (no prefix stripping
   or punctuation rewrite). When the active model is a Claude model (`claude-*` or
   `anthropic/*`), adds `-c web_search="disabled"` so the gateway's policy does not reject
   the request.

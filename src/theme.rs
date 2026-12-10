@@ -296,8 +296,9 @@ impl Theme {
 
 /// Computes a centered sub-rect clamped cleanly inside `area`.
 pub fn centered_rect(area: Rect, max_w: u16, height: u16) -> Rect {
+    let margin_x = if area.width <= 36 { 0 } else { 2 };
     let w = max_w
-        .min(area.width.saturating_sub(2))
+        .min(area.width.saturating_sub(margin_x))
         .max(24.min(area.width));
     let h = height
         .min(area.height.saturating_sub(2))

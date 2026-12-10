@@ -1018,7 +1018,7 @@ impl PanelApp {
                 ("Esc", self.s("クリア", "clear")),
             ]
         } else if self.mode == PanelMode::ModelsPopup {
-            let enter_k = if w < 44 && !self.ja { "↵" } else { "Enter" };
+            let enter_k = if w < 44 { "↵" } else { "Enter" };
             let ref_v = if w < 44 && !self.ja {
                 "sync"
             } else {
@@ -1028,7 +1028,7 @@ impl PanelApp {
                 (enter_k, self.s("適用", "apply")),
                 ("/", self.s("検索", "search")),
                 ("r", ref_v),
-                ("Esc", self.s("閉", "close")),
+                ("Esc", self.s("閉じる", "close")),
             ]
         } else {
             let enter_k = if w < 32 && !self.ja { "↵" } else { "Enter" };
@@ -1249,7 +1249,7 @@ impl PanelApp {
                     vec![
                         ("↵", &enter_lbl),
                         ("Spc", s("切替", "tog")),
-                        ("Esc", s("閉", "skip")),
+                        ("Esc", s("中止", "skip")),
                     ]
                 } else {
                     vec![
@@ -1828,11 +1828,15 @@ mod tests {
                 },
             ],
         );
-        // M2 & R3: 34-col sidebar RestartModal MUST keep Esc visible.
+        // M2 & R3: 34-col sidebar RestartModal MUST keep full "Esc  中止" without mid-word clipping.
         let narrow_modal = render_panel(&mut app, 34, 34);
         assert!(
-            narrow_modal.contains("Esc"),
-            "narrow modal must keep Esc: {narrow_modal}"
+            narrow_modal.contains("Esc  中止"),
+            "narrow modal must show full Esc 中止: {narrow_modal}"
+        );
+        assert!(
+            !narrow_modal.contains("Esc  閉 "),
+            "narrow modal must not truncate Esc label: {narrow_modal}"
         );
 
         // Try toggling blocked item -> must stay unchecked!
