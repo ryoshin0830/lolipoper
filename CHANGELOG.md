@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/ryoshin0830/lolipoper/compare/v0.1.1...v0.2.0) (2026-12-10)
+
+
+### Features
+
+* single-screen launcher TUI, herdr Gateway/Models panels, and batch model switch ([#6](https://github.com/ryoshin0830/lolipoper/issues/6)) ([a7fa741](https://github.com/ryoshin0830/lolipoper/commit/a7fa741bc8772e3efdfcd2ee29c1fb150792f299))
+* **ui:** UI v2 with single model, Light/Dark theme, unified sidebar, and harness auto-resume ([#9](https://github.com/ryoshin0830/lolipoper/issues/9)) ([e6ffae8](https://github.com/ryoshin0830/lolipoper/commit/e6ffae877924c0816d6f8cf4f261d0fe7922e8f6))
+
+
+### Bug Fixes
+
+* **security:** harden key storage, shell hooks, shims, and TLS verification ([#8](https://github.com/ryoshin0830/lolipoper/issues/8)) ([6aa4b3a](https://github.com/ryoshin0830/lolipoper/commit/6aa4b3a2cb5ff86b14839db0e254764901314c35))
+
 ## [0.1.1](https://github.com/ryoshin0830/lolipoper/compare/lolipoper-v0.1.0...lolipoper-v0.1.1) (2026-12-10)
 
 
