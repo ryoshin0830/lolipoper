@@ -13,6 +13,10 @@ jobs:
     # Inert until npm Trusted Publishing is set up and NPM_PUBLISH_ENABLED=true.
     if: vars.NPM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    # npm requires id-token: write on both the calling and the called workflow.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/setup-node@v4
         with:
