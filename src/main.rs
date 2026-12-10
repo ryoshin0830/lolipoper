@@ -31,10 +31,6 @@ impl SecretString {
         Self(s)
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
     pub fn push(&mut self, c: char) {
         self.0.push(c);
     }
@@ -51,8 +47,16 @@ impl SecretString {
         zeroize_string(&mut self.0);
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub fn trim_end_in_place(&mut self) {
+        let len = self.0.trim_end().len();
+        self.0.truncate(len);
+    }
+}
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -118,15 +122,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     let (dir, rest) = match args {
         [flag, d, rest @ ..] if flag == "--dir" => {
-            let p = PathBuf::from(d);
-            if !p.is_absolute() {
-                return Err(t(
-                    "--dir には絶対パスを指定してください。",
-                    "--dir must be an absolute path.",
-                )
-                .into());
-            }
-            (p, rest)
+            (store::require_abs_dir("--dir", PathBuf::from(d))?, rest)
         }
         _ => (store::config_dir()?, args),
     };
@@ -183,7 +179,7 @@ mod tests {
     fn secret_string_redacts_debug_and_zeroes_on_clear() {
         let mut s = SecretString::new("super-secret".into());
         assert_eq!(format!("{s:?}"), "SecretString(***)");
-        assert_eq!(s.as_str(), "super-secret");
+        assert_eq!(&*s, "super-secret");
         s.clear();
         assert!(s.is_empty());
     }

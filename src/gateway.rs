@@ -12,29 +12,19 @@ const MAX_LABEL_CHARS: usize = 128;
 
 /// Returns true only for loopback URLs (`http(s)://127.0.0.1`, `localhost`, `[::1]`) (S-12).
 pub fn is_loopback_url(u: &str) -> bool {
-    let Some(rest) = u
-        .strip_prefix("http://")
-        .or_else(|| u.strip_prefix("https://"))
-    else {
+    let Ok(uri) = u.parse::<ureq::http::Uri>() else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
+    let Some(auth) = uri.authority() else {
         return false;
-    }
-    if let Some(after_v6) = authority.strip_prefix("[::1]") {
-        return after_v6.is_empty()
-            || after_v6
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
     };
-    let valid_host = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
-    let valid_port = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    valid_host && valid_port
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        && !auth.as_str().contains('@')
+        && (auth.as_str().len() == auth.host().len() || auth.port_u16().is_some())
+        && matches!(
+            auth.host().to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        )
 }
 
 /// The gateway. Release builds always use `BASE_URL`; debug builds accept
@@ -279,6 +269,13 @@ fn shared_agent() -> &'static ureq::Agent {
     })
 }
 
+fn retry_after(res: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    res.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 fn get<T: serde::de::DeserializeOwned>(
     base: &str,
     path: &str,
@@ -293,7 +290,7 @@ fn get<T: serde::de::DeserializeOwned>(
     for attempt in 0..2 {
         let res = shared_agent()
             .get(format!("{base}{path}"))
-            .header("Authorization", auth.as_str())
+            .header("Authorization", &*auth)
             .header(
                 "User-Agent",
                 concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
@@ -317,21 +314,10 @@ fn get<T: serde::de::DeserializeOwned>(
                     .data);
             }
             c @ (401 | 403) => return Err(GatewayError::Auth(c)),
-            429 => {
-                let retry = res
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok());
-                return Err(GatewayError::RateLimited(retry));
-            }
+            429 => return Err(GatewayError::RateLimited(retry_after(&res))),
             c @ 502..=504 if attempt == 0 => {
                 last_err = GatewayError::Http(c);
-                let delay = res
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
+                let delay = retry_after(&res)
                     .map(|s| Duration::from_secs(s.min(2)))
                     .unwrap_or(Duration::from_millis(400));
                 std::thread::sleep(delay);
@@ -406,25 +392,14 @@ pub mod mock {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    pub fn serve(
-        count: usize,
-        status: u16,
-        body: &'static str,
-    ) -> (String, mpsc::Receiver<String>) {
-        serve_with_headers(count, status, "", body)
-    }
-
-    pub fn serve_with_headers(
-        count: usize,
-        status: u16,
-        extra_headers: &'static str,
-        body: &'static str,
+    fn serve_responses(
+        responses: Vec<(u16, &'static str, &'static str)>,
     ) -> (String, mpsc::Receiver<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for s in l.incoming().take(count) {
+            for (s, (status, extra_headers, body)) in l.incoming().zip(responses) {
                 let mut s = s.unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut auth = Vec::new();
@@ -452,29 +427,25 @@ pub mod mock {
         (base, rx)
     }
 
+    pub fn serve(
+        count: usize,
+        status: u16,
+        body: &'static str,
+    ) -> (String, mpsc::Receiver<String>) {
+        serve_with_headers(count, status, "", body)
+    }
+
+    pub fn serve_with_headers(
+        count: usize,
+        status: u16,
+        extra_headers: &'static str,
+        body: &'static str,
+    ) -> (String, mpsc::Receiver<String>) {
+        serve_responses(vec![(status, extra_headers, body); count])
+    }
+
     pub fn serve_sequence(responses: Vec<(u16, &'static str)>) -> String {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for (s, (status, body)) in l.incoming().zip(responses) {
-                let mut s = s.unwrap();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    r.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                }
-                write!(
-                    s,
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-        });
-        base
+        serve_responses(responses.into_iter().map(|(s, b)| (s, "", b)).collect()).0
     }
 }
 

@@ -17,10 +17,10 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -410,7 +410,7 @@ impl App {
                         *error = None;
                     }
                     KeyCode::Enter => {
-                        let trimmed = input.as_str().trim().to_string();
+                        let trimmed = input.trim().to_string();
                         if trimmed.is_empty() {
                             return Action::None;
                         }
@@ -683,10 +683,14 @@ impl App {
 
         // Header (M6: compact unofficial notice on < 76 cols, always truncated cleanly)
         let tagline = if gateway::is_debug_base_url() {
-            self.s(
-                "[DEBUG] ローカルモック接続中 (本番ゲートウェイ不使用)",
-                "[DEBUG] Connected to local mock (not production gateway)",
-            )
+            if area.width < 76 {
+                self.s("[DEBUG] ローカルモック接続中", "[DEBUG] Local mock")
+            } else {
+                self.s(
+                    "[DEBUG] ローカルモック接続中 (本番ゲートウェイ不使用)",
+                    "[DEBUG] Connected to local mock (not production gateway)",
+                )
+            }
         } else if area.width < 76 {
             self.s(
                 "非公式ランチャー (運営無関係)",
@@ -922,7 +926,7 @@ impl App {
                     ),
                     Line::from(""),
                 ];
-                let masked = mask(input.as_str());
+                let masked = mask(input);
                 let mut row = vec![Span::raw(format!("{}: {masked}", self.s("キー", "Key")))];
                 if checking.is_none() {
                     row.push(Span::styled(
@@ -1126,26 +1130,20 @@ enum BgMsg {
     LaunchErr(u64, String, bool),
 }
 
-/// Fetches saved key metadata using at most 3 concurrent workers to avoid Keychain
+/// Fetches saved key metadata across at most 3 worker threads to avoid Keychain
 /// lock contention and gateway bursts (S-16, P2-1).
 fn spawn_key_fetches(dir: &Path, ids: Vec<String>, tx: mpsc::Sender<BgMsg>) {
-    let workers = ids.len().min(3);
-    if workers == 0 {
+    if ids.is_empty() {
         return;
     }
-    let queue = Arc::new(Mutex::new(VecDeque::from(ids)));
+    let chunk_size = ids.len().div_ceil(3);
     let base = gateway::base_url();
-    for _ in 0..workers {
-        let (queue, tx, dir, base) = (
-            Arc::clone(&queue),
-            tx.clone(),
-            dir.to_path_buf(),
-            base.clone(),
-        );
+    for chunk in ids.chunks(chunk_size) {
+        let (chunk, tx, dir, base) = (chunk.to_vec(), tx.clone(), dir.to_path_buf(), base.clone());
         std::thread::spawn(move || {
-            while let Some(id) = queue.lock().ok().and_then(|mut q| q.pop_front()) {
-                let res = store::get_secret_gateway(&dir, &id)
-                    .and_then(|s| gateway::key_info(&base, s.as_str()));
+            for id in chunk {
+                let res =
+                    store::get_secret_gateway(&dir, &id).and_then(|s| gateway::key_info(&base, &s));
                 let _ = tx.send(BgMsg::KeyInfo(id, res));
             }
         });
@@ -1240,7 +1238,7 @@ pub fn run(dir: &Path) -> Result<bool> {
                         let out = match res {
                             Ok(info) => app
                                 .state
-                                .add(dir, &info.label, secret.as_str())
+                                .add(dir, &info.label, &secret)
                                 .map(|id| (id, info))
                                 .map_err(|e| e.to_string()),
                             Err(e) => Err(e.localized(ja)),
@@ -1307,7 +1305,7 @@ pub fn run(dir: &Path) -> Result<bool> {
                 Action::StartCheck { check_id, secret } => {
                     let tx = tx.clone();
                     std::thread::spawn(move || {
-                        let res = gateway::key_info(&gateway::base_url(), secret.as_str());
+                        let res = gateway::key_info(&gateway::base_url(), &secret);
                         let _ = tx.send(BgMsg::Checked {
                             check_id,
                             secret,
@@ -1480,7 +1478,7 @@ pub mod tests {
         let Action::StartCheck { check_id, secret } = empty.on_key(key(KeyCode::Enter)) else {
             panic!("expected StartCheck");
         };
-        assert_eq!(secret.as_str(), "dummy-secret-1234");
+        assert_eq!(&*secret, "dummy-secret-1234");
         assert!(render_at(&mut empty, 80, 24).contains("*************1234"));
         empty.on_key(key(KeyCode::Esc));
         empty.on_checked(check_id, Err("late".into()));

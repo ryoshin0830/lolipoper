@@ -7,11 +7,10 @@ use crate::{Result, SecretString, is_ja, t};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Pinned herdr release. Updating it is a PR that changes the version and digests.
@@ -145,27 +144,47 @@ pub fn compute_preset(preset: ModelPreset, current: &Models, ids: &[String]) -> 
     next
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path)?;
+fn hash_stream(
+    mut reader: impl Read,
+    mut sink: Option<&mut fs::File>,
+    max_bytes: Option<u64>,
+) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
     loop {
-        let n = f.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        if let Some(limit) = max_bytes {
+            total = total.saturating_add(n as u64);
+            if total > limit {
+                return Err("downloaded file exceeded 200 MiB size limit".into());
+            }
+        }
         hasher.update(&buf[..n]);
+        if let Some(f) = sink.as_deref_mut() {
+            f.write_all(&buf[..n])?;
+        }
     }
     Ok(crate::hex_encode(&hasher.finalize()))
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    hash_stream(fs::File::open(path)?, None, None)
 }
 
 /// Streams a download directly to a `0700` temp file while computing SHA-256, enforcing
 /// HTTPS in non-test builds, OS CA verification, timeouts, and retries (S-11, P0-4, P1-1).
 fn fetch_verified(url: &str, sha: &str, dest: &Path) -> Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = dest.parent() {
-        store::ensure_private_dir(parent)?;
-    }
+    let manual = || {
+        format!(
+            "{}: {} (SHA-256: {sha})",
+            t("手動配置先", "Manual placement"),
+            dest.display()
+        )
+    };
     let b = ureq::Agent::config_builder()
         .tls_config(gateway::platform_tls())
         .timeout_connect(Some(Duration::from_secs(15)))
@@ -197,17 +216,14 @@ fn fetch_verified(url: &str, sha: &str, dest: &Path) -> Result<()> {
         };
         let status = resp.status().as_u16();
         if status == 403 || status == 429 {
-            return Err(if is_ja() {
-                format!(
-                    "GitHub からの herdr 取得が制限されました (HTTP {status})。時間をおくか HTTPS_PROXY を確認してください。\n手動配置先: {} (SHA-256: {sha})",
-                    dest.display()
-                )
-            } else {
-                format!(
-                    "herdr download from GitHub was blocked/rate-limited (HTTP {status}). Retry later or check HTTPS_PROXY.\nManual placement: {} (SHA-256: {sha})",
-                    dest.display()
-                )
-            }
+            return Err(format!(
+                "{} (HTTP {status}).\n{}",
+                t(
+                    "GitHub からの herdr 取得が制限されました。時間をおくか HTTPS_PROXY を確認してください",
+                    "herdr download from GitHub was blocked/rate-limited. Retry later or check HTTPS_PROXY"
+                ),
+                manual()
+            )
             .into());
         }
         if (500..=599).contains(&status) {
@@ -215,65 +231,30 @@ fn fetch_verified(url: &str, sha: &str, dest: &Path) -> Result<()> {
             continue;
         }
         if !(200..=299).contains(&status) {
-            return Err(format!(
-                "failed to download {url} (HTTP {status}); manual placement: {} (SHA-256: {sha})",
-                dest.display()
-            )
-            .into());
+            return Err(format!("failed to download {url} (HTTP {status}); {}", manual()).into());
         }
 
-        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
-        let tmp = dest.with_file_name(format!(
-            ".{name}.{}.{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let stream_res = (|| -> Result<String> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o700)
-                .open(&tmp)?;
-            let mut reader = resp.into_body().into_reader();
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut total: u64 = 0;
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total = total.saturating_add(n as u64);
-                if total > MAX_HERDR_BYTES {
-                    return Err("downloaded file exceeded 200 MiB size limit".into());
-                }
-                hasher.update(&buf[..n]);
-                f.write_all(&buf[..n])?;
-            }
-            f.sync_all().ok();
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
-            Ok(crate::hex_encode(&hasher.finalize()))
-        })();
-
-        match stream_res {
-            Ok(got) if got == sha => {
-                fs::rename(&tmp, dest)?;
-                return Ok(());
-            }
-            Ok(got) => {
-                let _ = fs::remove_file(&tmp);
+        let res = store::atomic_write_with(dest, 0o700, |f| {
+            let got = hash_stream(
+                resp.into_body().into_reader(),
+                Some(f),
+                Some(MAX_HERDR_BYTES),
+            )?;
+            if got != sha {
                 return Err(format!("digest mismatch for {url}: expected {sha}, got {got}").into());
             }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                last_err = Some(e.to_string());
-            }
+            Ok(())
+        });
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if e.to_string().starts_with("digest mismatch") => return Err(e),
+            Err(e) => last_err = Some(e.to_string()),
         }
     }
     Err(format!(
-        "failed to download {url}: {}. Manual placement: {} (SHA-256: {sha})",
+        "failed to download {url}: {}. {}",
         last_err.unwrap_or_else(|| "unknown error".into()),
-        dest.display()
+        manual()
     )
     .into())
 }
@@ -388,15 +369,14 @@ fn write_shell_rc_and_exec(dir: &Path, user_shell: &str) -> Result<String> {
             );
             Ok(format!("exec {us_q} -l -i -C {}\n", sq(&init)))
         }
-        Some("sh" | "dash" | "ksh" | "mksh" | "ash" | "csh" | "tcsh" | "nu") => Ok(format!(
-            "PATH={}:\"$PATH\"; export PATH\nexec {us_q} -l\n",
-            sq(&shims_s)
-        )),
-        // Shells like `elvish` reject `-l` (P1-8).
-        _ => Ok(format!(
-            "PATH={}:\"$PATH\"; export PATH\nexec {us_q}\n",
-            sq(&shims_s)
-        )),
+        other => {
+            // `elvish` rejects `-l` (P1-8).
+            let login = if other == Some("elvish") { "" } else { " -l" };
+            Ok(format!(
+                "PATH={}:\"$PATH\"; export PATH\nexec {us_q}{login}\n",
+                sq(&shims_s)
+            ))
+        }
     }
 }
 
@@ -426,8 +406,6 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
     store::harden_dir_tree(dir)?;
     let bin = dir.join("bin");
     let shims = dir.join("shims");
-    store::ensure_private_dir(&bin)?;
-    store::ensure_private_dir(&shims)?;
     let me_path = bin.join("lolipoper");
     store::atomic_write(&me_path, &fs::read(std::env::current_exe()?)?, 0o700)?;
     let me = sq(&me_path.to_string_lossy());
@@ -642,7 +620,7 @@ pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
 
 pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), GatewayError> {
     let key = store::get_secret_gateway(dir, key_id)?;
-    let ids = gateway::models(&gateway::base_url(), key.as_str())?;
+    let ids = gateway::models(&gateway::base_url(), &key)?;
     let _ = store::save_models_cache(dir, &ids);
     let picked = pick_models(&ids);
     let prev = store::load_models(dir);
@@ -957,7 +935,7 @@ pub fn status_line(dir: &Path) -> Result<()> {
     if need_fetch && store::is_session_active(dir) {
         let prev = cache.as_ref().and_then(|c| c.info.clone());
         let res = store::get_secret_gateway(dir, key_id)
-            .and_then(|s| gateway::key_info(&gateway::base_url(), s.as_str()));
+            .and_then(|s| gateway::key_info(&gateway::base_url(), &s));
         cache = Some(store::update_status_cache(
             dir,
             key_id,
@@ -1064,7 +1042,7 @@ pub fn token(dir: &Path) -> Result<()> {
     let state = State::load(dir)?;
     let id = state.last.ok_or("no key selected; run lolipoper")?;
     let secret = store::get_secret(dir, &id)?;
-    println!("{}", secret.as_str());
+    println!("{}", &*secret);
     Ok(())
 }
 
@@ -1073,25 +1051,24 @@ pub fn token(dir: &Path) -> Result<()> {
 fn find_real(cli: &str, dir: &Path) -> Option<PathBuf> {
     let shims = dir.join("shims");
     let shims_canon = fs::canonicalize(&shims).ok();
-    let shim_file_canon = fs::canonicalize(shims.join(cli)).ok();
-    let self_canon = fs::canonicalize(dir.join("bin").join("lolipoper")).ok();
-    let exe_canon = std::env::current_exe()
-        .ok()
-        .and_then(|p| fs::canonicalize(p).ok());
+    let blocked: Vec<PathBuf> = [
+        Some(shims.join(cli)),
+        Some(dir.join("bin").join("lolipoper")),
+        std::env::current_exe().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| fs::canonicalize(p).ok())
+    .collect();
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
         .filter(|d| fs::canonicalize(d).ok() != shims_canon)
         .map(|d| d.join(cli))
         .find(|p| {
-            if !is_executable_file(p) {
-                return false;
-            }
-            let Ok(canon) = fs::canonicalize(p) else {
-                return false;
-            };
-            Some(&canon) != shim_file_canon.as_ref()
-                && Some(&canon) != self_canon.as_ref()
-                && Some(&canon) != exe_canon.as_ref()
+            is_executable_file(p)
+                && fs::canonicalize(p)
+                    .ok()
+                    .is_some_and(|c| !blocked.contains(&c))
         })
 }
 
@@ -1283,7 +1260,7 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         _ => SecretString::default(),
     };
     Err(wrap_exec_error(
-        shim_command(cli, &real, dir, key.as_str(), &models)
+        shim_command(cli, &real, dir, &key, &models)
             .args(args)
             .exec(),
         &real,

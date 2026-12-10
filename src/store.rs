@@ -23,20 +23,25 @@ pub fn config_dir() -> Result<PathBuf> {
     )
 }
 
+pub fn require_abs_dir(name: &str, path: PathBuf) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(if crate::is_ja() {
+            format!("{name} には絶対パスを指定してください。")
+        } else {
+            format!("{name} must be an absolute path.")
+        }
+        .into());
+    }
+    Ok(path)
+}
+
 fn config_dir_from(
     lolipoper_dir: Option<PathBuf>,
     xdg_config_home: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> Result<PathBuf> {
     if let Some(d) = lolipoper_dir.filter(|p| !p.as_os_str().is_empty()) {
-        if !d.is_absolute() {
-            return Err(t(
-                "LOLIPOPER_DIR には絶対パスを指定してください。",
-                "LOLIPOPER_DIR must be an absolute path.",
-            )
-            .into());
-        }
-        return Ok(d);
+        return require_abs_dir("LOLIPOPER_DIR", d);
     }
     // XDG Base Directory Specification: ignore relative XDG_CONFIG_HOME.
     if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
@@ -91,8 +96,12 @@ pub fn harden_dir_tree(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically writes `data` to `path` via a unique sibling temp file (`create_new`, `mode`).
-pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+/// Atomically writes to `path` via a unique sibling temp file (`create_new`, `mode`).
+pub fn atomic_write_with<T>(
+    path: &Path,
+    mode: u32,
+    write_fn: impl FnOnce(&mut fs::File) -> Result<T>,
+) -> Result<T> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
@@ -103,22 +112,27 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let res = (|| -> Result<()> {
+    let res = (|| -> Result<T> {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
             .open(&tmp)?;
-        f.write_all(data)?;
+        let out = write_fn(&mut f)?;
         f.sync_all().ok();
         fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
         fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(out)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+/// Atomically writes `data` to `path` via `atomic_write_with`.
+pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    atomic_write_with(path, mode, |f| Ok(f.write_all(data)?))
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -210,17 +224,6 @@ pub fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 impl State {
     pub fn load(dir: &Path) -> Result<State> {
         let path = dir.join("state.json");
@@ -271,10 +274,9 @@ impl State {
     /// Stores the secret first, then the label, so a failed secret write leaves no entry.
     /// Rejects duplicate keys already stored in the key backend (P2-4).
     pub fn add(&mut self, dir: &Path, label: &str, secret: &str) -> Result<String> {
-        harden_dir_tree(dir)?;
         for existing in &self.keys {
             if let Ok(stored) = get_secret(dir, &existing.id)
-                && ct_eq(stored.as_str().as_bytes(), secret.as_bytes())
+                && &*stored == secret
             {
                 return Err(if crate::is_ja() {
                     format!("このキーは既に登録されています ({})。", existing.label)
@@ -432,7 +434,7 @@ mod secret {
         // No `-U`: never silently overwrite an existing Keychain entry on collision (S-06).
         let cmd_line = SecretString::new(format!(
             "add-generic-password -s {SERVICE} -a {id} -X {}\n",
-            hex.as_str()
+            &*hex
         ));
         drop(hex);
         let mut child = Command::new("/usr/bin/security")
@@ -445,10 +447,10 @@ mod secret {
             .stdin
             .take()
             .ok_or("no stdin")?
-            .write_all(cmd_line.as_str().as_bytes())?;
+            .write_all(cmd_line.as_bytes())?;
         drop(cmd_line);
         let _ = child.wait_with_output()?;
-        if get(dir, id).ok().as_ref().map(SecretString::as_str) != Some(value) {
+        if get(dir, id).ok().as_deref() != Some(value) {
             return Err(crate::t(
                 "キーチェーンに保存できませんでした (ロックされている場合は `security unlock-keychain` を実行してください)",
                 "could not save the key to Keychain (if locked, run `security unlock-keychain`)",
@@ -475,14 +477,12 @@ mod secret {
                 },
             );
         }
-        let raw =
+        let mut s =
             SecretString::new(String::from_utf8(out.stdout).map_err(|_| GatewayError::InvalidKey)?);
-        let trimmed = raw
-            .as_str()
-            .strip_suffix('\n')
-            .unwrap_or(raw.as_str())
-            .to_string();
-        Ok(SecretString::new(trimmed))
+        if s.ends_with('\n') {
+            s.pop();
+        }
+        Ok(s)
     }
 
     pub fn get(dir: &Path, id: &str) -> Result<SecretString> {
@@ -566,9 +566,9 @@ mod file_secret {
             }
             .into());
         }
-        let raw = SecretString::new(fs::read_to_string(&p)?);
-        let trimmed = raw.as_str().trim_end().to_string();
-        Ok(SecretString::new(trimmed))
+        let mut s = SecretString::new(fs::read_to_string(&p)?);
+        s.trim_end_in_place();
+        Ok(s)
     }
 
     pub fn get_typed(dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
@@ -662,10 +662,7 @@ pub mod tests {
             fs::metadata(dir.join("keys")).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert_eq!(
-            file_secret::get(&dir, "k1").unwrap().as_str(),
-            "dummy-secret"
-        );
+        assert_eq!(&*file_secret::get(&dir, "k1").unwrap(), "dummy-secret");
         // Reject key files with overly broad permissions (S-05).
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(file_secret::get(&dir, "k1").is_err());
@@ -753,7 +750,7 @@ pub mod tests {
         // Duplicate key is rejected (P2-4).
         assert!(s.add(&dir, "dummy2", DUMMY).is_err());
         s.last = Some(id.clone());
-        assert_eq!(get_secret(&dir, &id).unwrap().as_str(), DUMMY);
+        assert_eq!(&*get_secret(&dir, &id).unwrap(), DUMMY);
         s.delete(&dir, &id).unwrap();
         assert!(s.keys.is_empty() && s.last.is_none());
         assert!(get_secret(&dir, &id).is_err());

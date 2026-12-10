@@ -1170,7 +1170,7 @@ fn spawn_fetch_key(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) {
     std::thread::spawn(move || {
         // Read secret per request and zeroize/drop immediately (IMPL-BRIEF & N-01, S-16).
         let res = store::get_secret_gateway(&dir, &key_id)
-            .and_then(|s| gateway::key_info(&gateway::base_url(), s.as_str()));
+            .and_then(|s| gateway::key_info(&gateway::base_url(), &s));
         let _ = tx.send(PanelMsg::KeyResult(key_id, res));
     });
 }
@@ -1178,7 +1178,7 @@ fn spawn_fetch_key(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) {
 fn spawn_fetch_models(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) {
     std::thread::spawn(move || {
         let res = store::get_secret_gateway(&dir, &key_id)
-            .and_then(|s| gateway::models(&gateway::base_url(), s.as_str()));
+            .and_then(|s| gateway::models(&gateway::base_url(), &s));
         let _ = tx.send(PanelMsg::ModelsResult(res));
     });
 }
