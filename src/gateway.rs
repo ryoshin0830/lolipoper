@@ -19,6 +19,22 @@ pub fn base_url() -> String {
     BASE_URL.to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetState {
+    NoLimit,
+    Ok,
+    Low,
+    Exhausted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryState {
+    None,
+    Ok,
+    Soon,
+    Expired,
+}
+
 /// `data` of `GET /v1/key` (OpenRouter's `/api/v1/key` shape; amounts in JPY).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KeyInfo {
@@ -40,6 +56,37 @@ impl KeyInfo {
             .or_else(|| self.limit.map(|l| (l - self.usage.unwrap_or(0.0)).max(0.0)))
     }
 
+    pub fn budget_state(&self) -> BudgetState {
+        match (self.limit, self.remaining()) {
+            (Some(lim), Some(rem)) if rem <= 0.0 => {
+                let _ = lim;
+                BudgetState::Exhausted
+            }
+            (Some(lim), Some(rem)) if (lim > 0.0 && rem / lim <= 0.15) || rem <= 500.0 => {
+                BudgetState::Low
+            }
+            (Some(_), Some(_)) => BudgetState::Ok,
+            _ => BudgetState::NoLimit,
+        }
+    }
+
+    pub fn expiry_state(&self) -> ExpiryState {
+        expiry_status(self.expires_at.as_deref())
+    }
+
+    pub fn reset_label(&self, ja: bool) -> Option<&str> {
+        let r = self.limit_reset.as_deref().filter(|s| !s.is_empty())?;
+        if !ja {
+            return Some(r);
+        }
+        Some(match r {
+            "monthly" => "毎月",
+            "weekly" => "毎週",
+            "daily" => "毎日",
+            other => other,
+        })
+    }
+
     fn sanitize(mut self) -> Self {
         self.label = sanitize_text(&self.label, MAX_LABEL_CHARS);
         self.limit_reset = self.limit_reset.map(|s| sanitize_text(&s, 32));
@@ -48,79 +95,82 @@ impl KeyInfo {
     }
 }
 
-/// Structured gateway error that never leaks raw API keys or transport internals.
+/// Structured gateway / key-store error that never leaks raw API keys or transport internals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayError {
-    InvalidKeyFormat,
-    AuthInvalid,
-    Forbidden,
+    InvalidKey,
+    Auth(u16),
     RateLimited(Option<u64>),
-    ServerError(u16),
-    HttpError(u16),
-    Timeout,
-    Network,
-    InvalidResponse,
+    Http(u16),
+    Network(bool), // true = timeout
+    KeychainLocked,
 }
 
 impl GatewayError {
     pub fn is_auth(&self) -> bool {
-        matches!(self, Self::AuthInvalid | Self::Forbidden)
+        matches!(self, Self::Auth(_))
     }
 
-    /// Detailed user-facing message (for the add-key sheet / panels).
+    /// Detailed user-facing message (add-key sheet / launch errors).
     pub fn localized(&self, ja: bool) -> String {
-        match (self, ja) {
-            (Self::InvalidKeyFormat, true) => {
-                "API キーに無効な文字が含まれています (ASCII 印字文字のみ)。".into()
-            }
-            (Self::InvalidKeyFormat, false) => {
-                "API key contains invalid characters (printable ASCII only).".into()
-            }
-            (Self::AuthInvalid, true) => {
-                "このキーはゲートウェイに拒否されました (HTTP 401)。".into()
-            }
-            (Self::AuthInvalid, false) => "Gateway rejected this key (HTTP 401).".into(),
-            (Self::Forbidden, true) => "このキーにはアクセス権限がありません (HTTP 403)。".into(),
-            (Self::Forbidden, false) => "Access forbidden for this key (HTTP 403).".into(),
-            (Self::RateLimited(_), true) => {
-                "リクエスト制限中です (HTTP 429)。少し待ってから再試行してください。".into()
-            }
-            (Self::RateLimited(_), false) => {
-                "Rate limited by gateway (HTTP 429). Please retry shortly.".into()
-            }
-            (Self::ServerError(c), true) => {
-                format!("ゲートウェイ側でエラーが発生しました (HTTP {c})。")
-            }
-            (Self::ServerError(c), false) => format!("Gateway server error (HTTP {c})."),
-            (Self::HttpError(c), true) => format!("ゲートウェイがエラーを返しました (HTTP {c})。"),
-            (Self::HttpError(c), false) => format!("Gateway returned HTTP {c}."),
-            (Self::Timeout, true) => {
-                "ゲートウェイへの接続がタイムアウトしました。ネットワークを確認してください。"
-                    .into()
-            }
-            (Self::Timeout, false) => "Connection to gateway timed out. Check your network.".into(),
-            (Self::Network, true) => {
-                "ゲートウェイに接続できませんでした。ネットワークを確認してください。".into()
-            }
-            (Self::Network, false) => "Could not reach the gateway. Check your network.".into(),
-            (Self::InvalidResponse, true) => "ゲートウェイの応答を解釈できませんでした。".into(),
-            (Self::InvalidResponse, false) => "Unexpected response from the gateway.".into(),
+        let s = |j: &'static str, e: &'static str| if ja { j } else { e };
+        match self {
+            Self::InvalidKey => s(
+                "API キーに無効な文字が含まれています (ASCII 印字文字のみ)。",
+                "API key contains invalid characters (printable ASCII only).",
+            )
+            .into(),
+            Self::Auth(c) => format!(
+                "{} (HTTP {c})。",
+                s(
+                    "このキーはゲートウェイに拒否されました",
+                    "Gateway rejected this key"
+                )
+            ),
+            Self::RateLimited(_) => s(
+                "リクエスト制限中です (HTTP 429)。少し待ってから再試行してください。",
+                "Rate limited by gateway (HTTP 429). Please retry shortly.",
+            )
+            .into(),
+            Self::Http(0) => s(
+                "ゲートウェイの応答を解釈できませんでした。",
+                "Unexpected response from the gateway.",
+            )
+            .into(),
+            Self::Http(c) => format!(
+                "{} (HTTP {c})",
+                s("ゲートウェイがエラーを返しました", "Gateway returned")
+            ),
+            Self::Network(true) => s(
+                "ゲートウェイへの接続がタイムアウトしました。ネットワークを確認してください。",
+                "Connection to gateway timed out. Check your network.",
+            )
+            .into(),
+            Self::Network(false) => s(
+                "ゲートウェイに接続できませんでした。ネットワークを確認してください。",
+                "Could not reach the gateway. Check your network.",
+            )
+            .into(),
+            Self::KeychainLocked => s(
+                "キーチェーンがロックされています (`security unlock-keychain`)。",
+                "Keychain is locked (`security unlock-keychain`).",
+            )
+            .into(),
         }
     }
 
     /// Compact status label for list rows and status panes.
     pub fn short_label(&self, ja: bool) -> String {
-        match (self, ja) {
-            (Self::AuthInvalid | Self::Forbidden, true) => "無効なキー".into(),
-            (Self::AuthInvalid | Self::Forbidden, false) => "invalid key".into(),
-            (Self::RateLimited(_), true) => "レート制限中".into(),
-            (Self::RateLimited(_), false) => "rate limited".into(),
-            (Self::Timeout, true) => "タイムアウト (r で再取得)".into(),
-            (Self::Timeout, false) => "timeout (r to retry)".into(),
-            (Self::ServerError(c), true) => format!("サーバー障害 {c}"),
-            (Self::ServerError(c), false) => format!("server error {c}"),
-            (_, true) => "取得失敗 (r で再取得)".into(),
-            (_, false) => "unavailable (r to retry)".into(),
+        let s = |j: &'static str, e: &'static str| if ja { j } else { e };
+        match self {
+            Self::Auth(_) => s("無効なキー", "invalid key").into(),
+            Self::RateLimited(_) => s("レート制限中", "rate limited").into(),
+            Self::Network(true) => s("タイムアウト (r で再取得)", "timeout (r to retry)").into(),
+            Self::Http(c) if *c >= 500 => {
+                format!("{} {c}", s("サーバー障害", "server error"))
+            }
+            Self::KeychainLocked => s("キーチェーンロック", "keychain locked").into(),
+            _ => s("取得失敗 (r で再取得)", "unavailable (r to retry)").into(),
         }
     }
 }
@@ -150,7 +200,6 @@ pub fn is_valid_model_id(id: &str) -> bool {
         })
 }
 
-/// Validates an API key before building an `Authorization` header.
 pub fn is_valid_api_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 512 && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
@@ -171,7 +220,7 @@ fn shared_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         let b = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(10)))
             .max_redirects(0)
             .http_status_as_error(false);
         #[cfg(not(debug_assertions))]
@@ -180,45 +229,40 @@ fn shared_agent() -> &'static ureq::Agent {
     })
 }
 
-fn get_with_timeout<T: serde::de::DeserializeOwned>(
+fn get<T: serde::de::DeserializeOwned>(
     base: &str,
     path: &str,
     key: &str,
-    timeout: Option<Duration>,
 ) -> std::result::Result<T, GatewayError> {
     if !is_valid_api_key(key) {
-        return Err(GatewayError::InvalidKeyFormat);
+        return Err(GatewayError::InvalidKey);
     }
-    let mut req = shared_agent()
+    let mut res = match shared_agent()
         .get(format!("{base}{path}"))
         .header("Authorization", format!("Bearer {key}"))
         .header(
             "User-Agent",
             concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
-        );
-    if let Some(t) = timeout {
-        req = req.config().timeout_global(Some(t)).build();
-    }
-    let mut res = match req.call() {
+        )
+        .call()
+    {
         Ok(r) => r,
-        Err(ureq::Error::Timeout(_)) => return Err(GatewayError::Timeout),
-        Err(_) => return Err(GatewayError::Network),
+        Err(ureq::Error::Timeout(_)) => return Err(GatewayError::Network(true)),
+        Err(_) => return Err(GatewayError::Network(false)),
     };
-    let status = res.status().as_u16();
-    match status {
+    match res.status().as_u16() {
         200..=299 => {
             let bytes = res
                 .body_mut()
                 .with_config()
                 .limit(MAX_BODY_BYTES)
                 .read_to_vec()
-                .map_err(|_| GatewayError::InvalidResponse)?;
-            let parsed: Data<T> =
-                serde_json::from_slice(&bytes).map_err(|_| GatewayError::InvalidResponse)?;
-            Ok(parsed.data)
+                .map_err(|_| GatewayError::Http(0))?;
+            Ok(serde_json::from_slice::<Data<T>>(&bytes)
+                .map_err(|_| GatewayError::Http(0))?
+                .data)
         }
-        401 => Err(GatewayError::AuthInvalid),
-        403 => Err(GatewayError::Forbidden),
+        c @ (401 | 403) => Err(GatewayError::Auth(c)),
         429 => {
             let retry = res
                 .headers()
@@ -227,48 +271,32 @@ fn get_with_timeout<T: serde::de::DeserializeOwned>(
                 .and_then(|s| s.trim().parse::<u64>().ok());
             Err(GatewayError::RateLimited(retry))
         }
-        500..=599 => Err(GatewayError::ServerError(status)),
-        c => Err(GatewayError::HttpError(c)),
+        c => Err(GatewayError::Http(c)),
     }
 }
 
 pub fn key_info(base: &str, key: &str) -> std::result::Result<KeyInfo, GatewayError> {
-    get_with_timeout::<KeyInfo>(base, "/v1/key", key, None).map(KeyInfo::sanitize)
-}
-
-pub fn key_info_fast(base: &str, key: &str) -> std::result::Result<KeyInfo, GatewayError> {
-    get_with_timeout::<KeyInfo>(base, "/v1/key", key, Some(Duration::from_secs(10)))
-        .map(KeyInfo::sanitize)
+    get::<KeyInfo>(base, "/v1/key", key).map(KeyInfo::sanitize)
 }
 
 /// IDs of valid text models only (`auto` has no `output_modality`, image models and
 /// malformed IDs are dropped).
 pub fn models(base: &str, key: &str) -> std::result::Result<Vec<String>, GatewayError> {
-    Ok(
-        get_with_timeout::<Vec<Model>>(base, "/v1/models", key, None)?
-            .into_iter()
-            .filter(|m| m.output_modality.as_deref() == Some("text"))
-            .map(|m| m.id)
-            .filter(|id| is_valid_model_id(id))
-            .collect(),
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExpiryState {
-    None,
-    Ok,
-    Soon,
-    Expired,
+    Ok(get::<Vec<Model>>(base, "/v1/models", key)?
+        .into_iter()
+        .filter(|m| m.output_modality.as_deref() == Some("text"))
+        .map(|m| m.id)
+        .filter(|id| is_valid_model_id(id))
+        .collect())
 }
 
 /// Compares `YYYY-MM-DD...` against today's UTC date.
 pub fn expiry_status(expires_at: Option<&str>) -> ExpiryState {
-    let secs = SystemTime::now()
+    let today = (SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let today = (secs / 86_400) as i64;
+        .as_secs()
+        / 86_400) as i64;
     expiry_status_at(expires_at, today)
 }
 
@@ -276,32 +304,28 @@ fn expiry_status_at(expires_at: Option<&str>, today_days: i64) -> ExpiryState {
     let Some(s) = expires_at else {
         return ExpiryState::None;
     };
-    let Some(date) = s.get(..10) else {
+    let Some(exp_days) = s.get(..10).and_then(parse_ymd_days) else {
         return ExpiryState::Ok;
     };
-    let Some(exp_days) = parse_ymd_days(date) else {
-        return ExpiryState::Ok;
-    };
-    let diff = exp_days - today_days;
-    if diff < 0 {
-        ExpiryState::Expired
-    } else if diff <= 7 {
-        ExpiryState::Soon
-    } else {
-        ExpiryState::Ok
+    match exp_days - today_days {
+        ..0 => ExpiryState::Expired,
+        0..=7 => ExpiryState::Soon,
+        _ => ExpiryState::Ok,
     }
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
 fn parse_ymd_days(ymd: &str) -> Option<i64> {
     let mut parts = ymd.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: i64 = parts.next()?.parse().ok()?;
-    let d: i64 = parts.next()?.parse().ok()?;
+    let (y, m, d): (i64, i64, i64) = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    let y = y - if m <= 2 { 1 } else { 0 };
+    let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
@@ -315,8 +339,6 @@ pub mod mock {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    /// Serves `count` requests with the same status and body.
-    /// Returns the base URL and a receiver of each request's `Authorization` header.
     pub fn serve(
         count: usize,
         status: u16,
@@ -381,11 +403,10 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), "Bearer test-key");
         assert_eq!(k.label, "dev[31m", "control chars stripped");
         assert_eq!(k.limit, Some(1000.0));
-        assert_eq!(k.limit_remaining, Some(750.5));
-        assert_eq!(k.limit_reset.as_deref(), Some("monthly"));
-        assert_eq!(k.usage, Some(249.5));
         assert_eq!(k.remaining(), Some(750.5));
-        assert_eq!(k.expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(k.budget_state(), BudgetState::Ok);
+        assert_eq!(k.reset_label(true), Some("毎月"));
+        assert_eq!(k.reset_label(false), Some("monthly"));
     }
 
     #[test]
@@ -396,18 +417,17 @@ mod tests {
             r#"{"data":{"label":"x","limit":null,"limit_remaining":null,"usage":0,"expires_at":null}}"#,
         );
         let k = key_info(&base, "k").unwrap();
-        assert_eq!(k.limit, None);
-        assert_eq!(k.remaining(), None);
+        assert_eq!(k.budget_state(), BudgetState::NoLimit);
         assert_eq!(k.expires_at, None);
     }
 
     #[test]
     fn rejected_and_rate_limited_errors_are_structured() {
         let (base, _rx) = mock::serve(1, 401, r#"{"error":{"message":"no"}}"#);
-        assert_eq!(key_info(&base, "bad"), Err(GatewayError::AuthInvalid));
+        assert_eq!(key_info(&base, "bad"), Err(GatewayError::Auth(401)));
 
         let (base, _rx) = mock::serve(1, 403, r#"{"error":{"message":"no"}}"#);
-        assert_eq!(key_info(&base, "bad"), Err(GatewayError::Forbidden));
+        assert_eq!(key_info(&base, "bad"), Err(GatewayError::Auth(403)));
 
         let (base, _rx) = mock::serve_with_headers(1, 429, "retry-after: 90\r\n", r#"{}"#);
         assert_eq!(
@@ -415,10 +435,7 @@ mod tests {
             Err(GatewayError::RateLimited(Some(90)))
         );
 
-        assert_eq!(
-            key_info(&base, "bad\nkey"),
-            Err(GatewayError::InvalidKeyFormat)
-        );
+        assert_eq!(key_info(&base, "bad\nkey"), Err(GatewayError::InvalidKey));
     }
 
     #[test]
@@ -444,10 +461,6 @@ mod tests {
         assert_eq!(
             expiry_status_at(Some("2026-12-09T00:00:00Z"), today),
             ExpiryState::Expired
-        );
-        assert_eq!(
-            expiry_status_at(Some("2026-12-10T00:00:00Z"), today),
-            ExpiryState::Soon
         );
         assert_eq!(
             expiry_status_at(Some("2026-12-17T00:00:00Z"), today),

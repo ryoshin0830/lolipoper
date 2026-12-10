@@ -41,31 +41,24 @@ fn run(args: &[String]) -> Result<()> {
     match rest {
         [] => {
             launch::check_not_nested()?;
-            match tui::run(&dir)? {
-                Some(plan) => launch::exec_herdr(&dir, plan),
-                None => Ok(()),
+            if tui::run(&dir)? {
+                launch::exec_herdr(&dir)?;
             }
+            Ok(())
         }
         [flag] if flag == "--version" || flag == "-V" => {
             println!("lolipoper {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        // Used by Codex `auth.command` and pi `apiKey`.
         [cmd] if cmd == "token" => launch::token(&dir),
-        // Written into the shims and herdr's `default_shell`.
         [cmd, cli, cli_args @ ..] if cmd == "shim" && launch::CLIS.contains(&cli.as_str()) => {
             launch::shim(&dir, cli, cli_args)
         }
         [cmd, user_shell] if cmd == "shell" => launch::shell(&dir, user_shell),
         [cmd, mode, flags @ ..] if cmd == "panel" => {
-            let popup = flags.iter().any(|f| f == "--popup");
-            panel::run(&dir, mode, popup)
+            panel::run(&dir, mode, flags.iter().any(|f| f == "--popup"))
         }
-        [cmd] if cmd == "ensure-panel" => launch::ensure_panel(&dir, None),
-        [cmd, cols, rows] if cmd == "ensure-panel" => {
-            let size = cols.parse::<u64>().ok().zip(rows.parse::<u64>().ok());
-            launch::ensure_panel(&dir, size)
-        }
+        [cmd] if cmd == "ensure-panel" => launch::ensure_panel(&dir),
         [cmd] if cmd == "toggle-panel" => launch::toggle_panel(&dir),
         [cmd] if cmd == "status-line" => launch::status_line(&dir),
         _ => Err("usage: lolipoper [--version]".into()),
