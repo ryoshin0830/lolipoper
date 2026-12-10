@@ -183,12 +183,31 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<PathBuf> {
     let shell = bin.join("shell");
     write_exec(
         &shell,
-        format!("#!/bin/sh\nexec {me} shell {}\n", sq(user_shell)),
+        format!(
+            "#!/bin/sh\n{}exec {me} shell {}\n",
+            restore_env(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())),
+            sq(user_shell)
+        ),
     )?;
     let config = dir.join("herdr").join("config.toml");
     let old = fs::read_to_string(&config).unwrap_or_default();
     fs::write(&config, herdr_config(&old, &shell.to_string_lossy())?)?;
     Ok(config)
+}
+
+/// herdr keeps sessions in `$XDG_CONFIG_HOME/herdr` and state in `$XDG_STATE_HOME/herdr`
+/// (herdr 0.9.5 `config::config_dir` / `state_dir`). Only herdr gets lolipoper's dirs.
+const HERDR_XDG: [&str; 2] = ["XDG_CONFIG_HOME", "XDG_STATE_HOME"];
+
+/// sh lines that put back the user's values (or unset them) inside panes.
+fn restore_env(user: impl Fn(&str) -> Option<String>) -> String {
+    HERDR_XDG
+        .iter()
+        .map(|k| match user(k) {
+            Some(v) => format!("{k}={}; export {k}\n", sq(&v)),
+            None => format!("unset {k}\n"),
+        })
+        .collect()
 }
 
 /// herdr writes its own settings (theme, ...) back to this file, so keep them
@@ -275,6 +294,8 @@ pub fn start(dir: &Path, key_id: &str) -> Result<()> {
     Err(cmd
         .args(["--session", "lolipoper"])
         .env("HERDR_CONFIG_PATH", config)
+        .env(HERDR_XDG[0], dir)
+        .env(HERDR_XDG[1], dir.join("state"))
         .exec()
         .into())
 }
@@ -686,6 +707,21 @@ mod tests {
         assert!(!next.contains("/x/shell"));
         let v: toml_edit::DocumentMut = next.parse().unwrap();
         assert_eq!(v["onboarding"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn panes_get_the_users_xdg_back() {
+        let lines = restore_env(|k| (k == "XDG_CONFIG_HOME").then(|| "/u/c'x".into()));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{lines}env"))
+            .env("XDG_CONFIG_HOME", "/lolipoper")
+            .env("XDG_STATE_HOME", "/lolipoper/state")
+            .output()
+            .unwrap();
+        let env = String::from_utf8(out.stdout).unwrap();
+        assert!(env.lines().any(|l| l == "XDG_CONFIG_HOME=/u/c'x"));
+        assert!(!env.contains("XDG_STATE_HOME"));
     }
 
     #[test]

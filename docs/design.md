@@ -34,6 +34,12 @@ or `pi` runs the CLI through the gateway.
     which write to `~/.claude`, `~/.codex` and similar, so it is skipped.
   - herdr writes its own settings (theme and so on) back to this file, so lolipoper only
     sets these keys and keeps the rest.
+- herdr keeps its sessions (socket, logs, `session.json`) under `$XDG_CONFIG_HOME/herdr`
+  and its state under `$XDG_STATE_HOME/herdr`. lolipoper sets both for herdr only
+  (`<lolipoper dir>` and `<lolipoper dir>/state`), so the `lolipoper` session never shows
+  up in the user's usual `herdr session list`. The shell wrapper puts the user's own
+  values back (or unsets them) before starting the user's shell, so tools in panes see
+  the original environment.
 - `HERDR_*` variables are removed before starting herdr, so running lolipoper inside
   another herdr pane does not attach to that server.
 - The shell wrapper starts the user's own shell as a login shell and puts a directory of

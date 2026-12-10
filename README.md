@@ -27,7 +27,7 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 ## What it changes, and what it does not
 
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, or your usual herdr config and sessions.
-- herdr runs as its own session (`lolipoper`) with its own config file.
+- herdr runs as its own session (`lolipoper`) with its own config file, and keeps that session and its state in `~/.config/lolipoper/`, not in `~/.config/herdr/`.
 - API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/` (mode 0600) on Linux.
 - The key is read only when `claude` / `codex` / `pi` starts. It is not exported to your shell.
 - No telemetry.
