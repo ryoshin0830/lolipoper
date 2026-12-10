@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/ryoshin0830/lolipoper/compare/v0.2.1...v0.3.0) (2026-12-10)
+
+
+### Features
+
+* **ux:** add guide hub, pane recovery, safe full quit, and home default cwd ([#13](https://github.com/ryoshin0830/lolipoper/issues/13)) ([11f956c](https://github.com/ryoshin0830/lolipoper/commit/11f956ce198cfd79b7c6c6213a0b2f5300f729fe))
+
+
+### Bug Fixes
+
+* **codex:** generate local model_catalog_json to silence /models refresh errors ([#12](https://github.com/ryoshin0830/lolipoper/issues/12)) ([4905d2c](https://github.com/ryoshin0830/lolipoper/commit/4905d2c0ef4dc1d70b43e79139570e6066ea4952))
+
 ## [0.2.1](https://github.com/ryoshin0830/lolipoper/compare/v0.2.0...v0.2.1) (2026-12-10)
 
 
