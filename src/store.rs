@@ -143,10 +143,109 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?, 0o600)
 }
 
+const MGMT_TOKEN_SLOT: &str = "mgmt-token";
+
+fn validate_slot(slot: &str) -> Result<()> {
+    if slot == MGMT_TOKEN_SLOT {
+        return Ok(());
+    }
+    validate_id(slot)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedKey {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MgmtMeta {
+    pub account_id: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MgmtProject {
+    pub project_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MgmtKeyMeta {
+    pub key_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub key_alias: String,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_budget_reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostTotals {
+    #[serde(default)]
+    pub today_jpy: f64,
+    #[serde(default)]
+    pub month_jpy: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MgmtCache {
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub projects: Vec<MgmtProject>,
+    #[serde(default)]
+    pub keys: Vec<MgmtKeyMeta>,
+    #[serde(default)]
+    pub org_cost: CostTotals,
+    #[serde(default)]
+    pub project_costs: std::collections::HashMap<String, CostTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_error: Option<u16>,
+    #[serde(default)]
+    pub rate_limited: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl MgmtCache {
+    /// Matches a saved API key to management API key metadata:
+    /// 1. Exact `remote_key_id` match (for keys issued via lolipoper).
+    /// 2. Unique `key_alias == saved.label` match across all projects (avoids ambiguous binding
+    ///    when multiple projects share an identical key alias).
+    pub fn match_key(&self, saved: &SavedKey) -> Option<&MgmtKeyMeta> {
+        if let Some(rkid) = saved.remote_key_id.as_deref() {
+            return self.keys.iter().find(|k| {
+                k.key_id == rkid
+                    && saved
+                        .project_id
+                        .as_deref()
+                        .is_none_or(|pid| k.project_id == pid)
+            });
+        }
+        if saved.label.is_empty() {
+            return None;
+        }
+        let mut iter = self.keys.iter().filter(|k| k.key_alias == saved.label);
+        let first = iter.next()?;
+        if iter.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -159,6 +258,9 @@ pub struct State {
     /// Legacy fallback for model choices (new writes go to `models-state.json`).
     #[serde(default)]
     pub models: Models,
+    /// Optional non-secret metadata for the configured management token (secret lives in key store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mgmt: Option<MgmtMeta>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,9 +360,23 @@ impl State {
         for k in &mut st.keys {
             validate_id(&k.id)?;
             k.label = crate::gateway::sanitize_text(&k.label, 128);
+            k.remote_key_id = k
+                .remote_key_id
+                .take()
+                .filter(|id| crate::browser::is_valid_id(id));
+            k.project_id = k
+                .project_id
+                .take()
+                .filter(|id| crate::browser::is_valid_id(id));
         }
         if let Some(last) = st.last.as_deref() {
             validate_id(last)?;
+        }
+        if let Some(m) = &mut st.mgmt {
+            if !crate::browser::is_valid_id(&m.account_id) {
+                return Err("invalid management account id".into());
+            }
+            m.display_name = crate::gateway::sanitize_text(&m.display_name, 128);
         }
         Ok(st)
     }
@@ -273,6 +389,19 @@ impl State {
     /// Stores the secret first, then the label, so a failed secret write leaves no entry.
     /// Rejects duplicate keys already stored in the key backend (P2-4).
     pub fn add(&mut self, dir: &Path, label: &str, secret: &str) -> Result<String> {
+        self.add_with_meta(dir, label, secret, None, None)
+    }
+
+    /// Stores a new key along with optional management-API remote identifiers (used by the
+    /// built-in key issuance wizard).
+    pub fn add_with_meta(
+        &mut self,
+        dir: &Path,
+        label: &str,
+        secret: &str,
+        remote_key_id: Option<String>,
+        project_id: Option<String>,
+    ) -> Result<String> {
         for existing in &self.keys {
             if let Ok(stored) = get_secret(dir, &existing.id)
                 && &*stored == secret
@@ -289,7 +418,7 @@ impl State {
         while self.keys.iter().any(|k| k.id == id) {
             id = new_id()?;
         }
-        secret::set(dir, &id, secret)?;
+        secret::set(dir, &id, secret, false)?;
         let clean_label = crate::gateway::sanitize_text(label, 128);
         let label = if clean_label.trim().is_empty() {
             id.clone()
@@ -299,6 +428,8 @@ impl State {
         self.keys.push(SavedKey {
             id: id.clone(),
             label,
+            remote_key_id: remote_key_id.filter(|s| crate::browser::is_valid_id(s)),
+            project_id: project_id.filter(|s| crate::browser::is_valid_id(s)),
         });
         self.save(dir)?;
         Ok(id)
@@ -398,6 +529,44 @@ pub fn is_session_active(dir: &Path) -> bool {
         .is_ok_and(|ts| now_unix().saturating_sub(ts) < 1800)
 }
 
+pub fn load_mgmt_cache(dir: &Path) -> Option<MgmtCache> {
+    read_json(&dir.join("mgmt-cache.json"))
+}
+
+pub fn save_mgmt_cache(dir: &Path, cache: &MgmtCache) -> Result<()> {
+    write_json(&dir.join("mgmt-cache.json"), cache)
+}
+
+pub fn remove_mgmt_cache(dir: &Path) {
+    let _ = fs::remove_file(dir.join("mgmt-cache.json"));
+}
+
+/// Saves or replaces the optional management token in the same secret backend as API keys.
+pub fn set_mgmt_token(dir: &Path, token: &str) -> Result<()> {
+    secret::set(dir, MGMT_TOKEN_SLOT, token, true)
+}
+
+/// Reads the optional management token (used strictly by the outer launcher, never panels/shims).
+pub fn get_mgmt_token(dir: &Path) -> std::result::Result<SecretString, GatewayError> {
+    secret::get_typed(dir, MGMT_TOKEN_SLOT)
+}
+
+pub fn delete_mgmt_token(dir: &Path) -> Result<()> {
+    secret::delete(dir, MGMT_TOKEN_SLOT)
+}
+
+pub fn mgmt_storage_label(ja: bool) -> &'static str {
+    if cfg!(target_os = "macos") {
+        if ja {
+            "macOS キーチェーン"
+        } else {
+            "macOS Keychain"
+        }
+    } else {
+        "~/.config/lolipoper/keys/mgmt-token (0600)"
+    }
+}
+
 pub fn get_secret(dir: &Path, id: &str) -> Result<SecretString> {
     validate_id(id)?;
     secret::get(dir, id)
@@ -418,7 +587,7 @@ fn new_id() -> Result<String> {
 
 #[cfg(target_os = "macos")]
 mod secret {
-    use super::validate_id;
+    use super::validate_slot;
     use crate::gateway::GatewayError;
     use crate::{Result, SecretString};
     use std::io::Write;
@@ -427,12 +596,22 @@ mod secret {
 
     const SERVICE: &str = "lolipoper";
 
-    pub fn set(dir: &Path, id: &str, value: &str) -> Result<()> {
-        validate_id(id)?;
+    #[cfg(debug_assertions)]
+    fn use_file_backend() -> bool {
+        std::env::var_os("LOLIPOPER_DEBUG_FILE_SECRET").is_some_and(|v| v == "1")
+    }
+
+    pub fn set(dir: &Path, id: &str, value: &str, allow_update: bool) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if use_file_backend() {
+            return super::file_secret::set(dir, id, value, allow_update);
+        }
+        validate_slot(id)?;
         let hex = SecretString::new(crate::hex_encode(value.as_bytes()));
-        // No `-U`: never silently overwrite an existing Keychain entry on collision (S-06).
+        // `-U` is only permitted for the fixed singleton `mgmt-token` slot; API keys omit `-U` (S-06).
+        let u_flag = if allow_update { "-U " } else { "" };
         let cmd_line = SecretString::new(format!(
-            "add-generic-password -s {SERVICE} -a {id} -X {}\n",
+            "add-generic-password {u_flag}-s {SERVICE} -a {id} -X {}\n",
             &*hex
         ));
         drop(hex);
@@ -459,8 +638,13 @@ mod secret {
         Ok(())
     }
 
-    pub fn get_typed(_dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
-        validate_id(id).map_err(|_| GatewayError::InvalidKey)?;
+    pub fn get_typed(dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
+        #[cfg(debug_assertions)]
+        if use_file_backend() {
+            return super::file_secret::get_typed(dir, id);
+        }
+        let _ = dir;
+        validate_slot(id).map_err(|_| GatewayError::InvalidKey)?;
         let out = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", SERVICE, "-a", id, "-w"])
             .stderr(Stdio::piped())
@@ -491,8 +675,13 @@ mod secret {
         })
     }
 
-    pub fn delete(_dir: &Path, id: &str) -> Result<()> {
-        validate_id(id)?;
+    pub fn delete(dir: &Path, id: &str) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if use_file_backend() {
+            return super::file_secret::delete(dir, id);
+        }
+        let _ = dir;
+        validate_slot(id)?;
         Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", SERVICE, "-a", id])
             .stdout(Stdio::null())
@@ -507,7 +696,7 @@ use file_secret as secret;
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod file_secret {
-    use super::{ensure_private_dir, validate_id};
+    use super::{atomic_write, ensure_private_dir, validate_slot};
     use crate::gateway::GatewayError;
     use crate::{Result, SecretString};
     use std::fs;
@@ -516,22 +705,26 @@ mod file_secret {
     use std::path::{Path, PathBuf};
 
     fn path(dir: &Path, id: &str) -> Result<PathBuf> {
-        validate_id(id)?;
+        validate_slot(id)?;
         Ok(dir.join("keys").join(id))
     }
 
-    pub fn set(dir: &Path, id: &str, value: &str) -> Result<()> {
+    pub fn set(dir: &Path, id: &str, value: &str, allow_update: bool) -> Result<()> {
         let keys = dir.join("keys");
         ensure_private_dir(&keys)?;
         let p = path(dir, id)?;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p)?;
-        f.write_all(value.as_bytes())?;
-        f.sync_all().ok();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        if allow_update {
+            atomic_write(&p, value.as_bytes(), 0o600)?;
+        } else {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)?;
+            f.write_all(value.as_bytes())?;
+            f.sync_all().ok();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        }
         if let Ok(meta) = fs::metadata(&p)
             && meta.permissions().mode() & 0o077 != 0
         {
@@ -651,7 +844,7 @@ pub mod tests {
         fs::create_dir_all(dir.join("keys")).unwrap();
         fs::set_permissions(dir.join("keys"), fs::Permissions::from_mode(0o755)).unwrap();
 
-        file_secret::set(&dir, "k1", "dummy-secret").unwrap();
+        file_secret::set(&dir, "k1", "dummy-secret", false).unwrap();
         let p = dir.join("keys/k1");
         assert_eq!(
             fs::metadata(&p).unwrap().permissions().mode() & 0o777,
@@ -667,9 +860,25 @@ pub mod tests {
         assert!(file_secret::get(&dir, "k1").is_err());
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
 
+        // Management token fixed slot supports atomic replace and 0600 enforcement, while
+        // `validate_id` still rejects `mgmt-token` so API key APIs never touch it.
+        assert!(validate_id(MGMT_TOKEN_SLOT).is_err());
+        file_secret::set(&dir, MGMT_TOKEN_SLOT, "mgmt_acc1_g1_first", true).unwrap();
+        assert_eq!(
+            &*file_secret::get(&dir, MGMT_TOKEN_SLOT).unwrap(),
+            "mgmt_acc1_g1_first"
+        );
+        file_secret::set(&dir, MGMT_TOKEN_SLOT, "mgmt_acc1_g2_second", true).unwrap();
+        assert_eq!(
+            &*file_secret::get(&dir, MGMT_TOKEN_SLOT).unwrap(),
+            "mgmt_acc1_g2_second"
+        );
+        file_secret::delete(&dir, MGMT_TOKEN_SLOT).unwrap();
+        assert!(file_secret::get(&dir, MGMT_TOKEN_SLOT).is_err());
+
         // Reject path traversal IDs (S-01).
         assert!(file_secret::get(&dir, "../state.json").is_err());
-        assert!(file_secret::set(&dir, "/tmp/evil", "x").is_err());
+        assert!(file_secret::set(&dir, "/tmp/evil", "x", false).is_err());
         assert!(file_secret::delete(&dir, "../state.json").is_err());
 
         file_secret::delete(&dir, "k1").unwrap();
@@ -686,6 +895,8 @@ pub mod tests {
             keys: vec![SavedKey {
                 id: "k1".into(),
                 label: "dev".into(),
+                remote_key_id: None,
+                project_id: None,
             }],
             last: Some("k1".into()),
             ..State::default()
@@ -746,6 +957,93 @@ pub mod tests {
                 fetched: true,
             }
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mgmt_cache_match_key_and_state_mgmt_validation() {
+        let cache = MgmtCache {
+            account_id: "acc_01".into(),
+            display_name: "Example Org".into(),
+            keys: vec![
+                MgmtKeyMeta {
+                    key_id: "rk-1".into(),
+                    project_id: "pj-1".into(),
+                    key_alias: "unique-dev".into(),
+                    blocked: false,
+                    next_budget_reset_at: Some("2027-01-01T00:00:00Z".into()),
+                    ..MgmtKeyMeta::default()
+                },
+                MgmtKeyMeta {
+                    key_id: "rk-2".into(),
+                    project_id: "pj-1".into(),
+                    key_alias: "dup-alias".into(),
+                    blocked: true,
+                    ..MgmtKeyMeta::default()
+                },
+                MgmtKeyMeta {
+                    key_id: "rk-3".into(),
+                    project_id: "pj-2".into(),
+                    key_alias: "dup-alias".into(),
+                    blocked: false,
+                    ..MgmtKeyMeta::default()
+                },
+            ],
+            ..MgmtCache::default()
+        };
+        // 1. Exact remote_key_id match wins even when alias is duplicated.
+        let by_id = SavedKey {
+            id: "k1".into(),
+            label: "dup-alias".into(),
+            remote_key_id: Some("rk-2".into()),
+            project_id: Some("pj-1".into()),
+        };
+        assert_eq!(
+            cache.match_key(&by_id).map(|k| k.key_id.as_str()),
+            Some("rk-2")
+        );
+        assert!(cache.match_key(&by_id).unwrap().blocked);
+
+        // 2. Manual key matches when key_alias is unique across projects.
+        let by_alias = SavedKey {
+            id: "k2".into(),
+            label: "unique-dev".into(),
+            remote_key_id: None,
+            project_id: None,
+        };
+        assert_eq!(
+            cache.match_key(&by_alias).map(|k| k.key_id.as_str()),
+            Some("rk-1")
+        );
+
+        // 3. Duplicate alias across multiple projects refuses ambiguous match.
+        let ambiguous = SavedKey {
+            id: "k3".into(),
+            label: "dup-alias".into(),
+            remote_key_id: None,
+            project_id: None,
+        };
+        assert!(cache.match_key(&ambiguous).is_none());
+
+        // State::load rejects tampered mgmt.account_id and preserves valid mgmt metadata.
+        let dir = tmpdir("mgmt-meta");
+        let st = State {
+            mgmt: Some(MgmtMeta {
+                account_id: "acc_01JXYZ".into(),
+                display_name: "Example Org".into(),
+            }),
+            ..State::default()
+        };
+        st.save(&dir).unwrap();
+        let loaded = State::load(&dir).unwrap();
+        assert_eq!(loaded.mgmt, st.mgmt);
+
+        fs::write(
+            dir.join("state.json"),
+            r#"{"keys":[],"mgmt":{"account_id":"../evil","display_name":"x"}}"#,
+        )
+        .unwrap();
+        assert!(State::load(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

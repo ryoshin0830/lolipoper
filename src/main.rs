@@ -1,5 +1,7 @@
+mod browser;
 mod gateway;
 mod launch;
+mod mgmt;
 mod panel;
 mod store;
 mod theme;

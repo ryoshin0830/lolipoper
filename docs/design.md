@@ -133,6 +133,20 @@ Base URL is fixed to `https://ai-gateway.lolipop.jp`. Only debug builds read
   output_modality, byokRequired, zdr }] }`. The first entry is `auto`. lolipoper keeps
   only models with `output_modality == "text"` (this drops `auto`, image and other models).
 
+## Management API (optional)
+
+A management token (`mgmt_<accountId>_g<gen>_<random>`) is completely optional and configured only from the outer launcher (`t`). When absent, all existing features run with zero extra UI or API calls.
+
+- **Allowed endpoints only** (on `https://ai-gateway.lolipop.jp/console/v1`, same `platform-verifier` TLS / `max_redirects(0)` / 2 MiB limits):
+  - `GET /accounts/{accountId}` (verify token, resolve organization display name)
+  - `GET /accounts/{accountId}/projects` (list active projects)
+  - `GET /accounts/{accountId}/projects/{projectId}/keys` (read `blocked`, budget, `nextBudgetResetAt`, and match saved keys by `remote_key_id` or unique `keyAlias`)
+  - `GET /accounts/{accountId}/activity?start=YYYY-MM-DD&end=YYYY-MM-DD` (single JST month-to-date request aggregated into today/month totals per org and per project)
+  - `POST /accounts/{accountId}/projects/{projectId}/keys` and `POST .../keys/provisioning/{operationId}/confirm` (issue and activate new API keys with client-generated UUID v4 `operationId`/`attemptId`, supporting `recovery: true` retry on timeout and `confirm` retry within 60 minutes)
+- **No destructive operations**: `DELETE`, key revocation/blocking, and member/project/rule mutations are intentionally not implemented.
+- **Strict isolation from herdr panels and shims**: The management token is stored in the same Keychain / `0600` file backend under a dedicated `mgmt-token` slot (rejected by API-key `validate_id`, so `lolipoper token` and CLI shims can never read it). Only the outer launcher reads the management token and writes non-secret summaries (`blocked`, `nextBudgetResetAt`, org/project costs, auth error state) to `mgmt-cache.json` (`0600`). Inside herdr, `panel.rs` reads `mgmt-cache.json` only and never touches the management token.
+- **Console browser opener (`o`)**: Opens the fixed origin `https://ai-gateway.lolipop.jp` (or `/accounts/<accountId>` / `/accounts/<accountId>/tokens` when a validated `accountId` is configured) directly without a shell (`/usr/bin/open` on macOS, `wslview` -> `explorer.exe` on WSL2, `xdg-open` on Linux), falling back to a copyable URL toast on failure.
+
 ## Models
 
 lolipoper tracks a **single active model ID** (`models-state.json`) applied across all
@@ -197,9 +211,9 @@ The non-secret list (key id, label) and the last used key live in
 
 Full-screen, built with ratatui (`Table`, `List`, `LineGauge`, `Scrollbar`, rounded `Block` with padding, and real cursor positioning via `Frame::set_cursor_position`). Automatically detects Light / Dark terminal backgrounds via `terminal-light` (falling back to 16-color ANSI or monochrome when `NO_COLOR` is set). Locale follows `LC_ALL` -> `LC_MESSAGES` -> `LANG` (`ja*` -> Japanese, otherwise English).
 
-1. **Single-screen launcher**: centered container (max 96 cols on wide terminals), header with unofficial notice (and `● running` badge when the background herdr session is active, enabling `Enter resume` and `s stop`), `Table` key list (accent rail `▎ `, last-used dot `●`, Unicode-width truncation, balance/usage, expiry), rounded empty-state / add-key / `?` details / delete-confirmation cards, and keycap-style footer.
-2. **Unified right-side panel (`lolipoper`)**: top `GATEWAY` section pinned to exact content height (key label, `LineGauge` budget bar when limited, usage, expiry, and the single active model) directly above a searchable `MODELS` `List` and a compact inline `GUIDE` section (auto-collapsed on narrow/short panes), plus inline `?` guide view and `q` quit confirmation modal. Never keeps raw keys in memory; reads from key storage per poll, polls at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
-3. **Guide hub (`Ctrl+B ?`), quit confirmation (`Ctrl+B q`), and model selector (`Ctrl+B m`)**: `Ctrl+B ?` opens a no-double-border guide popup with 1-key actions (`i` restore panel, `n` new shell, `m` models, `q` quit); `Ctrl+B q` opens a confirmation popup (`y` only; `Enter` never quits) showing active workspaces/panes/harnesses before stopping the isolated herdr server. Selecting a model applies it across `claude`, `codex`, and `pi` strictly inside `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`, and offers to safely restart and resume any running harnesses.
+1. **Single-screen launcher**: centered container (max 96 cols on wide terminals), header with unofficial notice (and `● running` badge when the background herdr session is active, plus a 1-line org cost summary only when a management token is configured), `Table` key list (accent rail `▎ `, last-used dot `●`, Unicode-width truncation, balance/usage, blocked/next-reset indicators, expiry), rounded empty-state / add-key / management-token / API-key-issuance wizard / `?` details / delete-confirmation cards, `o` console launcher, and keycap-style footer.
+2. **Unified right-side panel (`lolipoper`)**: top `GATEWAY` section pinned to exact content height (key label, `LineGauge` budget bar when limited, usage + next-reset date, expiry, optional cached project/org cost row when a management token is configured, and the single active model) directly above a searchable `MODELS` `List` and a compact inline `GUIDE` section (with `o` console shortcut; auto-collapsed on narrow/short panes), plus inline `?` guide view and `q` quit confirmation modal. Never keeps raw keys in memory, never accesses the management token (reads `mgmt-cache.json` only), polls `/v1/key` at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
+3. **Guide hub (`Ctrl+B ?`), quit confirmation (`Ctrl+B q`), and model selector (`Ctrl+B m`)**: `Ctrl+B ?` opens a no-double-border guide popup with 1-key actions (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit); `Ctrl+B q` opens a confirmation popup (`y` only; `Enter` never quits) showing active workspaces/panes/harnesses before stopping the isolated herdr server. Selecting a model applies it across `claude`, `codex`, and `pi` strictly inside `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`, and offers to safely restart and resume any running harnesses.
 
 ## Distribution
 

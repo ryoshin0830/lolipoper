@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::tls::{RootCerts, TlsConfig};
 
 pub const BASE_URL: &str = "https://ai-gateway.lolipop.jp";
-const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 128;
 
 /// Returns true only for loopback URLs (`http(s)://127.0.0.1`, `localhost`, `[::1]`) (S-12).
@@ -257,7 +257,7 @@ struct Model {
     output_modality: Option<String>,
 }
 
-fn shared_agent() -> &'static ureq::Agent {
+pub(crate) fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let b = ureq::Agent::config_builder()
@@ -272,7 +272,7 @@ fn shared_agent() -> &'static ureq::Agent {
     })
 }
 
-fn retry_after(res: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+pub(crate) fn retry_after(res: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     res.headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
