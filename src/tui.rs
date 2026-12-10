@@ -3,6 +3,7 @@
 use crate::gateway::{self, BudgetState, ExpiryState, GatewayError, KeyInfo};
 use crate::launch;
 use crate::store::{self, SavedKey, State};
+use crate::theme::{self, Theme};
 use crate::{Result, SecretString, is_ja, t};
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -14,34 +15,20 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Cell, Clear, HighlightSpacing, ListState, Padding, Paragraph, Row, Table,
+    TableState, Wrap,
+};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-fn no_color() -> bool {
-    static NC: OnceLock<bool> = OnceLock::new();
-    *NC.get_or_init(|| std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()))
-}
-
-pub(crate) fn fg(color: Color) -> Style {
-    if no_color() {
-        Style::default()
-    } else {
-        Style::default().fg(color)
-    }
-}
-
-pub(crate) fn bold_fg(color: Color) -> Style {
-    fg(color).add_modifier(Modifier::BOLD)
-}
 
 /// Ensures bracketed paste is always disabled even on early `?` return or panic (P0-5).
 struct PasteGuard;
@@ -105,21 +92,33 @@ pub(crate) fn yen(v: f64) -> String {
     }
 }
 
-/// Shared expiry string + semantic style for launcher and status panel.
-pub(crate) fn format_expiry(info: &KeyInfo, ja: bool) -> (String, Style) {
+/// Shared expiry string + semantic style for launcher and sidebar (never appends `!`).
+pub(crate) fn format_expiry(
+    info: &KeyInfo,
+    ja: bool,
+    theme: &Theme,
+    with_expired_label: bool,
+) -> (String, Style) {
     match (&info.expires_at, info.expiry_state()) {
         (None, _) => (
             if ja { "無期限" } else { "no expiry" }.into(),
-            fg(Color::DarkGray),
+            theme.text_muted,
         ),
-        (Some(e), ExpiryState::Expired) => (
-            format!("{} ✗", e.get(..10).unwrap_or(e)),
-            bold_fg(Color::Red),
-        ),
-        (Some(e), ExpiryState::Soon) => {
-            (format!("{} !", e.get(..10).unwrap_or(e)), fg(Color::Yellow))
+        (Some(e), ExpiryState::Expired) => {
+            let d = e.get(..10).unwrap_or(e);
+            let txt = if with_expired_label {
+                if ja {
+                    format!("期限切れ ({d})")
+                } else {
+                    format!("expired ({d})")
+                }
+            } else {
+                d.into()
+            };
+            (txt, theme.status_error.add_modifier(Modifier::BOLD))
         }
-        (Some(e), _) => (e.get(..10).unwrap_or(e).into(), fg(Color::DarkGray)),
+        (Some(e), ExpiryState::Soon) => (e.get(..10).unwrap_or(e).into(), theme.status_warn),
+        (Some(e), _) => (e.get(..10).unwrap_or(e).into(), theme.text_muted),
     }
 }
 
@@ -141,43 +140,27 @@ pub(crate) fn truncate_width(s: &str, max_w: usize) -> String {
     out
 }
 
-pub(crate) fn pad_width(s: &str, width: usize) -> String {
-    let t = truncate_width(s, width);
-    let pad = width.saturating_sub(t.width());
-    if pad == 0 {
-        t
-    } else {
-        format!("{t}{}", " ".repeat(pad))
-    }
+/// Shared selection navigation (`Up`/`Down`/`j`/`k`/`PgUp`/`PgDn`/`g`/`G`/`Home`/`End`).
+fn nav_target(selected: Option<usize>, len: usize, code: KeyCode) -> Option<Option<usize>> {
+    let clamp = |delta: isize| {
+        (len > 0)
+            .then(|| (selected.unwrap_or(0) as isize + delta).clamp(0, (len - 1) as isize) as usize)
+    };
+    Some(match code {
+        KeyCode::Up | KeyCode::Char('k') => clamp(-1),
+        KeyCode::Down | KeyCode::Char('j') => clamp(1),
+        KeyCode::PageUp => clamp(-10),
+        KeyCode::PageDown => clamp(10),
+        KeyCode::Char('g') | KeyCode::Home => (len > 0).then_some(0),
+        KeyCode::Char('G') | KeyCode::End => len.checked_sub(1),
+        _ => return None,
+    })
 }
 
-/// Shared list navigation (`Up`/`Down`/`j`/`k`/`PgUp`/`PgDn`/`g`/`G`/`Home`/`End`).
 pub(crate) fn handle_list_nav(list: &mut ListState, len: usize, code: KeyCode) -> bool {
-    let delta: Option<isize> = match code {
-        KeyCode::Up | KeyCode::Char('k') => Some(-1),
-        KeyCode::Down | KeyCode::Char('j') => Some(1),
-        KeyCode::PageUp => Some(-10),
-        KeyCode::PageDown => Some(10),
-        KeyCode::Char('g') | KeyCode::Home => {
-            list.select((len > 0).then_some(0));
-            return true;
-        }
-        KeyCode::Char('G') | KeyCode::End => {
-            list.select(len.checked_sub(1));
-            return true;
-        }
-        _ => None,
-    };
-    if let Some(d) = delta {
-        if len == 0 {
-            list.select(None);
-        } else {
-            let cur = list.selected().unwrap_or(0) as isize;
-            list.select(Some((cur + d).clamp(0, (len - 1) as isize) as usize));
-        }
-        return true;
-    }
-    false
+    nav_target(list.selected(), len, code)
+        .map(|n| list.select(n))
+        .is_some()
 }
 
 /// Shared TUI loop helper: redraws if dirty and polls crossterm events.
@@ -229,7 +212,7 @@ pub enum Mode {
     },
     Confirm {
         msg: String,
-        color: Color,
+        is_danger: bool,
         target: ConfirmTarget,
     },
     Help,
@@ -256,30 +239,34 @@ pub enum Action {
 
 pub struct App {
     pub ja: bool,
+    pub theme: Theme,
     pub mode: Mode,
     pub state: State,
     /// `None` = loading, `Some(Ok)` = fetched, `Some(Err)` = error.
     pub infos: HashMap<String, Option<std::result::Result<KeyInfo, GatewayError>>>,
-    pub list: ListState,
+    pub table: TableState,
     pub started_at: Instant,
     pub tick: usize,
     next_id: u64,
 }
 
 impl App {
-    pub fn new(ja: bool, state: State) -> Self {
+    pub fn new(ja: bool, theme: Theme, state: State) -> Self {
         let sel = state
             .last
             .as_ref()
             .and_then(|l| state.keys.iter().position(|k| &k.id == l))
             .or((!state.keys.is_empty()).then_some(0));
         let infos = state.keys.iter().map(|k| (k.id.clone(), None)).collect();
+        let mut table = TableState::default();
+        table.select(sel);
         Self {
             ja,
+            theme,
             mode: Mode::Picker,
             state,
             infos,
-            list: ListState::default().with_selected(sel),
+            table,
             started_at: Instant::now(),
             tick: 0,
             next_id: 1,
@@ -301,7 +288,7 @@ impl App {
     }
 
     fn selected(&self) -> Option<&SavedKey> {
-        self.list.selected().and_then(|i| self.state.keys.get(i))
+        self.table.selected().and_then(|i| self.state.keys.get(i))
     }
 
     fn open_add(&mut self) {
@@ -344,7 +331,9 @@ impl App {
                 }
             }
             Mode::Picker => {
-                if handle_list_nav(&mut self.list, self.state.keys.len(), k.code) {
+                if let Some(next) = nav_target(self.table.selected(), self.state.keys.len(), k.code)
+                {
+                    self.table.select(next);
                     return Action::None;
                 }
                 match k.code {
@@ -355,7 +344,7 @@ impl App {
                             if let Some(reason) = self.launch_risk_reason(&k.id) {
                                 self.mode = Mode::Confirm {
                                     msg: reason.into(),
-                                    color: Color::Yellow,
+                                    is_danger: false,
                                     target: ConfirmTarget::LaunchRisk(k.id),
                                 };
                             } else {
@@ -368,7 +357,7 @@ impl App {
                         if let Some(k) = self.selected().cloned() {
                             self.mode = Mode::Confirm {
                                 msg: k.label,
-                                color: Color::Red,
+                                is_danger: true,
                                 target: ConfirmTarget::Delete(k.id),
                             };
                         }
@@ -510,7 +499,7 @@ impl App {
         }
         match res {
             Ok((id, info)) => {
-                self.list
+                self.table
                     .select(self.state.keys.iter().position(|k| k.id == id));
                 self.infos.insert(id, Some(Ok(info)));
                 self.mode = Mode::Picker;
@@ -526,41 +515,8 @@ impl App {
     pub fn on_deleted(&mut self, id: &str) {
         self.infos.remove(id);
         let n = self.state.keys.len();
-        self.list
-            .select((n > 0).then(|| self.list.selected().unwrap_or(0).min(n - 1)));
-    }
-
-    fn row_line(&self, k: &SavedKey, selected: bool, area_w: u16) -> Line<'static> {
-        let mark = if self.state.last.as_deref() == Some(k.id.as_str()) {
-            "* "
-        } else {
-            "  "
-        };
-        let (name_w, usage_w, show_exp) = key_table_cols(area_w as usize);
-        let (u_text, u_style, exp_text, exp_style) = self.format_key_cols(k, !show_exp);
-        let name_col = pad_width(&k.label, name_w);
-        let usage_col = if show_exp {
-            pad_width(&u_text, usage_w)
-        } else {
-            truncate_width(&u_text, usage_w)
-        };
-        let s = |st: Style| if selected { Style::default() } else { st };
-        let mut spans = vec![
-            Span::styled(mark, s(fg(Color::Cyan))),
-            Span::styled(name_col, s(Style::default().add_modifier(Modifier::BOLD))),
-            Span::raw("  "),
-            Span::styled(usage_col, s(u_style)),
-        ];
-        if show_exp {
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(exp_text, s(exp_style)));
-        }
-        let line = Line::from(spans);
-        if selected {
-            line.style(Style::default().add_modifier(Modifier::REVERSED))
-        } else {
-            line
-        }
+        self.table
+            .select((n > 0).then(|| self.table.selected().unwrap_or(0).min(n - 1)));
     }
 
     fn format_key_cols(&self, k: &SavedKey, compact: bool) -> (String, Style, String, Style) {
@@ -574,27 +530,27 @@ impl App {
                 } else {
                     txt.into()
                 };
-                (s, fg(Color::DarkGray), "-".into(), fg(Color::DarkGray))
+                (s, self.theme.text_muted, "-".into(), self.theme.text_muted)
             }
             Some(Err(e)) => {
-                let (pre, col) = if e.is_auth() {
-                    ("✗ ", Color::Red)
+                let st = if e.is_auth() {
+                    self.theme.status_error
                 } else {
-                    ("! ", Color::Yellow)
+                    self.theme.status_warn
                 };
                 (
-                    format!("{pre}{}", e.short_label(self.ja)),
-                    fg(col),
+                    e.short_label(self.ja),
+                    st,
                     "-".into(),
-                    fg(Color::DarkGray),
+                    self.theme.text_muted,
                 )
             }
             Some(Ok(i)) => {
-                let (exp_text, exp_style) = format_expiry(i, self.ja);
+                let (exp_text, exp_style) = format_expiry(i, self.ja, &self.theme, false);
                 if i.expiry_state() == ExpiryState::Expired {
                     return (
-                        self.s("✗ 期限切れ", "✗ expired").into(),
-                        fg(Color::Red),
+                        self.s("期限切れ", "expired").into(),
+                        self.theme.status_error,
                         exp_text,
                         exp_style,
                     );
@@ -602,33 +558,36 @@ impl App {
                 let usage = i.usage.unwrap_or(0.0);
                 let (u_text, u_style) = match i.budget_state() {
                     BudgetState::Exhausted => (
-                        self.s("✗ 上限到達", "✗ limit reached").into(),
-                        fg(Color::Red),
+                        self.s("上限到達", "limit reached").into(),
+                        self.theme.status_error,
                     ),
                     BudgetState::Low | BudgetState::Ok => {
                         let low = i.budget_state() == BudgetState::Low;
-                        let pre = if low { "! " } else { "" };
                         let (lim, rem) = (i.limit.unwrap_or(0.0), i.remaining().unwrap_or(0.0));
                         let s = match (compact, self.ja) {
-                            (true, true) => format!("{pre}残 {}", yen(rem)),
-                            (true, false) => format!("{pre}{} left", yen(rem)),
+                            (true, true) => format!("残 {}", yen(rem)),
+                            (true, false) => format!("{} left", yen(rem)),
                             (false, true) => {
-                                format!("{pre}残 {} ({} / {})", yen(rem), yen(usage), yen(lim))
+                                format!("残 {} ({} / {})", yen(rem), yen(usage), yen(lim))
                             }
                             (false, false) => {
-                                format!("{pre}{} left ({} / {})", yen(rem), yen(usage), yen(lim))
+                                format!("{} left ({} / {})", yen(rem), yen(usage), yen(lim))
                             }
                         };
-                        (s, fg(if low { Color::Yellow } else { Color::Green }))
+                        let st = if low {
+                            self.theme.status_warn
+                        } else {
+                            self.theme.status_ok
+                        };
+                        (s, st)
                     }
                     BudgetState::NoLimit => {
-                        let s = match (compact, self.ja) {
-                            (true, true) => format!("利用 {}", yen(usage)),
-                            (true, false) => format!("{} used", yen(usage)),
-                            (false, true) => format!("利用 {} (上限なし)", yen(usage)),
-                            (false, false) => format!("{} used (no limit)", yen(usage)),
+                        let s = if self.ja {
+                            format!("利用 {}", yen(usage))
+                        } else {
+                            format!("{} used", yen(usage))
                         };
-                        (s, Style::default())
+                        (s, self.theme.text_primary)
                     }
                 };
                 (u_text, u_style, exp_text, exp_style)
@@ -637,28 +596,28 @@ impl App {
     }
 
     pub fn render(&mut self, f: &mut Frame) {
-        let area = f.area();
-        if area.width < 48 || area.height < 12 {
+        let full = f.area();
+        if full.width < 48 || full.height < 12 {
             let msg = if self.ja {
                 format!(
                     "端末が狭すぎます (最小 48x12、現在 {}x{})",
-                    area.width, area.height
+                    full.width, full.height
                 )
             } else {
                 format!(
                     "Terminal too small (need 48x12, got {}x{})",
-                    area.width, area.height
+                    full.width, full.height
                 )
             };
-            let top = area.height.saturating_sub(2) / 2;
+            let top = full.height.saturating_sub(2) / 2;
             let [_, mid, _] = Layout::vertical([
                 Constraint::Length(top),
                 Constraint::Min(1),
                 Constraint::Min(0),
             ])
-            .areas(area);
+            .areas(full);
             f.render_widget(
-                Paragraph::new(Line::styled(msg, fg(Color::Yellow)))
+                Paragraph::new(Line::styled(msg, self.theme.status_warn))
                     .alignment(Alignment::Center)
                     .wrap(Wrap { trim: true }),
                 mid,
@@ -666,245 +625,132 @@ impl App {
             return;
         }
 
-        let wide = area.width >= 80;
+        // Outer padding + centered 96-col container on wide terminals (designer-v2 §3-1).
+        let hpad = if full.width >= 80 { 2 } else { 1 };
+        let vpad = u16::from(full.height >= 16);
+        let max_inner_w = 96u16;
+        let inner_w = full.width.saturating_sub(hpad * 2).min(max_inner_w);
+        let inner_x = full.x + (full.width.saturating_sub(inner_w)) / 2;
+        let area = Rect::new(
+            inner_x,
+            full.y + vpad,
+            inner_w,
+            full.height.saturating_sub(vpad * 2),
+        );
+
+        let wide = area.width >= 68;
         let has_confirm = matches!(self.mode, Mode::Confirm { .. });
-        // R1: 3-line header on >= 80 cols (blank line separates header from table headings).
-        let head_h = if wide { 3 } else { 1 };
-        let alert_h = u16::from(has_confirm);
+        let head_h = if wide { 3 } else { 2 };
+        let alert_h = if has_confirm { 3 } else { 0 };
 
         let [head, body, alert, sep, foot] = Layout::vertical([
             Constraint::Length(head_h),
-            Constraint::Min(3),
+            Constraint::Min(4),
             Constraint::Length(alert_h),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
         .areas(area);
 
-        // Header (M6: compact unofficial notice on < 76 cols, always truncated cleanly)
-        let tagline = if gateway::is_debug_base_url() {
-            if area.width < 76 {
-                self.s("[DEBUG] ローカルモック接続中", "[DEBUG] Local mock")
-            } else {
-                self.s(
-                    "[DEBUG] ローカルモック接続中 (本番ゲートウェイ不使用)",
-                    "[DEBUG] Connected to local mock (not production gateway)",
-                )
-            }
-        } else if area.width < 76 {
-            self.s(
+        // Header
+        let debug_mock = gateway::is_debug_base_url();
+        let tagline = match (debug_mock, area.width < 68) {
+            (true, true) => self.s("[DEBUG] ローカルモック接続中", "[DEBUG] Local mock"),
+            (true, false) => self.s(
+                "[DEBUG] ローカルモック接続中 (本番ゲートウェイ不使用)",
+                "[DEBUG] Connected to local mock (not production gateway)",
+            ),
+            (false, true) => self.s(
                 "非公式ランチャー (運営無関係)",
                 "Unofficial launcher (not affiliated)",
-            )
-        } else {
-            self.s(
+            ),
+            (false, false) => self.s(
                 "ロリポップ！AIゲートウェイ 非公式ランチャー (運営会社とは無関係)",
                 "Unofficial Lolipop! AI Gateway launcher (not affiliated)",
-            )
+            ),
         };
-        let max_tag = (area.width as usize).saturating_sub("lolipoper  ".len());
+        let tag_style = if debug_mock {
+            self.theme.status_warn
+        } else {
+            self.theme.text_muted
+        };
+        let max_tag = (area.width as usize).saturating_sub("lolipoper   ".len());
         let mut h_lines = vec![Line::from(vec![
-            Span::styled("lolipoper", bold_fg(Color::Magenta)),
-            Span::raw("  "),
-            Span::styled(truncate_width(tagline, max_tag), fg(Color::Yellow)),
+            Span::styled("lolipoper", self.theme.accent_brand),
+            Span::raw("   "),
+            Span::styled(truncate_width(tagline, max_tag), tag_style),
         ])];
         if wide {
             h_lines.push(Line::styled(
                 truncate_width(
                     self.s(
-                        "herdr 内で claude / codex / pi が自動接続 ⋅ 既存設定は変更しません",
-                        "Auto-routes claude / codex / pi in herdr ⋅ Existing configs untouched",
+                        "herdr 内で claude / codex / pi が自動接続 · 既存設定は変更しません",
+                        "Auto-routes claude / codex / pi in herdr · Existing configs untouched",
                     ),
                     area.width as usize,
                 ),
-                fg(Color::DarkGray),
+                self.theme.text_muted,
             ));
-            h_lines.push(Line::from(""));
         }
+        h_lines.push(Line::from(""));
         f.render_widget(Paragraph::new(h_lines), head);
 
         let hline = "─".repeat(area.width as usize);
         if self.state.keys.is_empty() {
-            let lines = vec![
-                Line::styled(hline.clone(), fg(Color::DarkGray)),
-                Line::from(""),
-                Line::from(format!(
-                    "  {}",
-                    self.s(
-                        "保存済みの API キーがありません。",
-                        "No saved API keys yet."
-                    )
-                )),
-                Line::from(""),
-                Line::from(format!(
-                    "  {}",
-                    self.s(
-                        "1. コンソールで API キーを作成: https://ai-gateway.lolipop.jp",
-                        "1. Create an API key in the console: https://ai-gateway.lolipop.jp",
-                    )
-                )),
-                Line::from(format!(
-                    "  {}",
-                    self.s(
-                        "2. Enter または a でキーを追加して起動",
-                        "2. Press Enter or a to add a key and start",
-                    )
-                )),
-                Line::from(""),
-                Line::styled(
-                    format!(
-                        "  [ {} ]",
-                        self.s("Enter / a: API キーを追加", "Enter / a: Add API key")
-                    ),
-                    bold_fg(Color::Cyan),
-                ),
-            ];
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+            self.render_empty_card(f, body);
         } else {
-            let [tbl_head, tbl_sep, tbl_list] = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .areas(body);
-            let (name_w, usage_w, show_exp) = key_table_cols(area.width as usize);
-            let header_line = if show_exp {
-                format!(
-                    "  {}  {}  {}",
-                    pad_width(self.s("キー名", "Key"), name_w),
-                    pad_width(self.s("上限残 / 利用額", "Remaining / Usage"), usage_w),
-                    self.s("有効期限", "Expires")
-                )
-            } else {
-                format!(
-                    "  {}  {}",
-                    pad_width(self.s("キー名", "Key"), name_w),
-                    self.s("残額 / 利用額", "Left / Usage")
-                )
-            };
-            f.render_widget(
-                Paragraph::new(Line::styled(header_line, fg(Color::DarkGray))),
-                tbl_head,
-            );
-            f.render_widget(
-                Paragraph::new(Line::styled(hline.clone(), fg(Color::DarkGray))),
-                tbl_sep,
-            );
-            let sel = self.list.selected();
-            let items: Vec<ListItem> = self
-                .state
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(idx, k)| ListItem::new(self.row_line(k, sel == Some(idx), area.width)))
-                .collect();
-            f.render_stateful_widget(List::new(items), tbl_list, &mut self.list);
+            self.render_key_table(f, body, wide);
         }
 
-        if let Mode::Confirm { msg, color, target } = &self.mode {
+        if let Mode::Confirm {
+            msg,
+            is_danger,
+            target,
+        } = &self.mode
+        {
+            let border_st = if *is_danger {
+                self.theme.status_error
+            } else {
+                self.theme.status_warn
+            };
+            let text_w = (alert.width as usize).saturating_sub(6).max(8);
             let text = match target {
                 ConfirmTarget::Delete(_) => {
                     let (pre, suf) = if self.ja {
-                        ("! 「", "」を削除しますか？ (鍵保存先からも消去) [y/N]")
+                        ("「", "」を削除しますか？ (鍵保存先からも消去)")
                     } else {
-                        ("! Delete \"", "\"? Also removed from key storage [y/N]")
+                        ("Delete \"", "\"? (Also removed from key storage)")
                     };
-                    let budget = (area.width as usize)
-                        .saturating_sub(pre.width() + suf.width())
-                        .max(6);
+                    let budget = text_w.saturating_sub(pre.width() + suf.width()).max(6);
                     format!("{pre}{}{suf}", truncate_width(msg, budget))
                 }
-                ConfirmTarget::LaunchRisk(_) => {
-                    let suf = " [y/N]";
-                    let budget = (area.width as usize).saturating_sub(2 + suf.width()).max(8);
-                    format!("! {}{suf}", truncate_width(msg, budget))
-                }
+                ConfirmTarget::LaunchRisk(_) => truncate_width(msg, text_w),
             };
-            f.render_widget(Paragraph::new(Line::styled(text, bold_fg(*color))), alert);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(border_st)
+                .padding(Padding::horizontal(2));
+            f.render_widget(
+                Paragraph::new(Line::styled(text, border_st.add_modifier(Modifier::BOLD)))
+                    .block(block),
+                alert,
+            );
         }
 
         f.render_widget(
-            Paragraph::new(Line::styled(hline, fg(Color::DarkGray))),
+            Paragraph::new(Line::styled(hline, self.theme.border_subtle)),
             sep,
         );
-        // R2 + M6: mode-aware footer; auto-shortens whenever full width exceeds terminal width.
-        let (foot_full, foot_short) = match &self.mode {
-            Mode::Confirm { .. } => (
-                self.s(
-                    "y 実行 ⋅ その他キー キャンセル",
-                    "y confirm ⋅ any other key cancel",
-                ),
-                self.s("y 実行 ⋅ 他 キャンセル", "y confirm ⋅ other cancel"),
-            ),
-            Mode::Help => (
-                self.s("? / Esc 閉じる", "? / Esc close"),
-                self.s("Esc 閉じる", "Esc close"),
-            ),
-            Mode::Add {
-                checking: Some(_), ..
-            } => (
-                self.s("Esc キャンセル", "Esc cancel"),
-                self.s("Esc キャンセル", "Esc cancel"),
-            ),
-            Mode::Add { .. } => (
-                self.s(
-                    "Enter 確認して保存 ⋅ Ctrl+U 全消去 ⋅ Esc キャンセル",
-                    "Enter verify & save ⋅ Ctrl+U clear ⋅ Esc cancel",
-                ),
-                self.s("↵ 保存 ⋅ ^U 消去 ⋅ Esc 戻", "↵ save ⋅ ^U clear ⋅ Esc"),
-            ),
-            Mode::Launching { failed: None, .. } => (
-                self.s("Esc キャンセル", "Esc cancel"),
-                self.s("Esc キャンセル", "Esc cancel"),
-            ),
-            Mode::Launching {
-                failed: Some(true), ..
-            } => (
-                self.s(
-                    "r 再試行 ⋅ Enter そのまま続行 ⋅ Esc 戻る",
-                    "r retry ⋅ Enter continue anyway ⋅ Esc back",
-                ),
-                self.s("r 再試行 ⋅ ↵ 続行 ⋅ Esc", "r retry ⋅ ↵ continue ⋅ Esc"),
-            ),
-            Mode::Launching {
-                failed: Some(false),
-                ..
-            } => (
-                self.s("r 再試行 ⋅ Esc 戻る", "r retry ⋅ Esc back"),
-                self.s("r 再試行 ⋅ Esc", "r retry ⋅ Esc"),
-            ),
-            Mode::Picker if self.state.keys.is_empty() => (
-                self.s(
-                    "Enter / a 追加 ⋅ ? 詳細 ⋅ q 終了",
-                    "Enter / a add ⋅ ? details ⋅ q quit",
-                ),
-                self.s("↵/a 追加 ⋅ ? ⋅ q", "↵/a add ⋅ ? ⋅ q"),
-            ),
-            Mode::Picker => (
-                self.s(
-                    "Enter 起動 ⋅ a 追加 ⋅ d 削除 ⋅ r 更新 ⋅ ? 詳細 ⋅ q 終了",
-                    "Enter launch ⋅ a add ⋅ d delete ⋅ r refresh ⋅ ? details ⋅ q quit",
-                ),
-                self.s(
-                    "↵ 起動 ⋅ a 追加 ⋅ d 削除 ⋅ r ⋅ ? ⋅ q",
-                    "Enter go ⋅ a add ⋅ d del ⋅ r ⋅ ? ⋅ q",
-                ),
-            ),
-        };
-        let foot_text = if foot_full.width() <= area.width as usize {
-            foot_full
-        } else {
-            foot_short
-        };
-        f.render_widget(
-            Paragraph::new(Line::styled(
-                truncate_width(foot_text, area.width as usize),
-                fg(Color::DarkGray),
-            )),
-            foot,
-        );
+        self.render_footer(f, foot);
 
-        // Overlays (R2: on < 96 cols, clear entire body to avoid 2-char edge fragments)
+        // Foreground modals with dimmed backdrop (anchor inside body when narrow to avoid header overlap, M4-a)
+        let modal_area = if full.width < 96 { body } else { full };
+        let prep_modal = |f: &mut Frame| {
+            if full.width < 96 {
+                f.render_widget(Clear, body);
+            }
+            theme::dim_area(f, full);
+        };
         match &self.mode {
             Mode::Add {
                 input,
@@ -912,115 +758,12 @@ impl App {
                 checking,
                 ..
             } => {
-                let mut lines = vec![
-                    Line::from(self.s(
-                        "コンソール (https://ai-gateway.lolipop.jp) のキーを貼り付け",
-                        "Paste a key from the console (https://ai-gateway.lolipop.jp)",
-                    )),
-                    Line::styled(
-                        self.s(
-                            "名前はコンソール上のキー名が自動取得されます。",
-                            "The key name is fetched automatically from the console.",
-                        ),
-                        fg(Color::DarkGray),
-                    ),
-                    Line::from(""),
-                ];
-                let masked = mask(input);
-                let mut row = vec![Span::raw(format!("{}: {masked}", self.s("キー", "Key")))];
-                if checking.is_none() {
-                    row.push(Span::styled(
-                        " ",
-                        Style::default().add_modifier(Modifier::REVERSED),
-                    ));
-                }
-                lines.push(Line::from(row));
-                if let Some(started) = checking {
-                    let secs = started.elapsed().as_secs();
-                    let spin = SPINNER[self.tick % SPINNER.len()];
-                    let msg = if started.elapsed() >= Duration::from_millis(150) {
-                        format!(
-                            "{spin} {} ({secs}s)",
-                            self.s("ゲートウェイに確認中…", "Verifying with gateway…")
-                        )
-                    } else {
-                        self.s("確認中…", "Verifying…").into()
-                    };
-                    lines.push(Line::styled(msg, fg(Color::Cyan)));
-                } else if let Some(err) = error {
-                    lines.push(Line::styled(format!("✗ {err}"), fg(Color::Red)));
-                    lines.push(Line::styled(
-                        self.s(
-                            "  キーを確認するか Ctrl+U で消去して貼り付け直してください。",
-                            "  Check the key or press Ctrl+U to clear and paste again.",
-                        ),
-                        fg(Color::DarkGray),
-                    ));
-                }
-                render_modal(
-                    f,
-                    area,
-                    body,
-                    self.s(" API キーを追加 ", " Add API key "),
-                    70,
-                    11,
-                    lines,
-                );
+                prep_modal(f);
+                self.render_add_modal(f, modal_area, input, error.as_deref(), *checking);
             }
             Mode::Help => {
-                let head = |s: &'static str| Line::styled(s, bold_fg(Color::Cyan));
-                let lines = if self.ja {
-                    vec![
-                        Line::from("ロリポップ！AIゲートウェイ利用者による非公式ツールです。"),
-                        Line::from(""),
-                        head("仕組み"),
-                        Line::from(" ・herdr 専用セッション「lolipoper」で起動します"),
-                        Line::from(" ・~/.claude / ~/.codex / ~/.pi / 通常の herdr は変更しません"),
-                        Line::from(
-                            " ・キーは各 CLI 起動時のみ読み出し、シェル環境変数に置きません",
-                        ),
-                        Line::from(
-                            " ・Claude Code の出力上限は既定 8192 (402 防止。環境変数で上書可)",
-                        ),
-                        Line::from(""),
-                        head("キーの保存先"),
-                        Line::from(" ・macOS: キーチェーン (サービス名 lolipoper)"),
-                        Line::from(" ・Linux / WSL2: ~/.config/lolipoper/keys/ (0600)"),
-                        Line::from(""),
-                        head("herdr 内ショートカット"),
-                        Line::from(" ・Ctrl+B m: モデル一覧・一括変更ポップアップ"),
-                        Line::from(" ・Ctrl+B i: 右側ペイン (状態 / モデル一覧) の表示切替"),
-                    ]
-                } else {
-                    vec![
-                        Line::from("Unofficial tool made by a Lolipop! AI Gateway user."),
-                        Line::from(""),
-                        head("How it works"),
-                        Line::from(" - Opens a dedicated herdr session \"lolipoper\""),
-                        Line::from(" - Does not modify ~/.claude, ~/.codex, ~/.pi, or usual herdr"),
-                        Line::from(
-                            " - Reads the key only when a CLI starts; never exported to shell",
-                        ),
-                        Line::from(" - Sets CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192 unless already set"),
-                        Line::from(""),
-                        head("Key storage"),
-                        Line::from(" - macOS: Keychain (service \"lolipoper\")"),
-                        Line::from(" - Linux / WSL2: ~/.config/lolipoper/keys/ (mode 0600)"),
-                        Line::from(""),
-                        head("Inside herdr"),
-                        Line::from(" - Ctrl+B m: Models & batch model switcher popup"),
-                        Line::from(" - Ctrl+B i: Toggle right-side Gateway / Models pane"),
-                    ]
-                };
-                render_modal(
-                    f,
-                    area,
-                    body,
-                    self.s(" lolipoper について ", " About lolipoper "),
-                    72,
-                    17,
-                    lines,
-                );
+                prep_modal(f);
+                self.render_help_modal(f, modal_area);
             }
             Mode::Launching {
                 label,
@@ -1029,92 +772,391 @@ impl App {
                 started,
                 ..
             } => {
-                let lines = match failed {
-                    None => {
-                        let spin = SPINNER[self.tick % SPINNER.len()];
-                        vec![Line::styled(
-                            format!(
-                                "{spin} {status} ({label}, {}s)",
-                                started.elapsed().as_secs()
-                            ),
-                            fg(Color::Cyan),
-                        )]
-                    }
-                    Some(can_continue) => {
-                        let mut v = vec![Line::styled(format!("✗ {status}"), fg(Color::Red))];
-                        if *can_continue {
-                            v.push(Line::styled(
-                                self.s(
-                                    "初回のため pi / codex はモデル未取得のままでは使えません。",
-                                    "First launch: pi / codex need the model list to work properly.",
-                                ),
-                                fg(Color::Yellow),
-                            ));
-                        }
-                        v
-                    }
-                };
-                render_modal(
-                    f,
-                    area,
-                    body,
-                    self.s(" 起動中 ", " Launching "),
-                    68,
-                    7,
-                    lines,
-                );
+                prep_modal(f);
+                self.render_launching_modal(f, modal_area, label, status, *failed, *started);
             }
             _ => {}
         }
     }
-}
 
-/// Renders a modal: full-width clean sheet over `body` on `< 96` cols (R2), centered box on wide screens.
-fn render_modal(
-    f: &mut Frame,
-    area: Rect,
-    body: Rect,
-    title: &'static str,
-    max_w: u16,
-    height: u16,
-    lines: Vec<Line<'static>>,
-) {
-    let rect = if area.width < 96 {
-        f.render_widget(Clear, body);
-        let h = height.min(body.height);
-        let y = body.y + body.height.saturating_sub(h) / 2;
-        Rect::new(body.x, y, body.width, h)
-    } else {
-        let w = max_w.min(area.width.saturating_sub(2));
-        let h = height.min(area.height);
-        let x = area.x + area.width.saturating_sub(w) / 2;
-        let y = area.y + area.height.saturating_sub(h) / 2;
-        Rect::new(x, y, w, h)
-    };
-    f.render_widget(Clear, rect);
-    let block = Block::bordered()
-        .title(title)
-        .padding(Padding::horizontal(1))
-        .border_style(fg(Color::Cyan));
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        rect,
-    );
-}
+    fn render_empty_card(&self, f: &mut Frame, body: Rect) {
+        let card = theme::centered_rect(body, 56, 11);
+        let cta = self.theme.keycap_footer(
+            &[("Enter / a", self.s("API キーを追加", "Add API key"))],
+            card.width.saturating_sub(6) as usize,
+        );
+        let lines = vec![
+            Line::styled(
+                self.s(
+                    "保存済みの API キーがありません。",
+                    "No saved API keys yet.",
+                ),
+                self.theme.text_primary.add_modifier(Modifier::BOLD),
+            ),
+            Line::from(""),
+            Line::styled(
+                self.s(
+                    "1. コンソールでキーを作成",
+                    "1. Create an API key in the console",
+                ),
+                self.theme.text_primary,
+            ),
+            Line::styled("   https://ai-gateway.lolipop.jp", self.theme.accent_brand),
+            Line::styled(
+                self.s(
+                    "2. Enter または a で貼り付けて開始",
+                    "2. Press Enter or a to paste and start",
+                ),
+                self.theme.text_primary,
+            ),
+            Line::from(""),
+            cta,
+        ];
+        let block = self.theme.modal_block(
+            self.s(" はじめに ", " Getting started "),
+            false,
+            card.width < 44,
+        );
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block),
+            card,
+        );
+    }
 
-/// 2-tier responsive table columns (M5: cap layout width at 104 so 140-col terminals stay compact).
-fn key_table_cols(w: usize) -> (usize, usize, bool) {
-    if w >= 80 {
-        let col_w = w.min(104);
-        let name_w = if w >= 100 { 32 } else { 26 };
-        let usage_w = col_w.saturating_sub(2 + name_w + 2 + 14).clamp(18, 38);
-        (name_w, usage_w, true)
-    } else {
-        let name_w = (w / 2).clamp(14, 24);
-        let usage_w = w.saturating_sub(2 + name_w + 2).max(12);
-        (name_w, usage_w, false)
+    fn render_key_table(&mut self, f: &mut Frame, body: Rect, show_exp: bool) {
+        let usage_w: u16 = if show_exp {
+            if body.width >= 86 { 32 } else { 29 }
+        } else {
+            (body.width / 2).clamp(16, 26)
+        };
+        let exp_w: u16 = 11;
+        let extra = if show_exp { exp_w as usize + 2 } else { 0 };
+        let name_budget = (body.width as usize)
+            .saturating_sub(6 + usage_w as usize + extra)
+            .max(10);
+
+        let mut header_cells = vec![
+            Cell::from(format!("  {}", self.s("キー名", "Key"))),
+            Cell::from(self.s("残高 / 利用額", "Balance / Usage")),
+        ];
+        let mut widths = vec![Constraint::Fill(1), Constraint::Length(usage_w)];
+        if show_exp {
+            header_cells.push(Cell::from(self.s("有効期限", "Expires")));
+            widths.push(Constraint::Length(exp_w));
+        }
+        let header = Row::new(header_cells)
+            .style(self.theme.text_muted)
+            .bottom_margin(1);
+
+        let rows: Vec<Row> = self
+            .state
+            .keys
+            .iter()
+            .map(|k| {
+                let is_last = self.state.last.as_deref() == Some(k.id.as_str());
+                let (u_text, u_style, exp_text, exp_style) = self.format_key_cols(k, !show_exp);
+                let name_line = Line::from(vec![
+                    if is_last {
+                        Span::styled("● ", self.theme.accent_brand)
+                    } else {
+                        Span::raw("  ")
+                    },
+                    Span::styled(
+                        truncate_width(&k.label, name_budget),
+                        if is_last {
+                            self.theme.text_primary.add_modifier(Modifier::BOLD)
+                        } else {
+                            self.theme.text_primary
+                        },
+                    ),
+                ]);
+                let mut cells = vec![
+                    Cell::from(name_line),
+                    Cell::from(Line::styled(
+                        truncate_width(&u_text, usage_w as usize),
+                        u_style,
+                    )),
+                ];
+                if show_exp {
+                    cells.push(Cell::from(Line::styled(exp_text, exp_style)));
+                }
+                Row::new(cells)
+            })
+            .collect();
+
+        let table = Table::new(rows, widths)
+            .header(header)
+            .column_spacing(2)
+            .highlight_symbol(self.theme.rail())
+            .highlight_spacing(HighlightSpacing::Always)
+            .row_highlight_style(self.theme.row_selected);
+        f.render_stateful_widget(table, body, &mut self.table);
+
+        // Draw continuous hairline in the 1-row margin below the Table header.
+        if body.height >= 2 {
+            let line_area = Rect::new(body.x, body.y + 1, body.width, 1);
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    "─".repeat(body.width as usize),
+                    self.theme.border_subtle,
+                )),
+                line_area,
+            );
+        }
+    }
+
+    fn render_footer(&self, f: &mut Frame, foot: Rect) {
+        let pairs: Vec<(&str, &str)> = match &self.mode {
+            Mode::Confirm { is_danger, .. } => vec![
+                (
+                    "y",
+                    if *is_danger {
+                        self.s("削除を実行", "confirm delete")
+                    } else {
+                        self.s("起動する", "launch")
+                    },
+                ),
+                (
+                    self.s("その他キー", "any key"),
+                    self.s("キャンセル", "cancel"),
+                ),
+            ],
+            Mode::Help => vec![("? / Esc", self.s("閉じる", "close"))],
+            Mode::Add {
+                checking: Some(_), ..
+            }
+            | Mode::Launching { failed: None, .. } => {
+                vec![("Esc", self.s("キャンセル", "cancel"))]
+            }
+            Mode::Add { .. } => vec![
+                ("Enter", self.s("確認して保存", "verify & save")),
+                ("Ctrl+U", self.s("全消去", "clear")),
+                ("Esc", self.s("キャンセル", "cancel")),
+            ],
+            Mode::Launching {
+                failed: Some(can_continue),
+                ..
+            } => {
+                let mut v = vec![("r", self.s("再試行", "retry"))];
+                if *can_continue {
+                    v.push(("Enter", self.s("そのまま続行", "continue anyway")));
+                }
+                v.push(("Esc", self.s("戻る", "back")));
+                v
+            }
+            Mode::Picker if self.state.keys.is_empty() => vec![
+                ("Enter / a", self.s("追加", "add")),
+                ("?", self.s("詳細", "details")),
+                ("q", self.s("終了", "quit")),
+            ],
+            Mode::Picker => vec![
+                ("Enter", self.s("起動", "launch")),
+                ("a", self.s("追加", "add")),
+                ("d", self.s("削除", "delete")),
+                ("r", self.s("更新", "refresh")),
+                ("?", self.s("詳細", "details")),
+                ("q", self.s("終了", "quit")),
+            ],
+        };
+        f.render_widget(
+            Paragraph::new(self.theme.keycap_footer(&pairs, foot.width as usize)),
+            foot,
+        );
+    }
+
+    fn render_add_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        input: &str,
+        error: Option<&str>,
+        checking: Option<Instant>,
+    ) {
+        let inner = self.theme.open_modal(
+            f,
+            area,
+            64,
+            12,
+            self.s(" API キーを追加 ", " Add API key "),
+            area.width < 66,
+        );
+
+        let [desc_a, gap_a, input_a, status_a] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Min(1),
+        ])
+        .areas(inner);
+        let _ = gap_a;
+
+        let desc = vec![
+            Line::styled(
+                self.s(
+                    "コンソール (https://ai-gateway.lolipop.jp) のキーを貼付",
+                    "Paste a key from the console (https://ai-gateway.lolipop.jp)",
+                ),
+                self.theme.text_primary,
+            ),
+            Line::styled(
+                self.s(
+                    "キー名はコンソールから自動取得されます。",
+                    "The key name is fetched automatically from the console.",
+                ),
+                self.theme.text_muted,
+            ),
+        ];
+        f.render_widget(Paragraph::new(desc), desc_a);
+
+        // Rounded input field + real terminal cursor via Frame::set_cursor_position
+        let masked = mask(input);
+        let field_block = self.theme.input_block(checking.is_none());
+        let field_inner = field_block.inner(input_a);
+        let shown = if masked.is_empty() && checking.is_none() {
+            Line::styled(
+                self.s("キーを貼り付け...", "Paste API key..."),
+                self.theme.text_muted,
+            )
+        } else {
+            Line::styled(masked.clone(), self.theme.text_primary)
+        };
+        f.render_widget(Paragraph::new(shown).block(field_block), input_a);
+
+        if checking.is_none() && field_inner.width > 0 && field_inner.height > 0 {
+            let cursor_x =
+                field_inner.x + (masked.width() as u16).min(field_inner.width.saturating_sub(1));
+            f.set_cursor_position((cursor_x, field_inner.y));
+        }
+
+        if let Some(started) = checking {
+            let secs = started.elapsed().as_secs();
+            let spin = SPINNER[self.tick % SPINNER.len()];
+            let msg = if started.elapsed() >= Duration::from_millis(150) {
+                format!(
+                    "{spin} {} ({secs}s)",
+                    self.s("ゲートウェイに確認中…", "Verifying with gateway…")
+                )
+            } else {
+                self.s("確認中…", "Verifying…").into()
+            };
+            f.render_widget(
+                Paragraph::new(Line::styled(msg, self.theme.accent_brand)),
+                status_a,
+            );
+        } else if let Some(err) = error {
+            let lines = vec![
+                Line::styled(format!("✗ {err}"), self.theme.status_error),
+                Line::styled(
+                    self.s(
+                        "キーを確認するか Ctrl+U で消去して貼り付け直してください。",
+                        "Check the key or press Ctrl+U to clear and paste again.",
+                    ),
+                    self.theme.text_muted,
+                ),
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), status_a);
+        }
+    }
+
+    fn render_help_modal(&self, f: &mut Frame, area: Rect) {
+        let inner = self.theme.open_modal(
+            f,
+            area,
+            74,
+            19,
+            self.s(" lolipoper について ", " About lolipoper "),
+            area.width < 66 || area.height <= 20,
+        );
+        let head = |s: &'static str| Line::styled(s, self.theme.accent_brand);
+        let body = |s: &'static str| Line::styled(s, self.theme.text_primary);
+        let mut lines = if self.ja {
+            vec![
+                body("ロリポップ！AIゲートウェイ利用者による非公式ツールです。"),
+                Line::from(""),
+                head("仕組み"),
+                body(" · herdr 専用セッション「lolipoper」で起動します"),
+                body(" · ~/.claude / ~/.codex / ~/.pi / 通常の herdr は変更しません"),
+                body(" · キーは各 CLI 起動時のみ読み出し、シェル環境変数に置きません"),
+                body(" · Claude Code の出力上限は既定 8192 (402 防止。環境変数で上書可)"),
+                Line::from(""),
+                head("キーの保存先"),
+                body(" · macOS: キーチェーン (サービス名 lolipoper)"),
+                body(" · Linux / WSL2: ~/.config/lolipoper/keys/ (0600)"),
+                Line::from(""),
+                head("herdr 内ショートカット"),
+                body(" · Ctrl+B m: モデル選択 (全ハーネスへ適用・稼働中は自動再開)"),
+                body(" · Ctrl+B i: 右側パネル (Gateway + Models) の表示切替"),
+            ]
+        } else {
+            vec![
+                body("Unofficial tool made by a Lolipop! AI Gateway user."),
+                Line::from(""),
+                head("How it works"),
+                body(" - Opens a dedicated herdr session \"lolipoper\""),
+                body(" - Does not modify ~/.claude, ~/.codex, ~/.pi, or usual herdr"),
+                body(" - Reads the key only when a CLI starts; never exported to shell"),
+                body(" - Sets CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192 unless already set"),
+                Line::from(""),
+                head("Key storage"),
+                body(" - macOS: Keychain (service \"lolipoper\")"),
+                body(" - Linux / WSL2: ~/.config/lolipoper/keys/ (mode 0600)"),
+                Line::from(""),
+                head("Inside herdr"),
+                body(" - Ctrl+B m: Select model for all harnesses (auto-resumes CLIs)"),
+                body(" - Ctrl+B i: Toggle right-side lolipoper panel (Gateway + Models)"),
+            ]
+        };
+        if (inner.height as usize) < lines.len() {
+            lines.retain(|l| l.width() > 0);
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+
+    fn render_launching_modal(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        label: &str,
+        status: &str,
+        failed: Option<bool>,
+        started: Instant,
+    ) {
+        let inner = self.theme.open_modal(
+            f,
+            area,
+            64,
+            8,
+            self.s(" 起動中 ", " Launching "),
+            area.width < 66,
+        );
+        let lines = match failed {
+            None => {
+                let spin = SPINNER[self.tick % SPINNER.len()];
+                vec![Line::styled(
+                    format!(
+                        "{spin} {status} ({label}, {}s)",
+                        started.elapsed().as_secs()
+                    ),
+                    self.theme.accent_brand,
+                )]
+            }
+            Some(can_continue) => {
+                let mut v = vec![Line::styled(format!("✗ {status}"), self.theme.status_error)];
+                if can_continue {
+                    v.push(Line::styled(
+                        self.s(
+                            "初回のため pi / codex はモデル未取得のままでは使えません。",
+                            "First launch: pi / codex need the model list to work properly.",
+                        ),
+                        self.theme.status_warn,
+                    ));
+                }
+                v
+            }
+        };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }
 
@@ -1201,13 +1243,15 @@ pub fn run(dir: &Path) -> Result<bool> {
         )
         .into());
     }
+    let theme = Theme::detect(Some(dir));
+    theme.save_cache(dir);
     let state = State::load(dir)?;
     let (tx, rx) = mpsc::channel::<BgMsg>();
     let ids: Vec<String> = state.keys.iter().map(|k| k.id.clone()).collect();
     spawn_key_fetches(dir, ids, tx.clone());
 
     let ja = is_ja();
-    let mut app = App::new(ja, state);
+    let mut app = App::new(ja, theme, state);
 
     ratatui::run(|term| -> Result<bool> {
         let _paste = PasteGuard::enable()?;
@@ -1393,18 +1437,20 @@ pub mod tests {
     }
 
     #[test]
-    fn single_screen_and_responsive_layouts() {
-        let mut ja = App::new(true, State::default());
-        assert!(render_at(&mut ja, 80, 24).contains("非公式ランチャー"));
-        let mut en = App::new(false, State::default());
-        assert!(render_at(&mut en, 80, 24).contains("Unofficial"));
+    fn single_screen_table_and_responsive_layouts() {
+        let mut ja = App::new(true, Theme::light(), State::default());
+        let empty_ja = render_at(&mut ja, 80, 24);
+        assert!(empty_ja.contains("非公式ランチャー") && empty_ja.contains("╭ はじめに"));
+        let mut en = App::new(false, Theme::dark(), State::default());
+        let empty_en = render_at(&mut en, 80, 24);
+        assert!(empty_en.contains("Unofficial") && empty_en.contains("╭ Getting started"));
 
-        let mut st = state(0, None);
+        let mut st = state(0, Some("k0"));
         st.keys.push(SavedKey {
             id: "k0".into(),
             label: "個人開発用キー（日本語名）".into(),
         });
-        let mut app = App::new(true, st);
+        let mut app = App::new(true, Theme::light(), st);
         app.infos.insert(
             "k0".into(),
             Some(Ok(KeyInfo {
@@ -1416,25 +1462,26 @@ pub mod tests {
                 expires_at: Some("2027-03-31T00:00:00Z".into()),
             })),
         );
-        // 140x36 keeps columns compact (no 60-col gap between usage and expiry).
+        // 140x36 uses centered 96-col container, accent rail `▎`, and last dot `●`.
         let wide = render_at(&mut app, 140, 36);
         let key_row = wide
             .lines()
             .find(|l| l.contains("2027-03-31"))
             .unwrap()
             .trim_end();
+        assert!(key_row.contains("▎ ●"), "{key_row}");
         assert!(key_row.contains("残 ¥3,750 (¥1,250 / ¥5,000)"), "{key_row}");
-        assert!(!key_row.contains(&" ".repeat(20)), "no huge gap: {key_row}");
-        // 60x18 shows short unofficial notice cleanly without mid-word clipping.
+        assert!(!key_row.contains('!'), "no ! next to expiry: {key_row}");
+
+        // 60x18 shows compact notice cleanly.
         let narrow = render_at(&mut app, 60, 18);
         assert!(narrow.contains("非公式ランチャー (運営無関係)"), "{narrow}");
-        let mut en60 = App::new(false, state(1, None));
+        let mut en60 = App::new(false, Theme::dark(), state(1, None));
         let en_out = render_at(&mut en60, 60, 18);
         assert!(
             en_out.contains("Unofficial launcher (not affiliated)"),
             "{en_out}"
         );
-        assert!(en_out.contains("q"), "{en_out}");
         // < 48x12 centered notice.
         let tiny = render_at(&mut app, 44, 10);
         assert!(tiny.contains("48x12"), "{tiny}");
@@ -1442,7 +1489,7 @@ pub mod tests {
 
     #[test]
     fn cursor_add_delete_help_flows() {
-        let mut app = App::new(false, state(3, Some("k2")));
+        let mut app = App::new(false, Theme::dark(), state(3, Some("k2")));
         assert_eq!(
             app.on_key(key(KeyCode::Enter)),
             Action::StartLaunch {
@@ -1452,27 +1499,30 @@ pub mod tests {
         );
         app.mode = Mode::Picker;
         app.on_key(key(KeyCode::Char('g')));
-        assert_eq!(app.list.selected(), Some(0));
+        assert_eq!(app.table.selected(), Some(0));
         app.on_key(key(KeyCode::Char('G')));
-        assert_eq!(app.list.selected(), Some(2));
+        assert_eq!(app.table.selected(), Some(2));
 
-        // Help clears full body on 80x24 (no edge fragments) and switches footer.
         app.on_key(key(KeyCode::Char('?')));
         let h = render_at(&mut app, 80, 24);
-        assert!(h.contains("Ctrl+B m") && h.contains("? / Esc close"), "{h}");
+        assert!(h.contains("Ctrl+B m") && h.contains("Ctrl+B i"), "{h}");
+        assert!(h.contains("? / Esc"), "{h}");
+        // M4-a: Help modal never collides with header row 2 (`h╭`).
+        assert!(!h.contains("h╭") && !h.contains("A╭"), "{h}");
         app.on_key(key(KeyCode::Esc));
 
-        // Delete confirmation updates footer.
         app.on_key(key(KeyCode::Char('d')));
         let d = render_at(&mut app, 80, 24);
-        assert!(d.contains("[y/N]") && d.contains("y confirm"), "{d}");
+        assert!(
+            d.contains("Delete \"key2\"") && d.contains("confirm delete"),
+            "{d}"
+        );
         assert_eq!(
             app.on_key(key(KeyCode::Char('y'))),
             Action::Delete("k2".into())
         );
 
-        // Add key + async cancel.
-        let mut empty = App::new(false, state(0, None));
+        let mut empty = App::new(false, Theme::light(), state(0, None));
         empty.on_key(key(KeyCode::Enter));
         empty.on_paste("  dummy-secret-1234\n");
         let Action::StartCheck { check_id, secret } = empty.on_key(key(KeyCode::Enter)) else {
@@ -1488,13 +1538,18 @@ pub mod tests {
     }
 
     #[test]
-    fn mask_and_yen_and_width() {
+    fn mask_and_yen_and_expiry_without_bang() {
         assert_eq!(mask("ab"), "**");
         assert_eq!(mask("12345678"), "********");
         assert_eq!(mask("123456789"), "*****6789");
         assert_eq!(yen(1250.0), "¥1,250");
         assert_eq!(yen(1250.5), "¥1,250.50");
-        assert_eq!(pad_width("日本語", 8), "日本語  ");
         assert_eq!(truncate_width("日本語テスト", 7), "日本語⋯");
+        let soon = KeyInfo {
+            expires_at: Some("2026-12-12T00:00:00Z".into()),
+            ..KeyInfo::default()
+        };
+        let (s, _) = format_expiry(&soon, true, &Theme::light(), true);
+        assert!(!s.contains('!'), "expiry must never contain !: {s}");
     }
 }

@@ -9,7 +9,7 @@ or `pi` runs the CLI through the gateway.
 
 - `npx lolipoper` or `curl ... | sh`, then run `lolipoper`.
 - Single-screen full-screen launcher TUI with key picker, remaining budget/usage, expiry, and `?` details overlay.
-- Inside the herdr session, `claude` / `codex` / `pi` use the gateway with no extra setup, a right-side Gateway status + supported models panel is displayed, and models can be batch-switched strictly inside lolipoper.
+- Inside the herdr session, `claude` / `codex` / `pi` use the gateway with no extra setup, a single unified right-side `lolipoper` panel shows Gateway status + supported models, and selecting a model applies it to all harnesses strictly inside lolipoper (offering to restart and resume any running harnesses).
 - **Nothing outside lolipoper changes.** Using `claude`, `codex`, `pi` or herdr outside
   lolipoper behaves exactly as before.
 
@@ -33,10 +33,10 @@ or `pi` runs the CLI through the gateway.
   - `onboarding = false`: herdr's first-run setup offers to install agent integrations,
     which write to `~/.claude`, `~/.codex` and similar, so it is skipped.
   - `[[ui.tab_bar_right]]` runs `lolipoper status-line` to show the active key and remaining/used amount across every tab, workspace, and zoomed pane.
-  - `[[keys.command]]` binds `Ctrl+B m` (models & batch switch popup) and `Ctrl+B i` (toggle right-side Gateway/Models panes in the active tab).
+  - `[[keys.command]]` binds `Ctrl+B m` (model selector popup) and `Ctrl+B i` (toggle the right-side `lolipoper` panel in the active tab).
   - herdr writes its own settings (theme and so on) back to this file, so lolipoper only
     sets these keys and keeps the rest.
-- Right-side panes (`Gateway` on top + `Models` on bottom; merged into a single pane when height < 26 rows; skipped automatically on narrow terminals) are added idempotently to the initial tab on startup.
+- A single unified right-side pane (`lolipoper`, containing an exact-height Gateway status card above a searchable Models list) is added idempotently to the initial tab on startup (skipped automatically on narrow terminals).
 - Running `lolipoper` from inside an active lolipoper herdr pane is refused to prevent nested self-attachment.
 - herdr keeps its sessions (socket, logs, `session.json`) under `$XDG_CONFIG_HOME/herdr`
   and its state under `$XDG_STATE_HOME/herdr`. lolipoper sets both for herdr only
@@ -68,7 +68,10 @@ working after an `npx` cache is cleaned.
 - `ANTHROPIC_AUTH_TOKEN=<key>`
 - `ANTHROPIC_API_KEY` is removed from the child environment. The gateway rejects requests
   that carry more than one auth header, so `apiKeyHelper` (which sends two) is not used.
-- Model: `ANTHROPIC_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL` (see Models).
+- Model: passes `--model <id>` and sets `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`,
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, and
+  `ANTHROPIC_DEFAULT_OPUS_MODEL` to the single selected model ID (preserving any variable
+  or `--model` flag explicitly set by the user).
 - `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`, unless the user already set it. Before each request
   the gateway reserves "input × price + max_tokens × output price" from the balance and
   returns 402 when that is short ([limits](https://ai-gateway.lolipop.jp/docs/api-reference/limits)).
@@ -83,11 +86,16 @@ Configured only with `-c` overrides on the command line; `~/.codex` is not writt
 - `model_provider="lolipop"`
 - `model_providers.lolipop` = `{ name, base_url = "https://ai-gateway.lolipop.jp/v1",
   wire_api = "responses", auth = { command = <lolipoper>, args = ["token"] } }`
+- `features.apps=false`: always disables ChatGPT app connectors (`mcp__codex_apps__*`),
+  which otherwise inject ~500 tools—exceeding Gemini's 512-tool limit (HTTP 400) and
+  inflating Claude input past 500k tokens.
 
 `auth.command` prints the key on stdout when Codex asks for it, so the key is not in any
 environment variable.
-- Model: `-c model="<id>"` (see Models). If the gateway lists no OpenAI model, the shim
-  says so and exits instead of starting Codex with a model the gateway would refuse.
+- Model: passes `--model=<id>` with the gateway `/v1/models` ID directly (no prefix stripping
+  or punctuation rewrite). When the active model is a Claude model (`claude-*` or
+  `anthropic/*`), adds `-c web_search="disabled"` so the gateway's policy does not reject
+  the request.
 
 ### pi
 
@@ -117,23 +125,24 @@ Base URL is fixed to `https://ai-gateway.lolipop.jp`. Only debug builds read
 
 ## Models
 
-At launch lolipoper calls `GET /v1/models`. For each CLI, if the CLI's own default model
-is in the list it is used as is; otherwise the model with the same prefix (`claude-` for
-Claude Code, `gpt-` for Codex) that shares the longest start with the default is chosen,
-then the longest end, then the first in list order.
-Users switch models with each CLI's `/model`.
-
-The gateway lists OpenAI models as `openai/` plus hyphens (`openai/gpt-5-6-sol`), but its
-[Codex guide](https://ai-gateway.lolipop.jp/docs/guides/sdks/codex) asks for Codex's own
-names (`gpt-5.6-sol`). For Codex, lolipoper takes only `openai/` models, drops `openai/`
-and turns a `-` between two digits into `.` (`openai/gpt-6-sol` → `gpt-6-sol`), then picks
-as above. With Codex's default `gpt-6.2-sol` missing, `gpt-6-sol` is chosen over
-`gpt-6-astra` by its matching end.
-
-The defaults are pinned in the source and updated by pull request, like herdr:
-`claude-opus-5-5` / `claude-haiku-5-5` (Claude Code's documented default) and
-`gpt-6.2-sol` (the first picker model in `codex debug models` for Codex 0.169).
+lolipoper tracks a **single active model ID** (`models-state.json`) applied across all
+three harnesses (`claude`, `codex`, `pi`). At launch lolipoper calls `GET /v1/models`
+(filtering to `output_modality == "text"` and dropping unusable entries such as
+`openai/gpt-oss-20b`). If the previous selection is still served it is kept; otherwise
+`claude-opus-5-5` (or the closest `claude-*` model, else the first listed model) is chosen.
 If listing models fails, the previous choice is kept.
+
+When the user picks a new model inside herdr, lolipoper writes `models-state.json` and
+`pi/settings.json`, then checks for running `claude` / `codex` / `pi` harnesses across
+non-panel panes using `herdr api snapshot` / `herdr agent list` and `herdr pane process-info`.
+If any interactive harness is running (matched strictly by foreground binary name/`argv0`/`argv[0]`,
+never arbitrary command-line arguments), a confirmation modal lets the user restart checked panes
+(idle harnesses checked by default; working unchecked; blocked/approval-waiting locked unchecked).
+Before sending anything, lolipoper re-verifies the pane is not blocked and still runs the expected
+harness, then exits without sending `Enter` (`Esc` → `Ctrl+U` → `Ctrl+C`×2 / `Ctrl+D`), polls
+`herdr pane process-info` until every foreground process matches `shell_pid` (fail-closed; never
+running a resume command on timeout), and runs `claude --continue`, `codex resume --last`, or
+`pi --continue`.
 
 ## Key storage
 
@@ -176,11 +185,11 @@ The non-secret list (key id, label) and the last used key live in
 
 ## TUI & herdr panels
 
-Full-screen, built with ratatui. Locale follows `LC_ALL` -> `LC_MESSAGES` -> `LANG` (`ja*` -> Japanese, otherwise English).
+Full-screen, built with ratatui (`Table`, `List`, `LineGauge`, `Scrollbar`, rounded `Block` with padding, and real cursor positioning via `Frame::set_cursor_position`). Automatically detects Light / Dark terminal backgrounds via `terminal-light` (falling back to 16-color ANSI or monochrome when `NO_COLOR` is set). Locale follows `LC_ALL` -> `LC_MESSAGES` -> `LANG` (`ja*` -> Japanese, otherwise English).
 
-1. **Single-screen launcher**: header with unofficial notice, key list (cursor starts on last used key `*`) showing key name (aligned by Unicode display width), remaining budget / usage, and expiry. `Enter` launches, `a` opens the add-key overlay (async `GET /v1/key`, `Esc` cancellable), `d` opens `[y/N]` delete confirmation, `r` refreshes, `?` opens the details overlay.
-2. **Gateway status pane (`Gateway`)**: shows active key label, key limit remaining (or usage when unlimited; explicitly notes organization balance is not exposed by `/v1/key`), expiry, and currently active models for `claude` / `codex` / `pi`. Never keeps raw keys in memory; reads from key storage per poll, polls at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
-3. **Supported models & batch switch (`Models` pane / `Ctrl+B m` popup)**: searchable, filterable list of text models with per-CLI compatibility badges (`[C  P]`, `[ X P]`, `[   P]`), 1-key batch presets (`1` High / `2` Balanced / `3` Fast / `0` Default), compatible multi-CLI apply on `Enter`, and per-CLI keys (`c`/`h`/`x`/`p`). Selections are saved strictly under `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`. Changes apply to the next CLI launch.
+1. **Single-screen launcher**: centered container (max 96 cols on wide terminals), header with unofficial notice, `Table` key list (accent rail `▎ `, last-used dot `●`, Unicode-width truncation, balance/usage, expiry), rounded empty-state / add-key / `?` details / delete-confirmation cards, and keycap-style footer.
+2. **Unified right-side panel (`lolipoper`)**: top `GATEWAY` section pinned to exact content height (key label, `LineGauge` budget bar when limited, usage, expiry, and the single active model) directly above a searchable `MODELS` `List` filling the remaining height (zero wasted void). Never keeps raw keys in memory; reads from key storage per poll, polls at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
+3. **Model selector (`Ctrl+B m` popup) & running-harness auto-resume**: selecting a single model applies it across `claude`, `codex`, and `pi` strictly inside `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`, and offers to safely restart and resume any running harnesses.
 
 ## Distribution
 

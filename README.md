@@ -28,7 +28,7 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, or your usual herdr config and sessions.
 - herdr runs as its own session (`lolipoper`) with its own config file, and keeps that session and its state in `~/.config/lolipoper/`, not in `~/.config/herdr/`.
-- Inside herdr, a right-side panel shows the active API key status (key limit/usage; organization balance is not exposed by `/v1/key`) and supported models. Use `Ctrl+B m` anywhere to open the model switcher popup, or `Ctrl+B i` to toggle the right panel in the current tab. Batch model changes apply only inside lolipoper and never modify external CLI configs.
+- Inside herdr, a single unified right-side panel (`lolipoper`) shows the active API key status and searchable model list. Choosing a model applies it to all harnesses (`claude` / `codex` / `pi`) strictly inside lolipoper and offers to safely restart and resume any running harnesses. Use `Ctrl+B m` anywhere to open the model selector popup, or `Ctrl+B i` to toggle the right panel in the current tab.
 - API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/keys/` (mode 0600, directory mode 0700) on Linux.
 - The key is read only when `claude` / `codex` / `pi` starts and is never exported to your pane shell. Note that Claude Code receives `ANTHROPIC_AUTH_TOKEN` as a process environment variable (due to the gateway's single-auth-header constraint) and may pass it to child processes it spawns, and any process running as your user can run `lolipoper token` over a pipe; set a spending limit and expiry on keys used with untrusted repositories.
 - No telemetry.
