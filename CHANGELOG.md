@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/ryoshin0830/lolipoper/compare/lolipoper-v0.1.0...lolipoper-v0.1.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ci:** grant id-token: write to the npm publish job ([#2](https://github.com/ryoshin0830/lolipoper/issues/2)) ([1fa1175](https://github.com/ryoshin0830/lolipoper/commit/1fa1175d3095b4b604c846ac6ea20fd151c06cb3))
+
 ## 0.1.0 (2026-12-10)
 
 
