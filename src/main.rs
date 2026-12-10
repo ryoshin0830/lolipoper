@@ -2,6 +2,7 @@ mod gateway;
 mod launch;
 mod panel;
 mod store;
+mod theme;
 mod tui;
 
 use std::path::PathBuf;

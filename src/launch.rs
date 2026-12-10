@@ -29,25 +29,21 @@ fn herdr_asset(os: &str, arch: &str) -> Option<(String, &'static str)> {
 }
 
 const CLAUDE_DEFAULT: &str = "claude-opus-5-5";
-const CLAUDE_HAIKU_DEFAULT: &str = "claude-haiku-5-5";
-const CODEX_DEFAULT: &str = "gpt-6.2-sol";
+const CLAUDE_MODEL_VARS: [&str; 5] = [
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+];
 
 pub const CLIS: [&str; 3] = ["claude", "codex", "pi"];
-const PANEL_STATUS_LABEL: &str = "Gateway";
-const PANEL_MODELS_LABEL: &str = "Models";
+const PANEL_SIDEBAR_LABEL: &str = "lolipoper";
+/// Legacy v1 pane labels kept solely so upgrading from v1 replaces old panes cleanly.
+const LEGACY_PANEL_LABELS: [&str; 2] = ["Gateway", "Models"];
 
-/// Minimum herdr pane-area width (excluding the ~26-col sidebar) to auto-open right panes (~114+ outer cols).
+/// Minimum herdr pane-area width (excluding the ~26-col sidebar) to auto-open right pane (~114+ outer cols).
 const AUTO_PANEL_MIN_AREA_WIDTH: u64 = 88;
-/// Minimum pane-area height (excluding 1-row tab bar) for stacked Plan A (= outer terminal >= 26 rows).
-const STACKED_PANEL_MIN_AREA_HEIGHT: u64 = 25;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelPreset {
-    High,
-    Balanced,
-    Fast,
-    Default,
-}
 
 fn shared_len<I: Iterator<Item = (u8, u8)>>(it: I) -> usize {
     it.take_while(|(a, b)| a == b).count()
@@ -68,80 +64,17 @@ pub fn choose(default: &str, prefix: &str, ids: &[String]) -> Option<String> {
         .map(|(_, i)| i.clone())
 }
 
-/// Codex's name for a gateway OpenAI model (`openai/gpt-5-6-sol` -> `gpt-5.6-sol`),
-/// preserving `-YYYY-MM-DD` date suffixes intact (P1-7).
-pub fn codex_name(id: &str) -> Option<String> {
-    let rest = id.strip_prefix("openai/")?;
-    let tokens: Vec<&str> = rest.split('-').collect();
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let is_short_ver = |s: &str| (1..=2).contains(&s.len()) && is_digits(s);
-    let is_year = |s: &str| s.len() == 4 && is_digits(s);
-
-    let mut out = String::with_capacity(rest.len());
-    for (i, tok) in tokens.iter().enumerate() {
-        if i > 0 {
-            let prev = tokens[i - 1];
-            let prev_prev_is_year = i >= 2 && is_year(tokens[i - 2]);
-            let join_dot = is_short_ver(prev) && is_short_ver(tok) && !prev_prev_is_year;
-            out.push(if join_dot { '.' } else { '-' });
-        }
-        out.push_str(tok);
-    }
-    Some(out)
-}
-
 pub fn pick_models(ids: &[String]) -> Models {
-    let codex: Vec<_> = ids.iter().filter_map(|i| codex_name(i)).collect();
-    let claude = choose(CLAUDE_DEFAULT, "claude-", ids);
-    let claude_haiku = choose(CLAUDE_HAIKU_DEFAULT, "claude-haiku-", ids)
-        .or_else(|| choose("claude-sonnet-5-5", "claude-sonnet-", ids));
-    let pi = claude.clone().or_else(|| ids.first().cloned());
+    let active = choose(CLAUDE_DEFAULT, "claude-", ids).or_else(|| ids.first().cloned());
     Models {
-        claude,
-        claude_haiku,
-        codex: choose(CODEX_DEFAULT, "gpt-", &codex).or_else(|| codex.first().cloned()),
-        pi,
+        active,
         fetched: !ids.is_empty(),
     }
 }
 
-/// Computes a batch model preset via `choose()` target tables. Unmatched CLIs keep current values.
-pub fn compute_preset(preset: ModelPreset, current: &Models, ids: &[String]) -> Models {
-    if preset == ModelPreset::Default {
-        return pick_models(ids);
-    }
-    let codex_ids: Vec<String> = ids.iter().filter_map(|i| codex_name(i)).collect();
-    let (cl_target, cl_pre, cx_target, cx_pre) = match preset {
-        ModelPreset::High => (CLAUDE_DEFAULT, "claude-opus-", CODEX_DEFAULT, "gpt-"),
-        ModelPreset::Balanced => ("claude-sonnet-5-5", "claude-sonnet-", "gpt-5.6-sol", "gpt-"),
-        ModelPreset::Fast => (CLAUDE_HAIKU_DEFAULT, "claude-haiku-", "gpt-6-mini", "gpt-"),
-        ModelPreset::Default => unreachable!(),
-    };
-    let mut next = current.clone();
-    next.fetched = !ids.is_empty();
-    let cl = choose(cl_target, cl_pre, ids).or_else(|| {
-        (preset == ModelPreset::High).then(|| choose(CLAUDE_DEFAULT, "claude-", ids))?
-    });
-    if let Some(m) = cl {
-        next.claude = Some(m.clone());
-        next.pi = Some(m);
-    }
-    let cx = if preset == ModelPreset::Fast {
-        codex_ids
-            .iter()
-            .find(|m| {
-                ["mini", "astra", "oss", "nano"]
-                    .iter()
-                    .any(|k| m.contains(k))
-            })
-            .cloned()
-    } else {
-        choose(cx_target, cx_pre, &codex_ids)
-    };
-    if let Some(m) = cx {
-        next.codex = Some(m);
-    }
-    next
+pub fn is_claude_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("claude-") || lower.starts_with("anthropic/")
 }
 
 fn hash_stream(
@@ -597,25 +530,17 @@ pub fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()>
     Ok(())
 }
 
-/// Applies model choices strictly inside `~/.config/lolipoper/` (`models-state.json` +
-/// `pi/settings.json`). Never touches `~/.claude`, `~/.codex`, `~/.pi`, or `state.json`.
+/// Applies the single active model strictly inside `~/.config/lolipoper/`
+/// (`models-state.json` + `pi/settings.json`). Never touches `~/.claude`, `~/.codex`, `~/.pi`, or `state.json`.
 pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
-    for opt in [
-        models.claude.as_deref(),
-        models.claude_haiku.as_deref(),
-        models.codex.as_deref(),
-        models.pi.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
+    if let Some(id) = models.active.as_deref()
+        && !gateway::is_valid_model_id(id)
     {
-        if !gateway::is_valid_model_id(opt) {
-            return Err(format!("invalid model id: {opt}").into());
-        }
+        return Err(format!("invalid model id: {id}").into());
     }
     store::save_models(dir, models)?;
-    if let Some(pi_model) = models.pi.as_deref() {
-        write_pi_default(dir, pi_model, None)?;
+    if let Some(id) = models.active.as_deref() {
+        write_pi_default(dir, id, None)?;
     }
     Ok(())
 }
@@ -626,19 +551,15 @@ pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), Gatew
     let _ = store::save_models_cache(dir, &ids);
     let picked = pick_models(&ids);
     let prev = store::load_models(dir);
-    let codex_set: Vec<String> = ids.iter().filter_map(|i| codex_name(i)).collect();
-    let keep = |opt: Option<String>, list: &[String]| {
-        opt.filter(|m| gateway::is_valid_model_id(m) && list.iter().any(|x| x == m))
-    };
+    let kept = prev
+        .active
+        .filter(|m| gateway::is_valid_model_id(m) && ids.iter().any(|x| x == m));
     let merged = Models {
-        claude: keep(prev.claude, &ids).or(picked.claude),
-        claude_haiku: keep(prev.claude_haiku, &ids).or(picked.claude_haiku),
-        codex: keep(prev.codex, &codex_set).or(picked.codex),
-        pi: keep(prev.pi, &ids).or(picked.pi),
+        active: kept.or(picked.active),
         fetched: !ids.is_empty(),
     };
     let _ = store::save_models(dir, &merged);
-    let _ = write_pi(dir, &ids, merged.pi.as_deref().or(merged.claude.as_deref()));
+    let _ = write_pi(dir, &ids, merged.active.as_deref());
     Ok(())
 }
 
@@ -706,20 +627,18 @@ fn herdr_cli(dir: &Path) -> Command {
 
 struct SnapInfo {
     area_w: u64,
-    area_h: u64,
     anchor_pane: Option<String>,
     tab_panels: Vec<String>,
     all_panels: Vec<String>,
 }
 
 fn is_panel_pane(p: &serde_json::Value) -> bool {
-    matches!(
-        p.get("label").and_then(|l| l.as_str()),
-        Some(PANEL_STATUS_LABEL | PANEL_MODELS_LABEL)
-    )
+    p.get("label")
+        .and_then(|l| l.as_str())
+        .is_some_and(|l| l == PANEL_SIDEBAR_LABEL || LEGACY_PANEL_LABELS.contains(&l))
 }
 
-fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
+fn inspect_snapshot_json(dir: &Path) -> Option<serde_json::Value> {
     let out = herdr_cli(dir)
         .args(["api", "snapshot"])
         .stderr(Stdio::null())
@@ -728,7 +647,11 @@ fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
     if !out.status.success() {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
+    let v = inspect_snapshot_json(dir)?;
     let snap = v.pointer("/result/snapshot").or_else(|| v.get("result"))?;
     let panes = snap.get("panes")?.as_array()?;
     if panes.is_empty() {
@@ -773,13 +696,20 @@ fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
         area_w: layout
             .and_then(|l| l.pointer("/area/width")?.as_u64())
             .unwrap_or(0),
-        area_h: layout
-            .and_then(|l| l.pointer("/area/height")?.as_u64())
-            .unwrap_or(23),
         anchor_pane,
         tab_panels,
         all_panels,
     })
+}
+
+fn fetch_pane_process_info(dir: &Path, pane_id: &str) -> Option<serde_json::Value> {
+    herdr_cli(dir)
+        .args(["pane", "process-info", "--pane", pane_id])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
 }
 
 fn process_info_matches_rev(v: &serde_json::Value, rev_flag: &str) -> bool {
@@ -790,20 +720,16 @@ fn process_info_matches_rev(v: &serde_json::Value, rev_flag: &str) -> bool {
                 p.get("name").and_then(|n| n.as_str()) == Some("lolipoper")
                     && p.get("argv")
                         .and_then(|a| a.as_array())
-                        .is_some_and(|argv| argv.iter().any(|a| a.as_str() == Some(rev_flag)))
+                        .is_some_and(|argv| {
+                            argv.iter().any(|a| a.as_str() == Some("sidebar"))
+                                && argv.iter().any(|a| a.as_str() == Some(rev_flag))
+                        })
             })
         })
 }
 
 fn pane_runs_current_lolipoper(dir: &Path, pane_id: &str, rev_flag: &str) -> bool {
-    herdr_cli(dir)
-        .args(["pane", "process-info", "--pane", pane_id])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
-        .is_some_and(|v| process_info_matches_rev(&v, rev_flag))
+    fetch_pane_process_info(dir, pane_id).is_some_and(|v| process_info_matches_rev(&v, rev_flag))
 }
 
 fn close_panes(dir: &Path, ids: &[String]) {
@@ -816,25 +742,25 @@ fn close_panes(dir: &Path, ids: &[String]) {
     }
 }
 
-fn split_and_label(
-    dir: &Path,
-    target_pane: &str,
-    direction: &str,
-    ratio: &str,
-    pane_mode: &str,
-    label: &str,
-) -> Option<String> {
+fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
+    let ratio = if area_w <= 60 {
+        "0.50"
+    } else if area_w < 90 {
+        "0.58"
+    } else {
+        "0.68"
+    };
     let out = herdr_cli(dir)
         .args([
             "pane",
             "split",
-            target_pane,
+            anchor_pane,
             "--direction",
-            direction,
+            "right",
             "--ratio",
             ratio,
             "--env",
-            &format!("LOLIPOPER_PANE={pane_mode}"),
+            "LOLIPOPER_PANE=sidebar",
             "--no-focus",
         ])
         .stderr(Stdio::null())
@@ -850,46 +776,15 @@ fn split_and_label(
         .and_then(|s| s.as_str())?
         .to_string();
     let _ = herdr_cli(dir)
-        .args(["pane", "rename", &new_id, label])
+        .args(["pane", "rename", &new_id, PANEL_SIDEBAR_LABEL])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     Some(new_id)
 }
 
-fn open_right_panels(dir: &Path, anchor_pane: &str, area_w: u64, area_h: u64) {
-    let ratio = if area_w <= 60 {
-        "0.50"
-    } else if area_w < 90 {
-        "0.58"
-    } else {
-        "0.68"
-    };
-    if area_h >= STACKED_PANEL_MIN_AREA_HEIGHT {
-        if let Some(top_id) = split_and_label(
-            dir,
-            anchor_pane,
-            "right",
-            ratio,
-            "status",
-            PANEL_STATUS_LABEL,
-        ) {
-            let _ = split_and_label(dir, &top_id, "down", "0.42", "models", PANEL_MODELS_LABEL);
-        }
-    } else {
-        let _ = split_and_label(
-            dir,
-            anchor_pane,
-            "right",
-            ratio,
-            "combined",
-            PANEL_STATUS_LABEL,
-        );
-    }
-}
-
-/// `lolipoper ensure-panel`: idempotently adds right-side pane(s) to the initial tab.
-/// Repairs stale shell panes restored by herdr after a server restart.
+/// `lolipoper ensure-panel`: idempotently adds the unified right-side `lolipoper` sidebar pane
+/// to the initial tab, replacing stale or older-version panes after upgrades/restarts.
 pub fn ensure_panel(dir: &Path) -> Result<()> {
     for _ in 0..35 {
         if inspect_snapshot(dir).is_some() {
@@ -907,10 +802,8 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
                     .ok()
                     .and_then(|h| h.get(..12).map(|s| format!("--rev={s}")));
                 if let Some(flag) = rev_flag.as_deref()
-                    && snap
-                        .all_panels
-                        .iter()
-                        .all(|id| pane_runs_current_lolipoper(dir, id, flag))
+                    && snap.all_panels.len() == 1
+                    && pane_runs_current_lolipoper(dir, &snap.all_panels[0], flag)
                 {
                     return Ok(());
                 }
@@ -919,7 +812,7 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
             if (had_panels || snap.area_w >= AUTO_PANEL_MIN_AREA_WIDTH)
                 && let Some(anchor) = snap.anchor_pane.as_deref()
             {
-                open_right_panels(dir, anchor, snap.area_w, snap.area_h);
+                let _ = split_sidebar(dir, anchor, snap.area_w);
             }
             return Ok(());
         }
@@ -928,7 +821,7 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `lolipoper toggle-panel` (`Ctrl+B i`): toggles right-side pane(s) in the active tab.
+/// `lolipoper toggle-panel` (`Ctrl+B i`): toggles the right-side sidebar pane in the active tab.
 pub fn toggle_panel(dir: &Path) -> Result<()> {
     let Some(snap) = inspect_snapshot(dir) else {
         return Ok(());
@@ -936,7 +829,391 @@ pub fn toggle_panel(dir: &Path) -> Result<()> {
     if !snap.tab_panels.is_empty() {
         close_panes(dir, &snap.tab_panels);
     } else if let Some(anchor) = snap.anchor_pane.as_deref() {
-        open_right_panels(dir, anchor, snap.area_w, snap.area_h);
+        let _ = split_sidebar(dir, anchor, snap.area_w);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessKind {
+    Claude,
+    Codex,
+    Pi,
+}
+
+impl HarnessKind {
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub fn from_agent_name(s: &str) -> Option<Self> {
+        let lower = s.to_ascii_lowercase();
+        if lower == "claude" || lower.starts_with("claude-") || lower == "claude_code" {
+            Some(Self::Claude)
+        } else if lower == "codex" || lower.starts_with("codex-") {
+            Some(Self::Codex)
+        } else if lower == "pi" {
+            Some(Self::Pi)
+        } else {
+            None
+        }
+    }
+
+    pub fn resume_command(self) -> &'static str {
+        match self {
+            Self::Claude => "claude --continue",
+            Self::Codex => "codex resume --last",
+            Self::Pi => "pi --continue",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessStatus {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Unknown,
+}
+
+impl HarnessStatus {
+    pub fn from_herdr(s: &str) -> Self {
+        match s {
+            "idle" => Self::Idle,
+            "working" => Self::Working,
+            "blocked" => Self::Blocked,
+            "done" => Self::Done,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_busy(self) -> bool {
+        matches!(self, Self::Working | Self::Blocked)
+    }
+
+    pub fn label(self, ja: bool) -> &'static str {
+        match (self, ja) {
+            (Self::Working, true) => "応答中",
+            (Self::Working, false) => "working",
+            (Self::Blocked, true) => "承認待ち",
+            (Self::Blocked, false) => "blocked",
+            (_, true) => "待機中",
+            (_, false) => "idle",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningHarness {
+    pub pane_id: String,
+    pub harness: HarnessKind,
+    pub status: HarnessStatus,
+    pub location: String,
+    pub resume_cmd: String,
+}
+
+const KNOWN_SHELLS: [&str; 9] = [
+    "zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "elvish", "nu",
+];
+
+fn basename(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s).trim_start_matches('-')
+}
+
+fn is_shell_name(name: &str) -> bool {
+    let base = basename(name);
+    KNOWN_SHELLS.contains(&base) || base == "login"
+}
+
+fn match_harness_token(tok: &str) -> Option<HarnessKind> {
+    let base = basename(tok);
+    if base == "claude" || tok.contains("/claude/versions/") || tok.contains("/.local/bin/claude") {
+        return Some(HarnessKind::Claude);
+    }
+    if base == "codex" || base.starts_with("codex-") || tok.contains("/@openai/codex") {
+        return Some(HarnessKind::Codex);
+    }
+    if base == "pi" || tok.ends_with("/pi/dist/cli.js") || tok.contains("/@mariozechner/pi") {
+        return Some(HarnessKind::Pi);
+    }
+    None
+}
+
+/// Identifies a running foreground harness from `herdr pane process-info` JSON.
+/// Returns `None` if only the shell is in the foreground (e.g. exited or `Ctrl+Z` suspended).
+pub fn detect_harness_in_process_info(
+    v: &serde_json::Value,
+    agent_hint: Option<HarnessKind>,
+) -> Option<HarnessKind> {
+    let pi = v.pointer("/result/process_info")?;
+    let shell_pid = pi.get("shell_pid").and_then(|x| x.as_u64());
+    let fg = pi.get("foreground_processes")?.as_array()?;
+    if fg.is_empty() {
+        return None;
+    }
+    let mut has_non_shell = false;
+    for proc in fg {
+        let pid = proc.get("pid").and_then(|x| x.as_u64());
+        let name = proc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if name == "lolipoper" {
+            continue;
+        }
+        if shell_pid.is_some() && pid == shell_pid {
+            continue;
+        }
+        if is_shell_name(name) {
+            continue;
+        }
+        has_non_shell = true;
+        if let Some(h) = match_harness_token(name) {
+            return Some(h);
+        }
+        if let Some(a0) = proc.get("argv0").and_then(|x| x.as_str())
+            && let Some(h) = match_harness_token(a0)
+        {
+            return Some(h);
+        }
+        if let Some(argv) = proc.get("argv").and_then(|x| x.as_array()) {
+            for a in argv.iter().take(4).filter_map(|x| x.as_str()) {
+                if let Some(h) = match_harness_token(a) {
+                    return Some(h);
+                }
+            }
+        }
+        if let Some(cmd) = proc.get("cmdline").and_then(|x| x.as_str()) {
+            for tok in cmd.split_whitespace().take(4) {
+                if let Some(h) = match_harness_token(tok) {
+                    return Some(h);
+                }
+            }
+        }
+    }
+    // If herdr's agent detector recognized a harness AND a non-shell foreground process is active
+    // (e.g. a version-named binary like `2.1.341`), accept the hint.
+    if has_non_shell { agent_hint } else { None }
+}
+
+/// Strictly confirms the pane has returned to its interactive shell.
+/// Returns `false` on any missing field or any non-shell foreground process so a resume
+/// command is NEVER sent into a still-running harness.
+pub fn is_shell_returned(v: &serde_json::Value) -> bool {
+    let Some(pi) = v.pointer("/result/process_info") else {
+        return false;
+    };
+    let shell_pid = pi.get("shell_pid").and_then(|x| x.as_u64());
+    let Some(fg) = pi.get("foreground_processes").and_then(|x| x.as_array()) else {
+        return false;
+    };
+    if fg.is_empty() {
+        return false;
+    }
+    let mut saw_shell = false;
+    for proc in fg {
+        let pid = proc.get("pid").and_then(|x| x.as_u64());
+        let name = proc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let is_shell = (shell_pid.is_some() && pid == shell_pid) || is_shell_name(name);
+        if !is_shell {
+            return false;
+        }
+        saw_shell = true;
+    }
+    saw_shell
+}
+
+/// 2-layer detection of running harnesses across all non-panel panes in the `lolipoper` session:
+/// Layer 1: `herdr api snapshot` (`agents` + `panes` + `tabs` + `workspaces`)
+/// Layer 2: `herdr pane process-info --pane <pane_id>` to verify foreground execution and catch `pi`.
+pub fn detect_running_harnesses(dir: &Path) -> Vec<RunningHarness> {
+    let Some(snap_v) = inspect_snapshot_json(dir) else {
+        return Vec::new();
+    };
+    let Some(snap) = snap_v
+        .pointer("/result/snapshot")
+        .or_else(|| snap_v.get("result"))
+    else {
+        return Vec::new();
+    };
+    let Some(panes) = snap.get("panes").and_then(|p| p.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut ws_labels: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    if let Some(wss) = snap.get("workspaces").and_then(|w| w.as_array()) {
+        for ws in wss {
+            if let (Some(id), Some(lbl)) = (
+                ws.get("workspace_id").and_then(|x| x.as_str()),
+                ws.get("label").and_then(|x| x.as_str()),
+            ) {
+                ws_labels.insert(id, lbl);
+            }
+        }
+    }
+
+    let mut tab_info: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    if let Some(tabs) = snap.get("tabs").and_then(|t| t.as_array()) {
+        for tab in tabs {
+            if let Some(tid) = tab.get("tab_id").and_then(|x| x.as_str()) {
+                let num = tab.get("number").and_then(|x| x.as_u64()).unwrap_or(1);
+                let ws_lbl = tab
+                    .get("workspace_id")
+                    .and_then(|x| x.as_str())
+                    .and_then(|id| ws_labels.get(id).copied())
+                    .or_else(|| tab.get("label").and_then(|x| x.as_str()))
+                    .unwrap_or("lolipoper");
+                tab_info.insert(tid, format!("Tab {num} · {ws_lbl}"));
+            }
+        }
+    }
+
+    let mut agent_map: std::collections::HashMap<String, (Option<HarnessKind>, HarnessStatus)> =
+        std::collections::HashMap::new();
+    if let Some(arr) = snap.get("agents").and_then(|a| a.as_array()) {
+        for a in arr {
+            let Some(pid) = a.get("pane_id").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let kind = a
+                .get("agent")
+                .or_else(|| a.get("display_agent"))
+                .and_then(|x| x.as_str())
+                .and_then(HarnessKind::from_agent_name);
+            let status = a
+                .get("agent_status")
+                .and_then(|x| x.as_str())
+                .map(HarnessStatus::from_herdr)
+                .unwrap_or(HarnessStatus::Unknown);
+            agent_map.insert(pid.to_string(), (kind, status));
+        }
+    }
+
+    let mut out = Vec::new();
+    for p in panes {
+        if is_panel_pane(p) {
+            continue;
+        }
+        let Some(pane_id) = p.get("pane_id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let (hint, status) = agent_map.get(pane_id).copied().unwrap_or_else(|| {
+            let k = p
+                .get("agent")
+                .or_else(|| p.get("display_agent"))
+                .and_then(|x| x.as_str())
+                .and_then(HarnessKind::from_agent_name);
+            let st = p
+                .get("agent_status")
+                .and_then(|x| x.as_str())
+                .map(HarnessStatus::from_herdr)
+                .unwrap_or(HarnessStatus::Unknown);
+            (k, st)
+        });
+        let Some(pinfo) = fetch_pane_process_info(dir, pane_id) else {
+            continue;
+        };
+        let Some(harness) = detect_harness_in_process_info(&pinfo, hint) else {
+            continue;
+        };
+        let location = p
+            .get("tab_id")
+            .and_then(|x| x.as_str())
+            .and_then(|tid| tab_info.get(tid).cloned())
+            .unwrap_or_else(|| "Tab 1 · lolipoper".to_string());
+        out.push(RunningHarness {
+            pane_id: pane_id.to_string(),
+            harness,
+            status,
+            location,
+            resume_cmd: harness.resume_command().to_string(),
+        });
+    }
+    out
+}
+
+/// Safely restarts a single running harness pane:
+/// 1. Sends `/exit` + Enter (with a fallback Ctrl+C / Ctrl+D if still alive after ~1.8s).
+/// 2. Polls `herdr pane process-info` every 150ms (up to 5s) until the shell is confirmed
+///    back in the foreground.
+/// 3. **NEVER sends the resume command unless shell return is positively confirmed.**
+/// 4. Sends `herdr pane run <pane_id> <resume_cmd>`.
+pub fn restart_harness_pane(
+    dir: &Path,
+    target: &RunningHarness,
+    mut on_wait_secs: impl FnMut(u64),
+) -> std::result::Result<(), &'static str> {
+    let send_ok = herdr_cli(dir)
+        .args(["pane", "send-text", &target.pane_id, "/exit"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !send_ok {
+        return Err("send_failed");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = herdr_cli(dir)
+        .args(["pane", "send-keys", &target.pane_id, "enter"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let start = std::time::Instant::now();
+    let timeout = Duration::from_secs(5);
+    let mut sent_fallback = false;
+    let mut last_sec = 0u64;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(150));
+        if fetch_pane_process_info(dir, &target.pane_id).is_some_and(|v| is_shell_returned(&v)) {
+            break;
+        }
+        let elapsed = start.elapsed();
+        let secs = elapsed.as_secs();
+        if secs > last_sec {
+            last_sec = secs;
+            on_wait_secs(secs);
+        }
+        if !sent_fallback && elapsed >= Duration::from_millis(1800) {
+            sent_fallback = true;
+            match target.harness {
+                HarnessKind::Pi => {
+                    let _ = herdr_cli(dir)
+                        .args(["pane", "send-keys", &target.pane_id, "ctrl+d"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                HarnessKind::Claude | HarnessKind::Codex => {
+                    for _ in 0..2 {
+                        let _ = herdr_cli(dir)
+                            .args(["pane", "send-keys", &target.pane_id, "ctrl+c"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+        if elapsed >= timeout {
+            return Err("timeout");
+        }
+    }
+
+    // Brief settle so the shell prompt is ready before sending the resume command.
+    std::thread::sleep(Duration::from_millis(150));
+    let run_ok = herdr_cli(dir)
+        .args(["pane", "run", &target.pane_id, &target.resume_cmd])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !run_ok {
+        return Err("resume_failed");
     }
     Ok(())
 }
@@ -979,9 +1256,9 @@ pub fn status_line(dir: &Path) -> Result<()> {
 pub fn format_status_line(cache: Option<&StatusCache>, fallback_label: &str, ja: bool) -> String {
     let Some(c) = cache else {
         return if ja {
-            "LP: 取得中…"
+            "lolipoper · 取得中…"
         } else {
-            "LP: loading…"
+            "lolipoper · loading…"
         }
         .into();
     };
@@ -995,59 +1272,57 @@ pub fn format_status_line(cache: Option<&StatusCache>, fallback_label: &str, ja:
     );
     if c.auth_failed {
         return if ja {
-            format!("✗ {name} │ 無効")
+            format!("{name} · 無効なキー")
         } else {
-            format!("✗ {name} │ invalid")
+            format!("{name} · invalid key")
         };
     }
     let stale = c.error_short.is_some();
     let Some(info) = &c.info else {
         return if ja {
-            format!("! {name} │ オフライン")
+            format!("{name} · オフライン")
         } else {
-            format!("! {name} │ offline")
+            format!("{name} · offline")
         };
     };
     if info.expiry_state() == ExpiryState::Expired {
         return if ja {
-            format!("✗ {name} │ 期限切れ")
+            format!("{name} · 期限切れ")
         } else {
-            format!("✗ {name} │ expired")
+            format!("{name} · expired")
         };
     }
     let suffix = if stale {
-        if ja { " (旧)" } else { " (old)" }
+        if ja {
+            " (オフライン)"
+        } else {
+            " (offline)"
+        }
     } else {
         ""
     };
     match info.budget_state() {
         BudgetState::Exhausted => {
             if ja {
-                format!("✗ {name} │ 上限到達{suffix}")
+                format!("{name} · 上限到達{suffix}")
             } else {
-                format!("✗ {name} │ limit reached{suffix}")
+                format!("{name} · limit reached{suffix}")
             }
         }
         BudgetState::Low | BudgetState::Ok => {
-            let pre = if stale || info.budget_state() == BudgetState::Low {
-                "! "
-            } else {
-                ""
-            };
             let rem = yen(info.remaining().unwrap_or(0.0));
             if ja {
-                format!("{pre}{name} │ 残 {rem}{suffix}")
+                format!("{name} · 残 {rem}{suffix}")
             } else {
-                format!("{pre}{name} │ {rem} left{suffix}")
+                format!("{name} · {rem} left{suffix}")
             }
         }
         BudgetState::NoLimit => {
-            let pre = if stale { "! " } else { "" };
             let used = yen(info.usage.unwrap_or(0.0));
             if ja {
-                format!("{pre}{name} │ 利用 {used}{suffix}")
+                format!("{name} · 利用 {used}{suffix}")
             } else {
-                format!("{pre}{name} │ {used} used{suffix}")
+                format!("{name} · {used} used{suffix}")
             }
         }
     }
@@ -1113,20 +1388,6 @@ fn install_hint(cli: &str) -> String {
     }
 }
 
-fn no_codex_model(fetched: bool) -> &'static str {
-    if !fetched {
-        t(
-            "lolipoper: モデル一覧がまだ取得できていないため Codex を起動できません。\n  Ctrl+B m を開いて r でモデル一覧を再取得するか、lolipoper を再起動してください。",
-            "lolipoper: model list has not been fetched yet, so Codex cannot start.\n  Press Ctrl+B m then r to fetch models, or restart lolipoper.",
-        )
-    } else {
-        t(
-            "lolipoper: ゲートウェイのモデル一覧に OpenAI のモデルが無いため、Codex を起動できません。\n  コンソールでこのキーが使えるモデルを確認してください。",
-            "lolipoper: the gateway lists no OpenAI model for this key, so Codex cannot start.\n  Check which models this key may use in the console.",
-        )
-    }
-}
-
 /// Checks (read-only) whether `~/.claude/settings.json` defines `apiKeyHelper` or
 /// `env.ANTHROPIC_API_KEY`, which would send a duplicate auth header to the gateway (P1-7).
 fn warn_claude_settings_conflict() {
@@ -1172,17 +1433,34 @@ fn claude_max_output_tokens(thinking_env: Option<&str>) -> String {
     "8192".to_string()
 }
 
-fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Command {
+fn args_specify_model(args: &[String], allow_short_m: bool) -> bool {
+    args.iter().any(|a| {
+        a == "--model"
+            || a.starts_with("--model=")
+            || (allow_short_m && (a == "-m" || a.starts_with("-m=")))
+    })
+}
+
+fn shim_command(
+    cli: &str,
+    real: &Path,
+    dir: &Path,
+    key: &str,
+    m: &Models,
+    cli_args: &[String],
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Command {
     let mut cmd = Command::new(real);
+    let active = m
+        .active
+        .as_deref()
+        .filter(|s| gateway::is_valid_model_id(s));
     match cli {
         "claude" => {
-            // Clear competing provider/auth/model env vars so Claude Code never bypasses
+            // Clear competing provider/auth env vars so Claude Code never bypasses
             // the gateway or bills a personal provider account (S-18, P1-7).
             for var in [
                 "ANTHROPIC_API_KEY",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                "ANTHROPIC_SMALL_FAST_MODEL",
                 "CLAUDE_CODE_USE_BEDROCK",
                 "CLAUDE_CODE_USE_VERTEX",
                 "CLAUDE_CODE_USE_FOUNDRY",
@@ -1192,22 +1470,21 @@ fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Co
             }
             cmd.env("ANTHROPIC_BASE_URL", gateway::base_url())
                 .env("ANTHROPIC_AUTH_TOKEN", key);
-            if let Some(x) = m
-                .claude
-                .as_deref()
-                .filter(|s| gateway::is_valid_model_id(s))
-            {
-                cmd.env("ANTHROPIC_MODEL", x);
+            if let Some(x) = active {
+                if !is_info_only_args(cli_args)
+                    && !args_specify_model(cli_args, false)
+                    && env_get("ANTHROPIC_MODEL").is_none()
+                {
+                    cmd.args(["--model", x]);
+                }
+                for var in CLAUDE_MODEL_VARS {
+                    if env_get(var).is_none() {
+                        cmd.env(var, x);
+                    }
+                }
             }
-            if let Some(x) = m
-                .claude_haiku
-                .as_deref()
-                .filter(|s| gateway::is_valid_model_id(s))
-            {
-                cmd.env("ANTHROPIC_DEFAULT_HAIKU_MODEL", x);
-            }
-            if std::env::var_os("CLAUDE_CODE_MAX_OUTPUT_TOKENS").is_none() {
-                let thinking = std::env::var("MAX_THINKING_TOKENS").ok();
+            if env_get("CLAUDE_CODE_MAX_OUTPUT_TOKENS").is_none() {
+                let thinking = env_get("MAX_THINKING_TOKENS");
                 cmd.env(
                     "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
                     claude_max_output_tokens(thinking.as_deref()),
@@ -1230,8 +1507,13 @@ fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Co
                     toml_str(&dir.to_string_lossy()),
                 ),
             ]);
-            if let Some(x) = m.codex.as_deref().filter(|s| gateway::is_valid_model_id(s)) {
-                cmd.args(["-c", &format!("model={}", toml_str(x))]);
+            if let Some(x) = active {
+                if !args_specify_model(cli_args, true) {
+                    cmd.args(["-m", x]);
+                }
+                if is_claude_model(x) {
+                    cmd.args(["-c", "web_search=\"disabled\""]);
+                }
             }
         }
         _ => {
@@ -1258,7 +1540,7 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         eprintln!("{}", install_hint(cli));
         std::process::exit(127);
     };
-    // Allow `--version` / `--help` directly without blocking on gateway model state (P1-7).
+    // Allow `--version` / `--help` directly without blocking on gateway state (P1-7).
     if cli == "codex" && is_info_only_args(args) {
         return Err(wrap_exec_error(
             Command::new(&real).args(args).exec(),
@@ -1268,10 +1550,6 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
     store::touch_activity(dir);
     let state = State::load(dir)?;
     let models = store::load_models(dir);
-    if cli == "codex" && models.codex.is_none() {
-        eprintln!("{}", no_codex_model(models.fetched));
-        std::process::exit(1);
-    }
     let id = state
         .last
         .as_deref()
@@ -1284,9 +1562,11 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         _ => SecretString::default(),
     };
     Err(wrap_exec_error(
-        shim_command(cli, &real, dir, &key, &models)
-            .args(args)
-            .exec(),
+        shim_command(cli, &real, dir, &key, &models, args, |k| {
+            std::env::var(k).ok()
+        })
+        .args(args)
+        .exec(),
         &real,
     ))
 }
@@ -1406,57 +1686,29 @@ mod tests {
     }
 
     #[test]
-    fn codex_names_preserve_dates_and_pick_models() {
-        assert_eq!(
-            codex_name("openai/gpt-5-6-sol").as_deref(),
-            Some("gpt-5.6-sol")
-        );
-        assert_eq!(codex_name("openai/gpt-6-sol").as_deref(), Some("gpt-6-sol"));
-        assert_eq!(codex_name("openai/gpt-5-4").as_deref(), Some("gpt-5.4"));
-        assert_eq!(
-            codex_name("openai/gpt-5-2026-01-15").as_deref(),
-            Some("gpt-5-2026-01-15")
-        );
-        assert_eq!(
-            codex_name("openai/gpt-5-6-2026-01-15").as_deref(),
-            Some("gpt-5.6-2026-01-15")
-        );
-        assert_eq!(codex_name("openai/o4-mini").as_deref(), Some("o4-mini"));
-        assert_eq!(codex_name("claude-opus-5-5"), None);
-
-        // Haiku does not fall back to expensive Opus when only Opus is present (P1-7).
-        let opus_only = ids(&["claude-opus-5-5", "openai/o3"]);
-        let picked = pick_models(&opus_only);
-        assert_eq!(picked.claude.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(picked.claude_haiku, None);
-        assert_eq!(picked.codex.as_deref(), Some("o3"));
-
+    fn pick_models_uses_single_active_model() {
         let catalog = ids(&[
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-haiku-5-5",
-            "openai/gpt-5-6-sol",
-            "openai/gpt-6-astra",
             "openai/gpt-6-sol",
-            "openai/gpt-oss-120b",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
             "google/gemini-2.5-flash",
         ]);
         let def = pick_models(&catalog);
-        assert_eq!(def.claude.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(def.codex.as_deref(), Some("gpt-6-sol"));
-        assert_eq!(def.pi.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(def.active.as_deref(), Some("claude-opus-5-5"));
+        assert!(def.fetched);
 
-        let bal = compute_preset(ModelPreset::Balanced, &def, &catalog);
-        assert_eq!(bal.claude.as_deref(), Some("claude-sonnet-5-5"));
-        assert_eq!(bal.codex.as_deref(), Some("gpt-5.6-sol"));
-        assert_eq!(bal.pi.as_deref(), Some("claude-sonnet-5-5"));
+        let non_claude = ids(&["openai/gpt-6-sol", "google/gemini-2.5-flash"]);
+        let fallback = pick_models(&non_claude);
+        assert_eq!(fallback.active.as_deref(), Some("openai/gpt-6-sol"));
+        assert!(fallback.fetched);
 
-        let fast = compute_preset(ModelPreset::Fast, &def, &catalog);
-        assert_eq!(fast.claude.as_deref(), Some("claude-haiku-5-5"));
-        assert_eq!(fast.codex.as_deref(), Some("gpt-6-astra"));
-        assert_eq!(fast.pi.as_deref(), Some("claude-haiku-5-5"));
+        let empty = pick_models(&[]);
+        assert_eq!(empty.active, None);
+        assert!(!empty.fetched);
 
-        assert_eq!(compute_preset(ModelPreset::Default, &fast, &catalog), def);
+        assert!(is_claude_model("claude-sonnet-5-5"));
+        assert!(is_claude_model("anthropic/claude-sonnet-4-5"));
+        assert!(!is_claude_model("openai/gpt-6-sol"));
     }
 
     #[test]
@@ -1505,12 +1757,9 @@ mod tests {
     }
 
     #[test]
-    fn shims_strip_competing_provider_envs() {
+    fn shims_apply_unified_model_and_strip_competing_envs() {
         let m = Models {
-            claude: Some("claude-x".into()),
-            claude_haiku: Some("claude-h".into()),
-            codex: Some("gpt-x".into()),
-            pi: None,
+            active: Some("claude-sonnet-5-5".into()),
             fetched: true,
         };
         let c = shim_command(
@@ -1519,6 +1768,8 @@ mod tests {
             Path::new("/d"),
             "tk",
             &m,
+            &[],
+            |_| None,
         );
         let envs: Vec<_> = c
             .get_envs()
@@ -1542,16 +1793,49 @@ mod tests {
             );
         }
         assert!(envs.contains(&("ANTHROPIC_AUTH_TOKEN".into(), Some("tk".into()))));
-        assert!(envs.contains(&("ANTHROPIC_MODEL".into(), Some("claude-x".into()))));
-        assert!(envs.contains(&(
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
-            Some("claude-h".into())
-        )));
+        for var in CLAUDE_MODEL_VARS {
+            assert!(
+                envs.contains(&(var.into(), Some("claude-sonnet-5-5".into()))),
+                "claude should set {var}"
+            );
+        }
+        let c_args: Vec<_> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(c_args, vec!["--model", "claude-sonnet-5-5"]);
         assert_eq!(claude_max_output_tokens(None), "8192");
         assert_eq!(claude_max_output_tokens(Some("10000")), "11024");
 
-        let cx = shim_command("codex", Path::new("/bin/codex"), Path::new("/d"), "", &m);
-        let cx_envs: Vec<_> = cx
+        // User-specified ANTHROPIC_MODEL is preserved and not overridden.
+        let c_override = shim_command(
+            "claude",
+            Path::new("/bin/claude"),
+            Path::new("/d"),
+            "tk",
+            &m,
+            &[],
+            |k| (k == "ANTHROPIC_MODEL").then(|| "user-model".into()),
+        );
+        let o_envs: Vec<_> = c_override
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(!o_envs.contains(&"ANTHROPIC_MODEL".to_string()));
+        assert!(o_envs.contains(&"ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string()));
+        assert_eq!(c_override.get_args().count(), 0);
+
+        // Codex with Claude model passes raw ID via `-m` and disables web_search.
+        let cx_cl = shim_command(
+            "codex",
+            Path::new("/bin/codex"),
+            Path::new("/d"),
+            "",
+            &m,
+            &[],
+            |_| None,
+        );
+        let cx_envs: Vec<_> = cx_cl
             .get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
             .collect();
@@ -1561,15 +1845,48 @@ mod tests {
                 "codex should remove {removed}"
             );
         }
-        let args: Vec<_> = cx
+        let args: Vec<_> = cx_cl
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args[1], "model_provider=\"lolipop\"");
         assert!(args[3].contains("args=[\"--dir\",\"/d\",\"token\"]"));
-        assert_eq!(args[5], "model=\"gpt-x\"");
+        assert_eq!(args[4], "-m");
+        assert_eq!(args[5], "claude-sonnet-5-5");
+        assert_eq!(args[6], "-c");
+        assert_eq!(args[7], "web_search=\"disabled\"");
 
-        let pi = shim_command("pi", Path::new("/bin/pi"), Path::new("/d"), "", &m);
+        // Codex with non-Claude model passes raw `/v1/models` ID without disabling web_search.
+        let m_oa = Models {
+            active: Some("openai/gpt-6-sol".into()),
+            fetched: true,
+        };
+        let cx_oa = shim_command(
+            "codex",
+            Path::new("/bin/codex"),
+            Path::new("/d"),
+            "",
+            &m_oa,
+            &[],
+            |_| None,
+        );
+        let oa_args: Vec<_> = cx_oa
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(oa_args[4], "-m");
+        assert_eq!(oa_args[5], "openai/gpt-6-sol");
+        assert!(!oa_args.iter().any(|a| a.contains("web_search")));
+
+        let pi = shim_command(
+            "pi",
+            Path::new("/bin/pi"),
+            Path::new("/d"),
+            "",
+            &m,
+            &[],
+            |_| None,
+        );
         let pi_envs: Vec<_> = pi
             .get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
@@ -1612,10 +1929,7 @@ mod tests {
         );
 
         let m = Models {
-            claude: Some("claude-b".into()),
-            claude_haiku: Some("claude-a".into()),
-            codex: Some("gpt-6-sol".into()),
-            pi: Some("claude-b".into()),
+            active: Some("claude-b".into()),
             fetched: true,
         };
         apply_models(&dir, &m).unwrap();
@@ -1626,8 +1940,8 @@ mod tests {
             apply_models(
                 &dir,
                 &Models {
-                    codex: Some("gpt\ninjected".into()),
-                    ..Models::default()
+                    active: Some("gpt\ninjected".into()),
+                    fetched: true,
                 }
             )
             .is_err()
@@ -1668,11 +1982,11 @@ mod tests {
         };
         assert_eq!(
             format_status_line(Some(&ok), "dev-key", true),
-            "dev-key │ 残 ¥3,750"
+            "dev-key · 残 ¥3,750"
         );
         assert_eq!(
             format_status_line(Some(&ok), "dev-key", false),
-            "dev-key │ ¥3,750 left"
+            "dev-key · ¥3,750 left"
         );
     }
 
@@ -1712,33 +2026,92 @@ mod tests {
     }
 
     #[test]
-    fn process_info_rev_matching() {
-        let mk = |name: &str, argv: &[&str]| {
+    fn process_info_rev_and_harness_detection() {
+        let mk = |shell_pid: u64, procs: serde_json::Value| {
             serde_json::json!({
-                "result": { "process_info": { "foreground_processes": [{ "name": name, "argv": argv }] } }
+                "result": { "process_info": { "shell_pid": shell_pid, "foreground_processes": procs } }
             })
         };
         assert!(process_info_matches_rev(
             &mk(
-                "lolipoper",
-                &["lolipoper", "panel", "status", "--rev=abcdef012345"]
+                100,
+                serde_json::json!([{ "pid": 200, "name": "lolipoper", "argv": ["lolipoper", "panel", "sidebar", "--rev=abcdef012345"] }])
             ),
-            "--rev=abcdef012345"
-        ));
-        assert!(!process_info_matches_rev(
-            &mk("lolipoper", &["lolipoper", "panel", "status"]),
             "--rev=abcdef012345"
         ));
         assert!(!process_info_matches_rev(
             &mk(
-                "lolipoper",
-                &["lolipoper", "panel", "status", "--rev=000000000000"]
+                100,
+                serde_json::json!([{ "pid": 200, "name": "lolipoper", "argv": ["lolipoper", "panel", "status", "--rev=abcdef012345"] }])
             ),
             "--rev=abcdef012345"
         ));
         assert!(!process_info_matches_rev(
-            &mk("zsh", &["zsh", "--rev=abcdef012345"]),
+            &mk(
+                100,
+                serde_json::json!([{ "pid": 200, "name": "lolipoper", "argv": ["lolipoper", "panel", "sidebar"] }])
+            ),
             "--rev=abcdef012345"
         ));
+
+        // Shell only in foreground -> no harness detected, shell return confirmed.
+        let shell_only = mk(
+            100,
+            serde_json::json!([{ "pid": 100, "name": "zsh", "argv": ["-zsh"] }]),
+        );
+        assert_eq!(
+            detect_harness_in_process_info(&shell_only, Some(HarnessKind::Claude)),
+            None
+        );
+        assert!(is_shell_returned(&shell_only));
+
+        // Missing or empty foreground_processes -> NEVER treated as shell returned.
+        assert!(!is_shell_returned(&serde_json::json!({})));
+        assert!(!is_shell_returned(&mk(100, serde_json::json!([]))));
+
+        // Claude version binary with /claude/versions/ in argv0 -> detected, shell NOT returned.
+        let claude_proc = mk(
+            100,
+            serde_json::json!([{
+                "pid": 201,
+                "name": "2.1.341",
+                "argv": ["/Users/u/.local/share/claude/versions/2.1.341", "--model", "claude-opus-5-5"]
+            }]),
+        );
+        assert_eq!(
+            detect_harness_in_process_info(&claude_proc, None),
+            Some(HarnessKind::Claude)
+        );
+        assert!(!is_shell_returned(&claude_proc));
+
+        // pi running under node -> detected via argv[1], shell NOT returned.
+        let pi_proc = mk(
+            100,
+            serde_json::json!([{
+                "pid": 202,
+                "name": "node",
+                "argv": ["node", "/usr/local/bin/pi"]
+            }]),
+        );
+        assert_eq!(
+            detect_harness_in_process_info(&pi_proc, None),
+            Some(HarnessKind::Pi)
+        );
+        assert!(!is_shell_returned(&pi_proc));
+
+        // Codex native binary -> detected, shell NOT returned.
+        let codex_proc = mk(
+            100,
+            serde_json::json!([{
+                "pid": 203,
+                "name": "codex-aarch64-apple-darwin",
+                "argv": ["codex", "-m", "claude-sonnet-5-5"]
+            }]),
+        );
+        assert_eq!(
+            detect_harness_in_process_info(&codex_proc, None),
+            Some(HarnessKind::Codex)
+        );
+        assert!(!is_shell_returned(&codex_proc));
     }
 }

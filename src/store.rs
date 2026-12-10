@@ -163,11 +163,10 @@ pub struct State {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Models {
-    pub claude: Option<String>,
-    pub claude_haiku: Option<String>,
-    pub codex: Option<String>,
-    #[serde(default)]
-    pub pi: Option<String>,
+    /// Single active model ID applied across all harnesses (Claude Code, Codex, pi).
+    /// Reads legacy `claude` field from pre-v2 `models-state.json` transparently.
+    #[serde(default, alias = "claude")]
+    pub active: Option<String>,
     /// True once `/v1/models` has succeeded at least once for the current setup.
     #[serde(default)]
     pub fetched: bool,
@@ -728,14 +727,25 @@ pub mod tests {
         assert!(State::load(&dir).unwrap().keys.is_empty());
 
         let m = Models {
-            claude: Some("claude-opus-5-5".into()),
-            claude_haiku: Some("claude-haiku-5-5".into()),
-            codex: Some("gpt-6-sol".into()),
-            pi: Some("claude-opus-5-5".into()),
+            active: Some("claude-opus-5-5".into()),
             fetched: true,
         };
         save_models(&dir, &m).unwrap();
         assert_eq!(load_models(&dir), m);
+
+        // Legacy v1 models-state.json falls back to `claude` as `active`.
+        fs::write(
+            dir.join("models-state.json"),
+            r#"{"claude":"claude-sonnet-5-5","codex":"gpt-6-sol","pi":"claude-sonnet-5-5","fetched":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_models(&dir),
+            Models {
+                active: Some("claude-sonnet-5-5".into()),
+                fetched: true,
+            }
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
