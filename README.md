@@ -28,6 +28,7 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, or your usual herdr config and sessions.
 - herdr runs as its own session (`lolipoper`) with its own config file, and keeps that session and its state in `~/.config/lolipoper/`, not in `~/.config/herdr/`.
+- Inside herdr, a right-side panel shows the active API key status (key limit/usage; organization balance is not exposed by `/v1/key`) and supported models. Use `Ctrl+B m` anywhere to open the model switcher popup, or `Ctrl+B i` to toggle the right panel in the current tab. Batch model changes apply only inside lolipoper and never modify external CLI configs.
 - API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/` (mode 0600) on Linux.
 - The key is read only when `claude` / `codex` / `pi` starts. It is not exported to your shell.
 - No telemetry.

@@ -8,8 +8,8 @@ or `pi` runs the CLI through the gateway.
 ## Goals
 
 - `npx lolipoper` or `curl ... | sh`, then run `lolipoper`.
-- Every start shows an explanation screen and a key picker (full-screen TUI).
-- Inside the herdr session, `claude` / `codex` / `pi` use the gateway with no extra setup.
+- Single-screen full-screen launcher TUI with key picker, remaining budget/usage, expiry, and `?` details overlay.
+- Inside the herdr session, `claude` / `codex` / `pi` use the gateway with no extra setup, a right-side Gateway status + supported models panel is displayed, and models can be batch-switched strictly inside lolipoper.
 - **Nothing outside lolipoper changes.** Using `claude`, `codex`, `pi` or herdr outside
   lolipoper behaves exactly as before.
 
@@ -28,12 +28,16 @@ or `pi` runs the CLI through the gateway.
   version and digests.
 - herdr starts as `herdr --session lolipoper` with `HERDR_CONFIG_PATH` pointing at
   lolipoper's own `config.toml`:
-  - `[terminal] default_shell` = lolipoper's shell wrapper.
-  - `[update] version_check = false` (the version is pinned).
+  - `[terminal] default_shell` = lolipoper's shell wrapper (also dispatches `LOLIPOPER_PANE` directly to `lolipoper panel` without spawning a shell).
+  - `[update] version_check = false` and `manifest_check = false` (the version is pinned).
   - `onboarding = false`: herdr's first-run setup offers to install agent integrations,
     which write to `~/.claude`, `~/.codex` and similar, so it is skipped.
+  - `[[ui.tab_bar_right]]` runs `lolipoper status-line` to show the active key and remaining/used amount across every tab, workspace, and zoomed pane.
+  - `[[keys.command]]` binds `Ctrl+B m` (models & batch switch popup) and `Ctrl+B i` (toggle right-side Gateway/Models panes in the active tab).
   - herdr writes its own settings (theme and so on) back to this file, so lolipoper only
     sets these keys and keeps the rest.
+- Right-side panes (`Gateway` on top + `Models` on bottom; merged into a single pane when height < 26 rows; skipped automatically on narrow terminals) are added idempotently to the initial tab on startup.
+- Running `lolipoper` from inside an active lolipoper herdr pane is refused to prevent nested self-attachment.
 - herdr keeps its sessions (socket, logs, `session.json`) under `$XDG_CONFIG_HOME/herdr`
   and its state under `$XDG_STATE_HOME/herdr`. lolipoper sets both for herdr only
   (`<lolipoper dir>` and `<lolipoper dir>/state`), so the `lolipoper` session never shows
@@ -143,16 +147,13 @@ If listing models fails, the previous choice is kept.
 The non-secret list (key id, label) and the last used key live in
 `~/.config/lolipoper/state.json`.
 
-## TUI
+## TUI & herdr panels
 
-Full-screen, built with ratatui. Japanese when `LANG` starts with `ja`, English otherwise.
+Full-screen, built with ratatui. Locale follows `LC_ALL` -> `LC_MESSAGES` -> `LANG` (`ja*` -> Japanese, otherwise English).
 
-1. Explanation (every start): what lolipoper does, what happens on start, where keys are
-   stored, and that it is unofficial.
-2. Key picker: saved keys with label, usage / limit and expiry. The cursor starts on the
-   last used key. `Enter` launches, keys to add and delete.
-3. Add key: paste the key. lolipoper calls `GET /v1/key`; on success the returned
-   `data.label` becomes the key's name. On failure nothing is saved.
+1. **Single-screen launcher**: header with unofficial notice, key list (cursor starts on last used key `*`) showing key name (aligned by Unicode display width), remaining budget / usage, and expiry. `Enter` launches, `a` opens the add-key overlay (async `GET /v1/key`, `Esc` cancellable), `d` opens `[y/N]` delete confirmation, `r` refreshes, `?` opens the details overlay.
+2. **Gateway status pane (`Gateway`)**: shows active key label, key limit remaining (or usage when unlimited; explicitly notes organization balance is not exposed by `/v1/key`), expiry, and currently active models for `claude` / `codex` / `pi`. Never keeps raw keys in memory; reads from key storage per poll, polls at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
+3. **Supported models & batch switch (`Models` pane / `Ctrl+B m` popup)**: searchable, filterable list of text models with per-CLI compatibility badges (`[C  P]`, `[ X P]`, `[   P]`), 1-key batch presets (`1` High / `2` Balanced / `3` Fast / `0` Default), compatible multi-CLI apply on `Enter`, and per-CLI keys (`c`/`h`/`x`/`p`). Selections are saved strictly under `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`. Changes apply to the next CLI launch.
 
 ## Distribution
 
