@@ -5,8 +5,13 @@ on:
   workflow_call:
     inputs:
       plan:
-        required: true
+        required: false
         type: string
+      tag:
+        required: false
+        type: string
+
+permissions: {}
 
 jobs:
   npm:
@@ -18,17 +23,62 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
-      - name: Fetch npm package from the release
+      - name: Fetch and verify npm package from the release
+        id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ inputs.plan }}
+          TAG: ${{ inputs.tag }}
         run: |
-          tag=$(echo "$PLAN" | jq -r '.announcement_tag')
-          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p '*-npm-package.tar.gz'
-      # Trusted Publishing: npm exchanges the OIDC token, so no NPM_TOKEN is stored.
-      - run: npm install -g npm@latest
-      - run: npm publish --access public ./*-npm-package.tar.gz
+          set -euo pipefail
+          tag="$TAG"
+          if [ -z "$tag" ] && [ -n "$PLAN" ]; then
+            tag=$(printf '%s' "$PLAN" | jq -r '.announcement_tag // empty')
+          fi
+          if [[ ! "$tag" =~ ^(v|lolipoper-v)[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: $tag" >&2
+            exit 1
+          fi
+
+          mkdir -p pkg
+          cd pkg
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" \
+            -p '*-npm-package.tar.gz' \
+            -p 'sha256.sum'
+
+          shopt -s nullglob
+          tarballs=(*-npm-package.tar.gz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "expected exactly 1 npm tarball, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+
+          expected=$(awk -v f="$tarball" '{ name=$2; sub(/^\*/, "", name); if (name == f) print $1 "  " f }' sha256.sum)
+          matches=$(printf '%s\n' "$expected" | grep -c . || true)
+          if [ "$matches" -ne 1 ]; then
+            echo "expected exactly 1 sha256.sum entry for $tarball, found $matches" >&2
+            exit 1
+          fi
+          printf '%s\n' "$expected" | sha256sum -c -
+          echo "tarball=pkg/$tarball" >> "$GITHUB_OUTPUT"
+      # Trusted Publishing: npm exchanges the OIDC token (npm >= 11.5.1 bundled with Node 24).
+      - name: Publish to npm
+        env:
+          TARBALL: ${{ steps.fetch.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          npm_ver=$(npm --version)
+          echo "Using bundled npm $npm_ver"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
+              console.error("npm >= 11.5.1 is required for Trusted Publishing");
+              process.exit(1);
+            }
+          ' "$npm_ver"
+          npm publish --access public --provenance "$TARBALL"

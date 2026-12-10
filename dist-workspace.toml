@@ -10,13 +10,26 @@ ci = "github"
 # The installers to generate for each app
 installers = ["shell", "npm"]
 # Target platforms to build apps for (Rust target-triple syntax)
-targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+targets = [
+  "aarch64-apple-darwin",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-unknown-linux-musl",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+]
 # Path that installers should place binaries in
 install-path = "~/.local/bin"
 # Where to host releases
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+# Build all targets on pull requests to catch cross-platform breakage early
+pr-run-mode = "upload"
+# Keep release builds self-contained without third-party cache actions
+cache-builds = false
+# release.yml is hand-hardened (least-privilege permissions, SHA pinning, tag/checksum checks)
+allow-dirty = ["ci"]
 # release-please creates the draft release and tag, then dispatches this workflow
 dispatch-releases = true
 create-release = false
