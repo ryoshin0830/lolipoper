@@ -28,12 +28,13 @@ or `pi` runs the CLI through the gateway.
   version and digests.
 - herdr starts as `herdr --session lolipoper` with `HERDR_CONFIG_PATH` pointing at
   lolipoper's own `config.toml`:
-  - `[terminal] default_shell` = lolipoper's shell wrapper (also dispatches `LOLIPOPER_PANE` directly to `lolipoper panel` without spawning a shell).
+  - `[terminal] default_shell` = lolipoper's shell wrapper (also dispatches `LOLIPOPER_PANE` directly to `lolipoper panel` without spawning a shell), and `new_cwd = "home"` is inserted when unset so new panes/tabs/workspaces start in `~` (existing user choices such as `"follow"` are preserved). The initial `herdr` process also starts with `current_dir` set to `$HOME` unless `--cwd <path>` is passed.
   - `[update] version_check = false` and `manifest_check = false` (the version is pinned).
   - `onboarding = false`: herdr's first-run setup offers to install agent integrations,
     which write to `~/.claude`, `~/.codex` and similar, so it is skipped.
-  - `[[ui.tab_bar_right]]` runs `lolipoper status-line` to show the active key and remaining/used amount across every tab, workspace, and zoomed pane.
-  - `[[keys.command]]` binds `Ctrl+B m` (model selector popup) and `Ctrl+B i` (toggle the right-side `lolipoper` panel in the active tab).
+  - `[[ui.tab_bar_right]]` runs `lolipoper status-line` to show the active key, remaining/used amount, and a persistent `^B ? help` hint across every tab, workspace, and zoomed pane.
+  - `[keys]` migrates unset or colliding `help` to `prefix+shift+h` (`Ctrl+B H`) and `detach` to `prefix+d` (`Ctrl+B d`) while preserving non-conflicting user overrides, and `[[keys.command]]` binds `Ctrl+B ?` (guide & pane recovery popup), `Ctrl+B m` (model selector popup), `Ctrl+B i` (toggle/restore the right-side `lolipoper` panel, or restore a left shell pane if the panel is alone), and `Ctrl+B q` (quit confirmation popup that stops the isolated herdr server and deletes the saved session snapshot on `y`).
+  - `lolipoper` waits for the child `herdr` process instead of `exec`, translating intentional stops (`state/intentional-stop`) to exit code 0 with a one-line receipt and printing a detach receipt on `Ctrl+B d`. External shells can also stop and clean up the session via `lolipoper stop` (or `s` in the launcher when a session is running).
   - herdr writes its own settings (theme and so on) back to this file, so lolipoper only
     sets these keys and keeps the rest.
 - A single unified right-side pane (`lolipoper`, containing an exact-height Gateway status card above a searchable Models list) is added idempotently to the initial tab on startup (skipped automatically on narrow terminals).
@@ -196,9 +197,9 @@ The non-secret list (key id, label) and the last used key live in
 
 Full-screen, built with ratatui (`Table`, `List`, `LineGauge`, `Scrollbar`, rounded `Block` with padding, and real cursor positioning via `Frame::set_cursor_position`). Automatically detects Light / Dark terminal backgrounds via `terminal-light` (falling back to 16-color ANSI or monochrome when `NO_COLOR` is set). Locale follows `LC_ALL` -> `LC_MESSAGES` -> `LANG` (`ja*` -> Japanese, otherwise English).
 
-1. **Single-screen launcher**: centered container (max 96 cols on wide terminals), header with unofficial notice, `Table` key list (accent rail `▎ `, last-used dot `●`, Unicode-width truncation, balance/usage, expiry), rounded empty-state / add-key / `?` details / delete-confirmation cards, and keycap-style footer.
-2. **Unified right-side panel (`lolipoper`)**: top `GATEWAY` section pinned to exact content height (key label, `LineGauge` budget bar when limited, usage, expiry, and the single active model) directly above a searchable `MODELS` `List` filling the remaining height (zero wasted void). Never keeps raw keys in memory; reads from key storage per poll, polls at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
-3. **Model selector (`Ctrl+B m` popup) & running-harness auto-resume**: selecting a single model applies it across `claude`, `codex`, and `pi` strictly inside `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`, and offers to safely restart and resume any running harnesses.
+1. **Single-screen launcher**: centered container (max 96 cols on wide terminals), header with unofficial notice (and `● running` badge when the background herdr session is active, enabling `Enter resume` and `s stop`), `Table` key list (accent rail `▎ `, last-used dot `●`, Unicode-width truncation, balance/usage, expiry), rounded empty-state / add-key / `?` details / delete-confirmation cards, and keycap-style footer.
+2. **Unified right-side panel (`lolipoper`)**: top `GATEWAY` section pinned to exact content height (key label, `LineGauge` budget bar when limited, usage, expiry, and the single active model) directly above a searchable `MODELS` `List` and a compact inline `GUIDE` section (auto-collapsed on narrow/short panes), plus inline `?` guide view and `q` quit confirmation modal. Never keeps raw keys in memory; reads from key storage per poll, polls at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
+3. **Guide hub (`Ctrl+B ?`), quit confirmation (`Ctrl+B q`), and model selector (`Ctrl+B m`)**: `Ctrl+B ?` opens a no-double-border guide popup with 1-key actions (`i` restore panel, `n` new shell, `m` models, `q` quit); `Ctrl+B q` opens a confirmation popup (`y` only; `Enter` never quits) showing active workspaces/panes/harnesses before stopping the isolated herdr server. Selecting a model applies it across `claude`, `codex`, and `pi` strictly inside `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`, and offers to safely restart and resume any running harnesses.
 
 ## Distribution
 
