@@ -7,7 +7,7 @@ use crate::{Result, SecretString, is_ja, t};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1463,6 +1463,110 @@ fn args_specify_model(args: &[String], allow_short_m: bool) -> bool {
     })
 }
 
+const CODEX_STRIP_ENVS: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"];
+
+fn explicit_codex_model(args: &[String]) -> Option<&str> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let val = a
+            .strip_prefix("--model=")
+            .or_else(|| a.strip_prefix("-m="))
+            .or_else(|| {
+                matches!(a.as_str(), "--model" | "-m")
+                    .then(|| it.next().map(String::as_str))
+                    .flatten()
+            });
+        if let Some(v) = val.filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn build_codex_catalog(raw: &[u8], model_id: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let mut entry = v
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|m| {
+            m.get("slug").and_then(|s| s.as_str()).is_some()
+                && m.get("display_name").and_then(|s| s.as_str()).is_some()
+        })
+        .min_by_key(|m| {
+            m.get("priority")
+                .and_then(|p| p.as_i64())
+                .unwrap_or(i64::MAX)
+        })?
+        .clone();
+    let obj = entry.as_object_mut()?;
+    obj.insert("slug".into(), model_id.into());
+    obj.insert("display_name".into(), model_id.into());
+    Some(serde_json::json!({ "models": [entry] }))
+}
+
+/// Generates (or reuses cached) Codex `model_catalog_json` for `model_id` under
+/// `<dir>/codex/catalog.json` (0600). Returns `None` on any failure so Codex still launches.
+fn prepare_codex_catalog(real: &Path, dir: &Path, model_id: &str) -> Option<PathBuf> {
+    if !gateway::is_valid_model_id(model_id) {
+        return None;
+    }
+    let codex_dir = dir.join("codex");
+    let catalog_path = codex_dir.join("catalog.json");
+    let key_path = codex_dir.join("catalog.key");
+    let canon = fs::canonicalize(real).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    let fp = format!(
+        "{}:{}:{}:{}.{}",
+        canon.to_string_lossy(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    let cached = fs::read_to_string(&key_path).ok();
+    let same_bin = cached
+        .as_deref()
+        .and_then(|s| s.rsplit_once('\n'))
+        .filter(|(k, _)| *k == fp);
+    if let Some((_, cached_model)) = same_bin
+        && cached_model == model_id
+        && catalog_path.is_file()
+    {
+        return Some(catalog_path);
+    }
+
+    let catalog = same_bin
+        .and_then(|_| fs::read(&catalog_path).ok())
+        .and_then(|b| build_codex_catalog(&b, model_id))
+        .or_else(|| {
+            [
+                ["debug", "models", "--bundled"].as_slice(),
+                &["debug", "models"],
+            ]
+            .into_iter()
+            .find_map(|args| {
+                let mut cmd = Command::new(real);
+                for var in CODEX_STRIP_ENVS {
+                    cmd.env_remove(var);
+                }
+                let out = cmd
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()?;
+                out.status
+                    .success()
+                    .then(|| build_codex_catalog(&out.stdout, model_id))
+                    .flatten()
+            })
+        })?;
+    store::write_json(&catalog_path, &catalog).ok()?;
+    let _ = store::atomic_write(&key_path, format!("{fp}\n{model_id}").as_bytes(), 0o600);
+    Some(catalog_path)
+}
+
 fn shim_command(
     cli: &str,
     real: &Path,
@@ -1514,7 +1618,7 @@ fn shim_command(
             }
         }
         "codex" => {
-            for var in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"] {
+            for var in CODEX_STRIP_ENVS {
                 cmd.env_remove(var);
             }
             let me = dir.join("bin").join("lolipoper");
@@ -1608,14 +1712,20 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         }
         _ => SecretString::default(),
     };
-    Err(wrap_exec_error(
-        shim_command(cli, &real, dir, &key, &models, args, |k| {
-            std::env::var(k).ok()
-        })
-        .args(args)
-        .exec(),
-        &real,
-    ))
+    let mut cmd = shim_command(cli, &real, dir, &key, &models, args, |k| {
+        std::env::var(k).ok()
+    });
+    if cli == "codex"
+        && let Some(cat) = explicit_codex_model(args)
+            .or(models.active.as_deref())
+            .and_then(|m| prepare_codex_catalog(&real, dir, m))
+    {
+        cmd.args([
+            "-c",
+            &format!("model_catalog_json={}", toml_str(&cat.to_string_lossy())),
+        ]);
+    }
+    Err(wrap_exec_error(cmd.args(args).exec(), &real))
 }
 
 const ZSH_FILES: [&str; 4] = [".zshenv", ".zprofile", ".zshrc", ".zlogin"];
@@ -1970,6 +2080,106 @@ mod tests {
             |_| None,
         );
         assert_eq!(pi_sub.get_args().count(), 0);
+    }
+
+    #[test]
+    fn codex_catalog_builds_caches_and_falls_back_on_error() {
+        let sample = br#"{"models":[
+            {"slug":"second","display_name":"Second","priority":2,"context_window":100},
+            {"slug":"first","display_name":"First","priority":1,"context_window":272000,"extra":"keep"}
+        ]}"#;
+        let built = build_codex_catalog(sample, "openai/gpt-6-sol").unwrap();
+        let arr = built["models"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["slug"], "openai/gpt-6-sol");
+        assert_eq!(arr[0]["display_name"], "openai/gpt-6-sol");
+        assert_eq!(arr[0]["context_window"], 272000);
+        assert_eq!(arr[0]["extra"], "keep");
+
+        // Missing priority falls back to the first valid object.
+        let no_prio =
+            br#"{"models":[{"slug":"a","display_name":"A"},{"slug":"b","display_name":"B"}]}"#;
+        let built2 = build_codex_catalog(no_prio, "claude-opus-5-5").unwrap();
+        assert_eq!(built2["models"][0]["slug"], "claude-opus-5-5");
+
+        // Unexpected shapes return None.
+        for bad in [
+            b"not json".as_slice(),
+            b"{}",
+            b"{\"models\":[]}",
+            b"{\"models\":[{\"slug\":\"only-slug\"}]}",
+        ] {
+            assert!(build_codex_catalog(bad, "claude-opus-5-5").is_none());
+        }
+
+        // Explicit CLI model flag parsing.
+        assert_eq!(
+            explicit_codex_model(&["-m".into(), "openai/gpt-6-sol".into()]),
+            Some("openai/gpt-6-sol")
+        );
+        assert_eq!(
+            explicit_codex_model(&["--model=claude-opus-5-5".into()]),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(explicit_codex_model(&["exec".into(), "hi".into()]), None);
+
+        // End-to-end cache hit, model switch, binary replacement, and failure fallback with fake codex.
+        let dir = store::tests::tmpdir("codex-catalog");
+        let fake = dir.join("fake-codex");
+        let count_file = dir.join("calls");
+        let write_fake = |script: &str| {
+            store::atomic_write(&fake, script.as_bytes(), 0o700).unwrap();
+        };
+
+        write_fake(&format!(
+            "#!/bin/sh\nprintf x >> {}\ncat <<'EOF'\n{}\nEOF\n",
+            sq(&count_file.to_string_lossy()),
+            std::str::from_utf8(sample).unwrap()
+        ));
+
+        // 1. Cold miss: runs fake codex once, writes 0600 catalog.
+        let p1 = prepare_codex_catalog(&fake, &dir, "openai/gpt-6-sol").unwrap();
+        assert_eq!(
+            fs::metadata(&p1).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+        let j1: serde_json::Value = serde_json::from_slice(&fs::read(&p1).unwrap()).unwrap();
+        assert_eq!(j1["models"][0]["slug"], "openai/gpt-6-sol");
+        assert_eq!(j1["models"][0]["extra"], "keep");
+
+        // 2. Hot cache hit (same binary + same model): does not invoke codex.
+        let p2 = prepare_codex_catalog(&fake, &dir, "openai/gpt-6-sol").unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+
+        // 3. Model switch (same binary + new model): updates catalog without invoking codex.
+        let p3 = prepare_codex_catalog(&fake, &dir, "claude-opus-5-5").unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+        let j3: serde_json::Value = serde_json::from_slice(&fs::read(&p3).unwrap()).unwrap();
+        assert_eq!(j3["models"][0]["slug"], "claude-opus-5-5");
+        assert_eq!(j3["models"][0]["display_name"], "claude-opus-5-5");
+        assert_eq!(j3["models"][0]["extra"], "keep");
+
+        // 4. Binary upgraded (new inode/content) + rejects `--bundled` -> falls back to `debug models`.
+        write_fake(&format!(
+            "#!/bin/sh\nprintf x >> {}\nif [ \"$3\" = \"--bundled\" ]; then exit 2; fi\nprintf '%s' '{{\"models\":[{{\"slug\":\"v2\",\"display_name\":\"V2\",\"v\":2}}]}}'\n",
+            sq(&count_file.to_string_lossy()),
+        ));
+        let p4 = prepare_codex_catalog(&fake, &dir, "claude-opus-5-5").unwrap();
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 3); // +1 failed --bundled, +1 succeeded fallback
+        let j4: serde_json::Value = serde_json::from_slice(&fs::read(&p4).unwrap()).unwrap();
+        assert_eq!(j4["models"][0]["v"], 2);
+
+        // 5. Binary fails -> returns None (does not reuse stale catalog from previous binary).
+        write_fake("#!/bin/sh\nexit 1\n");
+        assert!(prepare_codex_catalog(&fake, &dir, "claude-opus-5-5").is_none());
+
+        // 6. Binary emits unexpected JSON -> returns None.
+        write_fake("#!/bin/sh\necho '{\"unexpected\":true}'\n");
+        assert!(prepare_codex_catalog(&fake, &dir, "claude-opus-5-5").is_none());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

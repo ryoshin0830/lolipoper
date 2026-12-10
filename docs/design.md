@@ -89,6 +89,13 @@ Configured only with `-c` overrides on the command line; `~/.codex` is not writt
 - `features.apps=false`: always disables ChatGPT app connectors (`mcp__codex_apps__*`),
   which otherwise inject ~500 tools—exceeding Gemini's 512-tool limit (HTTP 400) and
   inflating Claude input past 500k tokens.
+- `model_catalog_json`: generated on the fly from the installed Codex binary's own
+  `codex debug models` output (copying the highest-priority entry and replacing `slug` and
+  `display_name` with the chosen model ID), written to `~/.config/lolipoper/codex/catalog.json`
+  (`0600`) and cached per Codex binary version. Because `auth.command` triggers Codex to fetch
+  `/models` and log refresh errors against the gateway's OpenAI-format response, supplying a
+  local catalog stops those requests without bundling a version-fragile static schema; if
+  generation fails, Codex still launches without it.
 
 `auth.command` prints the key on stdout when Codex asks for it, so the key is not in any
 environment variable.
