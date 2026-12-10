@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/ryoshin0830/lolipoper/compare/v0.2.0...v0.2.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ci:** pass the npm tarball as a ./ path so npm does not read it as a GitHub repo ([#10](https://github.com/ryoshin0830/lolipoper/issues/10)) ([a122be4](https://github.com/ryoshin0830/lolipoper/commit/a122be4126dd095b83893d98389f599a818d5e92))
+
 ## [0.2.0](https://github.com/ryoshin0830/lolipoper/compare/v0.1.1...v0.2.0) (2026-12-10)
 
 
