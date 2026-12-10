@@ -110,21 +110,16 @@ fn print_help() {
 }
 
 fn resolve_cwd_arg(raw: &str) -> Result<PathBuf> {
-    let p = PathBuf::from(raw);
-    let abs = if p.is_absolute() {
-        p
-    } else {
-        std::env::current_dir()?.join(p)
-    };
+    let abs = std::path::absolute(raw)?;
     if !abs.is_dir() {
-        return Err(if is_ja() {
-            format!(
-                "--cwd に指定されたディレクトリが存在しません: {}",
-                abs.display()
-            )
-        } else {
-            format!("--cwd directory does not exist: {}", abs.display())
-        }
+        return Err(format!(
+            "{}: {}",
+            t(
+                "--cwd に指定されたディレクトリが存在しません",
+                "--cwd directory does not exist"
+            ),
+            abs.display()
+        )
         .into());
     }
     Ok(abs)

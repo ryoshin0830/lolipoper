@@ -986,19 +986,22 @@ impl App {
                 v.push(("q", self.s("終了", "quit")));
                 v
             }
-            Mode::Picker if self.session_running => vec![
-                ("Enter", self.s("再接続", "resume")),
-                ("a", self.s("追加", "add")),
-                ("d", self.s("削除", "delete")),
-                ("s", self.s("停止", "stop")),
-                ("?", self.s("詳細", "details")),
-                ("q", self.s("終了", "quit")),
-            ],
             Mode::Picker => vec![
-                ("Enter", self.s("起動", "launch")),
+                (
+                    "Enter",
+                    if self.session_running {
+                        self.s("再接続", "resume")
+                    } else {
+                        self.s("起動", "launch")
+                    },
+                ),
                 ("a", self.s("追加", "add")),
                 ("d", self.s("削除", "delete")),
-                ("r", self.s("更新", "refresh")),
+                if self.session_running {
+                    ("s", self.s("停止", "stop"))
+                } else {
+                    ("r", self.s("更新", "refresh"))
+                },
                 ("?", self.s("詳細", "details")),
                 ("q", self.s("終了", "quit")),
             ],

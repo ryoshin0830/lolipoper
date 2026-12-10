@@ -14,7 +14,7 @@ use crate::tui::{SPINNER, format_expiry, handle_list_nav, poll_tui_step, truncat
 use crate::{Result, is_ja};
 use ratatui::Frame;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
@@ -374,7 +374,11 @@ impl PanelApp {
                 self.quit_confirm = false;
                 return PanelAction::None;
             }
-            if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+            if matches!(k.code, KeyCode::Char('y' | 'Y'))
+                && !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
                 return PanelAction::ConfirmQuit;
             }
             return PanelAction::None;
@@ -598,14 +602,10 @@ impl PanelApp {
     }
 
     fn popup_content_area(full: Rect, max_w: u16) -> Rect {
-        let hpad: u16 = if full.width >= 56 { 2 } else { 1 };
-        let vpad: u16 = u16::from(full.height >= 14);
-        let inner = Rect::new(
-            full.x + hpad,
-            full.y + vpad,
-            full.width.saturating_sub(hpad * 2),
-            full.height.saturating_sub(vpad * 2),
-        );
+        let inner = full.inner(Margin::new(
+            if full.width >= 56 { 2 } else { 1 },
+            u16::from(full.height >= 14),
+        ));
         if inner.width > max_w + 2 {
             Rect::new(
                 inner.x + (inner.width - max_w) / 2,
@@ -620,67 +620,50 @@ impl PanelApp {
 
     pub fn render(&mut self, f: &mut Frame) {
         let full = f.area();
-        if matches!(self.mode, PanelMode::GuidePopup | PanelMode::QuitPopup) {
-            let (min_w, min_h) = if self.mode == PanelMode::GuidePopup {
-                (36, 10)
-            } else {
-                (28, 8)
-            };
-            if full.width < min_w || full.height < min_h {
-                let (msg, st) = if self.mode == PanelMode::GuidePopup {
-                    (
-                        self.s(
-                            "端末が狭すぎます (最小 36x10) · Esc 閉じる",
-                            "Terminal too small (min 36x10) · Esc close",
-                        ),
-                        self.theme.status_warn,
-                    )
-                } else {
-                    (
-                        self.s("終了しますか？ y / Esc", "Quit completely? y / Esc"),
-                        self.theme.status_error,
-                    )
-                };
-                f.render_widget(
-                    Paragraph::new(Line::styled(msg, st)).wrap(Wrap { trim: true }),
-                    full,
-                );
-                return;
-            }
-            if self.mode == PanelMode::GuidePopup {
-                self.render_guide_popup(f, Self::popup_content_area(full, 82));
-            } else {
-                self.render_quit_body(f, Self::popup_content_area(full, 64));
-            }
-            return;
-        }
-
-        if full.width < 20 || full.height < 6 {
-            let msg = self.s(
-                "幅不足 · ^B b · ^B i · ^B ?",
-                "Too narrow · ^B b · ^B i · ^B ?",
-            );
+        let (min_w, min_h, too_small_msg, too_small_st) = match self.mode {
+            PanelMode::GuidePopup => (
+                36,
+                10,
+                self.s(
+                    "端末が狭すぎます (最小 36x10) · Esc 閉じる",
+                    "Terminal too small (min 36x10) · Esc close",
+                ),
+                self.theme.status_warn,
+            ),
+            PanelMode::QuitPopup => (
+                28,
+                8,
+                self.s("終了しますか？ y / Esc", "Quit completely? y / Esc"),
+                self.theme.status_error,
+            ),
+            PanelMode::Sidebar | PanelMode::ModelsPopup => (
+                20,
+                6,
+                self.s(
+                    "幅不足 · ^B b · ^B i · ^B ?",
+                    "Too narrow · ^B b · ^B i · ^B ?",
+                ),
+                self.theme.status_warn,
+            ),
+        };
+        if full.width < min_w || full.height < min_h {
             f.render_widget(
-                Paragraph::new(Line::styled(msg, self.theme.status_warn)).wrap(Wrap { trim: true }),
+                Paragraph::new(Line::styled(too_small_msg, too_small_st)).wrap(Wrap { trim: true }),
                 full,
             );
             return;
         }
 
-        let hpad: u16 = if full.width >= 36 { 2 } else { 1 };
-        let vpad: u16 = u16::from(full.height >= 16);
-        let inner = Rect::new(
-            full.x + hpad,
-            full.y + vpad,
-            full.width.saturating_sub(hpad * 2),
-            full.height.saturating_sub(vpad * 2),
-        );
-
+        let inner = full.inner(Margin::new(
+            if full.width >= 36 { 2 } else { 1 },
+            u16::from(full.height >= 16),
+        ));
         match self.mode {
+            PanelMode::GuidePopup => self.render_guide_popup(f, Self::popup_content_area(full, 82)),
+            PanelMode::QuitPopup => self.render_quit_body(f, Self::popup_content_area(full, 64)),
             PanelMode::Sidebar if self.sidebar_guide => self.render_sidebar_guide(f, inner),
             PanelMode::Sidebar => self.render_sidebar(f, inner),
             PanelMode::ModelsPopup => self.render_popup_models(f, inner),
-            PanelMode::GuidePopup | PanelMode::QuitPopup => {}
         }
 
         if self.restart.is_some() {
@@ -1215,6 +1198,8 @@ impl PanelApp {
                 ("r", ref_v),
                 ("Esc", self.s("閉じる", "close")),
             ]
+        } else if w < 26 && !self.ja {
+            vec![("↵", "use"), ("?", "?"), ("q", "quit")]
         } else if w < 34 {
             vec![
                 ("↵", self.s("適用", "apply")),
@@ -1254,8 +1239,7 @@ impl PanelApp {
 
     fn render_inline_guide(&self, f: &mut Frame, area: Rect) {
         let w = area.width as usize;
-        let wide = w >= 35;
-        let col1 = if wide { 18 } else { (w / 2).max(14) };
+        let col1 = if w >= 35 { 18 } else { (w / 2).max(14) };
         let col2 = w.saturating_sub(col1);
         let two_col = |k1: &str, v1: &str, k2: &str, v2: &str| {
             Line::from(vec![
@@ -1266,44 +1250,30 @@ impl PanelApp {
                 ),
             ])
         };
-        let intro = if wide {
-            self.s(
-                "左で claude / codex / pi を実行",
-                "Run claude / codex / pi on the left",
-            )
-        } else {
-            self.s(
-                "左で claude / codex / pi を実行",
-                "Run claude / codex / pi left",
-            )
-        };
         let lines = vec![
             Line::from(""),
             self.section_rule(self.s("使い方", "GUIDE"), w),
-            Line::styled(truncate_width(intro, w), self.theme.text_primary),
+            Line::styled(
+                truncate_width(
+                    self.s(
+                        "左で claude / codex / pi を実行",
+                        "Run claude / codex / pi left",
+                    ),
+                    w,
+                ),
+                self.theme.text_primary,
+            ),
             two_col(
                 "^B i",
-                if wide {
-                    self.s("パネル切替", "panel")
-                } else {
-                    self.s("パネル", "panel")
-                },
+                self.s("パネル", "panel"),
                 "^B m",
-                if wide {
-                    self.s("モデル選択", "models")
-                } else {
-                    self.s("モデル", "models")
-                },
+                self.s("モデル", "models"),
             ),
             two_col(
                 "^B q",
                 self.s("完全終了", "quit"),
                 "^B ?",
-                if wide {
-                    self.s("詳しい使い方", "full guide")
-                } else {
-                    self.s("使い方", "full guide")
-                },
+                self.s("使い方", "full guide"),
             ),
         ];
         f.render_widget(Paragraph::new(lines), area);
@@ -1385,11 +1355,131 @@ impl PanelApp {
         }
     }
 
+    /// Shared guide content for both `Ctrl+B ?` popup and inline sidebar `?` view.
+    fn render_guide_body(&mut self, f: &mut Frame, area: Rect, narrow: bool, is_popup: bool) {
+        /// `(suffix, ja, en)`
+        const SHORTCUTS: [(&str, &str, &str); 6] = [
+            (
+                "m",
+                "モデル選択・切替 (稼働中は自動再開)",
+                "Select model (auto-resumes CLIs)",
+            ),
+            (
+                "i",
+                "右パネル (lolipoper) の表示 / 復元",
+                "Show / restore right panel",
+            ),
+            (
+                "l/h",
+                "右パネル ⇄ 作業端末の移動",
+                "Switch focus: panel <-> shell",
+            ),
+            (
+                "q",
+                "完全に終了 (確認つき・サーバー停止)",
+                "Quit completely (stops server)",
+            ),
+            (
+                "d",
+                "一時離脱 (復帰: lolipoper / 停止: lolipoper stop)",
+                "Detach (stop: lolipoper stop)",
+            ),
+            ("?", "この使い方画面を開く", "Open this guide"),
+        ];
+        let sec = |ja: &'static str, en: &'static str| {
+            Line::styled(self.s(ja, en), self.theme.accent_brand)
+        };
+        let (indent, prefix, kw) = if narrow {
+            ("", "^B ", 8)
+        } else {
+            ("  ", "  Ctrl+B ", 16)
+        };
+        let mut lines = Vec::new();
+        if !narrow {
+            lines.push(Line::from(""));
+            lines.push(sec("できること", "What you can do"));
+        }
+        lines.push(Line::styled(
+            format!(
+                "{indent}{}",
+                self.s(
+                    "左の端末で claude / codex / pi をそのまま実行できます。",
+                    "Run claude / codex / pi directly in the left terminal.",
+                )
+            ),
+            self.theme.text_primary,
+        ));
+        if !narrow {
+            lines.push(Line::styled(
+                format!(
+                    "{indent}{}",
+                    self.s(
+                        "選択中のキー・モデルへ自動接続し、~/.claude 等の既存設定は変更しません。",
+                        "Auto-routes through your key & model without changing existing configs.",
+                    )
+                ),
+                self.theme.text_muted,
+            ));
+        }
+        lines.push(Line::from(""));
+        lines.push(sec(
+            if narrow {
+                "基本キー (^B の後に押す)"
+            } else {
+                "よく使うショートカット (Ctrl+B の後に押す)"
+            },
+            if narrow {
+                "Shortcuts (^B then key)"
+            } else {
+                "Shortcuts (press Ctrl+B, then key)"
+            },
+        ));
+        for (k, ja, en) in SHORTCUTS {
+            if narrow && is_popup && k == "?" {
+                continue;
+            }
+            lines.push(self.guide_kv(&format!("{prefix}{k}"), kw, self.s(ja, en)));
+        }
+        lines.push(Line::from(""));
+        lines.push(sec("ペインを閉じたとき", "Closed a pane?"));
+        let recovery = if is_popup {
+            self.s(
+                "右パネル → ^B i (今すぐ i) · 新端末 → ^B c (今すぐ n)",
+                "Right panel -> ^B i (or i) · New shell -> ^B c (or n)",
+            )
+        } else {
+            self.s(
+                "右パネル → ^B i · 作業端末 → ^B v (分割) / ^B c (タブ)",
+                "Right panel -> ^B i · Shell -> ^B v (split) / ^B c (tab)",
+            )
+        };
+        lines.push(Line::styled(
+            format!("{indent}{recovery}"),
+            self.theme.text_primary,
+        ));
+        lines.push(Line::styled(
+            format!(
+                "{indent}{}",
+                self.s("herdr 全キー一覧 → ^B H", "All herdr keys -> ^B H")
+            ),
+            self.theme.text_muted,
+        ));
+        self.render_scrollable_lines(f, area, lines);
+    }
+
     /// `Ctrl+B ?` guide popup (action hub, no extra outer border inside herdr's popup frame).
     fn render_guide_popup(&mut self, f: &mut Frame, area: Rect) {
         let w = area.width as usize;
-        let compact = area.height < 21 || area.width < 66;
-        let pairs: Vec<(&str, &str)> = if compact || w < 64 {
+        let narrow = area.height < 21 || area.width < 66;
+        let pairs: Vec<(&str, &str)> = if w < 50 {
+            vec![
+                ("i", self.s("欄", "pan")),
+                ("n", self.s("新", "new")),
+                ("m", self.s("選", "mod")),
+                ("q", self.s("終", "quit")),
+                ("Esc", self.s("閉", "esc")),
+            ]
+        } else if w < 64 {
             vec![
                 ("i", self.s("パネル", "panel")),
                 ("n", self.s("新端末", "shell")),
@@ -1412,180 +1502,7 @@ impl PanelApp {
             w,
         );
         let body_a = self.render_framed_chrome(f, area, title, &pairs);
-        let sec = |ja: &'static str, en: &'static str| {
-            Line::styled(self.s(ja, en), self.theme.accent_brand)
-        };
-        let mut lines = Vec::new();
-        if w < 50 {
-            lines.push(Line::styled(
-                self.s(
-                    "左で claude / codex / pi を実行できます。",
-                    "Run claude / codex / pi on the left.",
-                ),
-                self.theme.text_primary,
-            ));
-            lines.push(Line::from(""));
-            lines.push(sec("基本キー (^B の後に押す)", "Shortcuts (^B then key)"));
-            for (k, ja, en) in [
-                (
-                    " ^B m",
-                    "モデル選択 (自動再開)",
-                    "Select model (auto-resume)",
-                ),
-                (" ^B i", "右パネル表示 / 復元", "Show / restore right panel"),
-                (
-                    " ^B l/h",
-                    "パネル ⇄ 端末の移動",
-                    "Switch panel <-> terminal",
-                ),
-                (" ^B q", "完全終了 (サーバー停止)", "Quit (stops server)"),
-                (" ^B d", "一時離脱 (裏で継続)", "Detach (keep running)"),
-                (" ^B H", "herdr 全キー一覧", "All herdr keybinds"),
-            ] {
-                lines.push(self.guide_kv(k, 8, self.s(ja, en)));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::styled(
-                self.s(
-                    "復元: i パネル / n 新端末 / q 終了",
-                    "Actions: i panel / n shell / q quit",
-                ),
-                self.theme.text_muted,
-            ));
-        } else if compact {
-            lines.push(Line::styled(
-                self.s(
-                    "左の端末で claude / codex / pi をそのまま実行できます。",
-                    "Run claude / codex / pi directly in the terminal on the left.",
-                ),
-                self.theme.text_primary,
-            ));
-            lines.push(Line::from(""));
-            lines.push(sec(
-                "基本キー (Ctrl+B の後に押す)",
-                "Shortcuts (press Ctrl+B, then the key)",
-            ));
-            for (k, ja, en) in [
-                (
-                    " Ctrl+B m",
-                    "モデル選択・切替 (稼働中 CLI は自動再開)",
-                    "Select model (auto-resumes running CLIs)",
-                ),
-                (
-                    " Ctrl+B i",
-                    "右パネル (lolipoper) の表示 / 復元",
-                    "Show / restore right lolipoper panel",
-                ),
-                (
-                    " Ctrl+B l / h",
-                    "右パネル ⇄ 作業端末の移動",
-                    "Switch focus: right panel <-> terminal",
-                ),
-                (
-                    " Ctrl+B q",
-                    "完全に終了 (確認つき・サーバー停止)",
-                    "Quit completely (confirm, stops server)",
-                ),
-                (
-                    " Ctrl+B d",
-                    "一時離脱 (裏で継続 · 停止: lolipoper stop)",
-                    "Detach (keep running · stop: lolipoper stop)",
-                ),
-            ] {
-                lines.push(self.guide_kv(k, 15, self.s(ja, en)));
-            }
-            lines.push(Line::from(""));
-            lines.push(sec("困ったとき", "Closed a pane?"));
-            lines.push(Line::styled(
-                self.s(
-                    " 右パネル復元 → ^B i (今すぐ i) / 新規端末 → ^B c (今すぐ n)",
-                    " Right panel -> ^B i (or i) · New shell -> ^B c (or n)",
-                ),
-                self.theme.text_primary,
-            ));
-            lines.push(Line::styled(
-                self.s(" herdr 全キー → ^B H", " All herdr keybinds -> ^B H"),
-                self.theme.text_muted,
-            ));
-        } else {
-            lines.push(Line::from(""));
-            lines.push(sec("できること", "What you can do"));
-            lines.push(Line::styled(
-                self.s(
-                    "  左の端末で claude / codex / pi をそのまま実行できます。",
-                    "  Run claude / codex / pi directly in the terminal on the left.",
-                ),
-                self.theme.text_primary,
-            ));
-            lines.push(Line::styled(
-                self.s(
-                    "  選択中のキー・モデルへ自動接続し、~/.claude 等の既存設定は変更しません。",
-                    "  Routes through your selected key & model without modifying existing configs.",
-                ),
-                self.theme.text_muted,
-            ));
-            lines.push(Line::from(""));
-            lines.push(sec(
-                "よく使うショートカット (先に Ctrl+B を押してから次のキー)",
-                "Shortcuts (press Ctrl+B, then the key)",
-            ));
-            for (k, ja, en) in [
-                (
-                    "  Ctrl+B m",
-                    "モデルを選択・切替 (稼働中の CLI は自動再開)",
-                    "Select & switch model (auto-resumes running CLIs)",
-                ),
-                (
-                    "  Ctrl+B i",
-                    "右の lolipoper パネルを表示 / 復元 / 非表示",
-                    "Show / restore / hide the right lolipoper panel",
-                ),
-                (
-                    "  Ctrl+B l / h",
-                    "右パネル ⇄ 作業ペインのフォーカス移動",
-                    "Move focus between right panel and terminal",
-                ),
-                (
-                    "  Ctrl+B q",
-                    "lolipoper を完全に終了 (確認つき・サーバー停止)",
-                    "Quit lolipoper completely (with confirm, stops server)",
-                ),
-                (
-                    "  Ctrl+B d",
-                    "作業を残して一時離脱 (復帰: lolipoper / 停止: lolipoper stop)",
-                    "Detach & keep running (reattach: lolipoper / stop: lolipoper stop)",
-                ),
-                ("  Ctrl+B ?", "この使い方画面を開く", "Open this guide"),
-            ] {
-                lines.push(self.guide_kv(k, 18, self.s(ja, en)));
-            }
-            lines.push(Line::from(""));
-            lines.push(sec("ペインを誤って閉じたとき", "Closed a pane by mistake?"));
-            let kw = if self.ja { 20 } else { 22 };
-            for (k_ja, k_en, d_ja, d_en) in [
-                (
-                    "  右パネルを閉じた",
-                    "  Right panel closed",
-                    "→  Ctrl+B i  (または今すぐ下の i キーで復元)",
-                    "→  Ctrl+B i  (or press i right now to restore)",
-                ),
-                (
-                    "  作業端末を閉じた",
-                    "  Shell pane closed",
-                    "→  Ctrl+B v (分割) / Ctrl+B c (新タブ) / 下の n キー",
-                    "→  Ctrl+B v (split) / Ctrl+B c (tab) / press n below",
-                ),
-                (
-                    "  herdr 全キー一覧",
-                    "  All herdr keys",
-                    "→  Ctrl+B H",
-                    "→  Ctrl+B H",
-                ),
-            ] {
-                lines.push(self.guide_kv(self.s(k_ja, k_en), kw, self.s(d_ja, d_en)));
-            }
-        }
-        self.render_scrollable_lines(f, body_a, lines);
+        self.render_guide_body(f, body_a, narrow, true);
     }
 
     /// Inline guide view inside the right sidebar (`?` key, no double border).
@@ -1598,79 +1515,28 @@ impl PanelApp {
             ("Esc", self.s("戻る", "back")),
         ];
         let body_a = self.render_framed_chrome(f, area, title, &pairs);
-        let sec = |ja: &'static str, en: &'static str| {
-            Line::styled(self.s(ja, en), self.theme.accent_brand)
-        };
-        let mut lines = vec![
-            Line::from(""),
-            Line::styled(
-                self.s(
-                    "左の端末で claude / codex / pi を実行すると自動で接続します。",
-                    "Run claude / codex / pi in the left terminal to auto-connect.",
-                ),
-                self.theme.text_primary,
-            ),
-            Line::from(""),
-            sec("よく使うキー", "Shortcuts"),
-        ];
-        for (k, ja, en) in [
-            (
-                "^B m",
-                "モデル選択 (自動再開)",
-                "Select model (auto-resume)",
-            ),
-            (
-                "^B i",
-                "このパネルを表示 / 復元",
-                "Show / restore this panel",
-            ),
-            (
-                "^B l/h",
-                "パネル ⇄ 作業端末の移動",
-                "Switch panel <-> shell",
-            ),
-            ("^B q", "完全終了 (確認つき)", "Quit completely (confirm)"),
-            ("^B d", "一時離脱 (裏で継続)", "Detach (keep running)"),
-            ("^B ?", "使い方ポップアップ", "Open full guide popup"),
-        ] {
-            lines.push(self.guide_kv(k, 8, self.s(ja, en)));
-        }
-        lines.extend([
-            Line::from(""),
-            sec("ペインを閉じたとき", "Closed a pane?"),
-            Line::styled(
-                self.s("右パネル → ^B i", "Right panel -> ^B i"),
-                self.theme.text_primary,
-            ),
-            Line::styled(
-                self.s(
-                    "作業端末 → ^B v (分割) / ^B c (タブ)",
-                    "Shell -> ^B v (split) / ^B c (tab)",
-                ),
-                self.theme.text_primary,
-            ),
-            Line::styled(
-                self.s("herdr 全キー → ^B H", "All herdr keys -> ^B H"),
-                self.theme.text_muted,
-            ),
-        ]);
-        self.render_scrollable_lines(f, body_a, lines);
+        self.render_guide_body(f, body_a, true, false);
     }
 
-    fn session_counts_label(&self, sum: &SessionSummary) -> String {
+    fn session_counts_label(&self, sum: &SessionSummary, include_ws: bool) -> String {
+        let panes = if self.ja {
+            format!("{} ペイン", sum.work_panes)
+        } else {
+            let pu = if sum.work_panes == 1 { "pane" } else { "panes" };
+            format!("{} {pu}", sum.work_panes)
+        };
+        if !include_ws {
+            return panes;
+        }
         if self.ja {
-            format!(
-                "{} ワークスペース · {} ペイン",
-                sum.workspaces, sum.work_panes
-            )
+            format!("{} ワークスペース · {panes}", sum.workspaces)
         } else {
             let wu = if sum.workspaces == 1 {
                 "workspace"
             } else {
                 "workspaces"
             };
-            let pu = if sum.work_panes == 1 { "pane" } else { "panes" };
-            format!("{} {wu} · {} {pu}", sum.workspaces, sum.work_panes)
+            format!("{} {wu} · {panes}", sum.workspaces)
         }
     }
 
@@ -1678,18 +1544,23 @@ impl PanelApp {
     fn render_quit_body(&self, f: &mut Frame, area: Rect) {
         let w = area.width as usize;
         let compact = area.height < 13 || area.width < 52;
+        let title_txt = if w < 32 {
+            self.s("完全に終了しますか？", "Quit completely?")
+        } else {
+            self.s(
+                "lolipoper を完全に終了しますか？",
+                "Quit lolipoper completely?",
+            )
+        };
         let title = Line::styled(
-            truncate_width(
-                self.s(
-                    "lolipoper を完全に終了しますか？",
-                    "Quit lolipoper completely?",
-                ),
-                w,
-            ),
+            truncate_width(title_txt, w),
             self.theme.status_error.add_modifier(Modifier::BOLD),
         );
-        let pairs: Vec<(&str, &str)> = if w < 30 {
-            vec![("y", self.s("終了", "quit")), ("Esc", self.s("戻", "back"))]
+        let pairs: Vec<(&str, &str)> = if w < 34 {
+            vec![
+                ("y", self.s("終了", "quit")),
+                ("Esc", self.s("戻る", "back")),
+            ]
         } else {
             vec![
                 ("y", self.s("完全に終了", "quit completely")),
@@ -1697,146 +1568,141 @@ impl PanelApp {
             ]
         };
         let body_a = self.render_framed_chrome(f, area, title, &pairs);
-        let spin_line = |ja: &'static str, en: &'static str| {
-            Line::styled(
-                format!("{} {}", SPINNER[self.tick % SPINNER.len()], self.s(ja, en)),
-                self.theme.text_muted,
-            )
-        };
 
         let mut lines: Vec<Line<'static>> = Vec::new();
         if compact {
             lines.push(Line::styled(
-                self.s(
-                    "herdr セッションとサーバーを停止します。",
-                    "Stops the herdr session and background server.",
-                ),
+                self.s("herdr を完全に停止します。", "Stops herdr and its server."),
                 self.theme.text_primary,
             ));
-            match &self.session_summary {
-                None => lines.push(spin_line("セッション状態を確認中…", "Checking session…")),
-                Some(sum) => {
-                    let any_busy = sum.harnesses.iter().any(|h| h.status.is_busy());
-                    let panes = if self.ja {
-                        format!("稼働中: {} ペイン", sum.work_panes)
-                    } else {
-                        let u = if sum.work_panes == 1 { "pane" } else { "panes" };
-                        format!("Active: {} {u}", sum.work_panes)
+        } else {
+            lines.extend([
+                Line::from(""),
+                Line::styled(
+                    self.s(
+                        "herdr セッションとバックグラウンドサーバーを停止します。",
+                        "Stops the herdr session and background server completely.",
+                    ),
+                    self.theme.text_primary,
+                ),
+                Line::styled(
+                    self.s(
+                        "開いている端末と稼働中の CLI はすべて終了します。",
+                        "All open terminals and running CLIs will be terminated.",
+                    ),
+                    self.theme.text_primary,
+                ),
+                Line::from(""),
+            ]);
+        }
+
+        match &self.session_summary {
+            None => lines.push(Line::styled(
+                format!(
+                    "{} {}",
+                    SPINNER[self.tick % SPINNER.len()],
+                    self.s("セッション状態を確認中…", "Checking session…")
+                ),
+                self.theme.text_muted,
+            )),
+            Some(sum) if compact => {
+                let any_busy = sum.harnesses.iter().any(|h| h.status.is_busy());
+                let base = format!(
+                    "{}: {}",
+                    self.s("稼働中", "Active"),
+                    self.session_counts_label(sum, false)
+                );
+                let txt = if let Some(first) = sum.harnesses.first() {
+                    let more = match (sum.harnesses.len().saturating_sub(1), self.ja) {
+                        (0, _) => String::new(),
+                        (n, true) => format!(" 他{n}件"),
+                        (n, false) => format!(" +{n}"),
                     };
-                    let txt = if let Some(first) = sum.harnesses.first() {
-                        let extra = sum.harnesses.len().saturating_sub(1);
-                        let more = match (extra, self.ja) {
-                            (0, _) => String::new(),
-                            (n, true) => format!(" 他{n}件"),
-                            (n, false) => format!(" +{n}"),
-                        };
-                        format!(
-                            "{panes} · {} ({}){more}",
-                            first.harness.cli_name(),
-                            first.status.label(self.ja)
-                        )
-                    } else {
-                        panes
-                    };
-                    let st = if any_busy {
+                    format!(
+                        "{base} · {} ({}){more}",
+                        first.harness.cli_name(),
+                        first.status.label(self.ja)
+                    )
+                } else {
+                    base
+                };
+                lines.push(Line::styled(
+                    truncate_width(&txt, w),
+                    if any_busy {
                         self.theme.status_warn
                     } else {
                         self.theme.text_muted
-                    };
-                    lines.push(Line::styled(truncate_width(&txt, w), st));
-                }
+                    },
+                ));
             }
-            if body_a.height >= 4 {
-                lines.push(Line::from(""));
+            Some(sum) if sum.harnesses.is_empty() => {
+                lines.push(Line::styled(
+                    format!(
+                        "{}: {}",
+                        self.s("稼働中", "Active"),
+                        self.session_counts_label(sum, true)
+                    ),
+                    self.theme.text_muted,
+                ));
             }
-            lines.push(Line::styled(
-                self.s(
-                    "一時離脱 (裏で継続): Esc → Ctrl+B d",
-                    "To detach (keep running): Esc -> Ctrl+B d",
-                ),
-                self.theme.text_muted,
-            ));
-        } else {
-            lines.push(Line::from(""));
-            lines.push(Line::styled(
-                self.s(
-                    "herdr セッションとバックグラウンドサーバーを停止します。",
-                    "Stops the herdr session and background server completely.",
-                ),
-                self.theme.text_primary,
-            ));
-            lines.push(Line::styled(
-                self.s(
-                    "開いている端末と稼働中の CLI はすべて終了します。",
-                    "All open terminals and running CLIs will be terminated.",
-                ),
-                self.theme.text_primary,
-            ));
-            lines.push(Line::from(""));
-            match &self.session_summary {
-                None => lines.push(spin_line(
-                    "セッション状態を確認中…",
-                    "Checking session status…",
-                )),
-                Some(sum) if sum.harnesses.is_empty() => {
-                    let counts = self.session_counts_label(sum);
-                    lines.push(Line::styled(
-                        format!("{}: {counts}", self.s("稼働中", "Active")),
-                        self.theme.text_muted,
-                    ));
-                }
-                Some(sum) => {
-                    let counts = self.session_counts_label(sum);
-                    lines.push(Line::styled(
+            Some(sum) => {
+                lines.push(Line::styled(
+                    format!(
+                        "{} ({})",
+                        self.s("稼働中のセッション", "Active session"),
+                        self.session_counts_label(sum, true)
+                    ),
+                    self.theme.text_primary.add_modifier(Modifier::BOLD),
+                ));
+                for h in sum.harnesses.iter().take(4) {
+                    let busy = h.status.is_busy();
+                    let st_lbl = h.status.label(self.ja);
+                    let tail = if busy {
                         format!(
-                            "{} ({counts})",
-                            self.s("稼働中のセッション", "Active session")
-                        ),
-                        self.theme.text_primary.add_modifier(Modifier::BOLD),
-                    ));
-                    for h in sum.harnesses.iter().take(4) {
-                        let busy = h.status.is_busy();
-                        let st_lbl = h.status.label(self.ja);
-                        let tail = if busy {
-                            format!(
-                                "{st_lbl} {}",
-                                self.s("(作業が中断されます)", "(will be interrupted)")
-                            )
-                        } else {
-                            st_lbl.to_string()
-                        };
-                        let row = format!(
-                            "  · {}  {}  {tail}",
-                            pad_col(h.harness.cli_name(), 8),
-                            truncate_width(&h.location, 16)
-                        );
-                        let st = if busy {
+                            "{st_lbl} {}",
+                            self.s("(作業が中断されます)", "(will be interrupted)")
+                        )
+                    } else {
+                        st_lbl.to_string()
+                    };
+                    let row = format!(
+                        "  · {}  {}  {tail}",
+                        pad_col(h.harness.cli_name(), 8),
+                        truncate_width(&h.location, 16)
+                    );
+                    lines.push(Line::styled(
+                        truncate_width(&row, w),
+                        if busy {
                             self.theme.status_warn
                         } else {
                             self.theme.text_muted
-                        };
-                        lines.push(Line::styled(truncate_width(&row, w), st));
-                    }
-                    if sum.harnesses.len() > 4 {
-                        let rest = sum.harnesses.len() - 4;
-                        let more = if self.ja {
-                            format!("  他 {rest} 件")
-                        } else {
-                            format!("  ...and {rest} more")
-                        };
-                        lines.push(Line::styled(more, self.theme.text_muted));
-                    }
+                        },
+                    ));
+                }
+                if sum.harnesses.len() > 4 {
+                    let rest = sum.harnesses.len() - 4;
+                    let more = if self.ja {
+                        format!("  他 {rest} 件")
+                    } else {
+                        format!("  ...and {rest} more")
+                    };
+                    lines.push(Line::styled(more, self.theme.text_muted));
                 }
             }
-            lines.push(Line::from(""));
-            lines.push(Line::styled(
-                self.s(
-                    "一時離脱 (裏で残す): Esc で閉じて Ctrl+B d",
-                    "To detach and keep running: press Esc, then Ctrl+B d",
-                ),
-                self.theme.text_muted,
-            ));
         }
+
+        if !compact || body_a.height >= 4 {
+            lines.push(Line::from(""));
+        }
+        let detach_hint = if compact {
+            self.s("一時離脱: Esc → ^B d", "Detach: Esc -> ^B d")
+        } else {
+            self.s(
+                "一時離脱 (裏で残す): Esc で閉じて Ctrl+B d",
+                "To detach and keep running: press Esc, then Ctrl+B d",
+            )
+        };
+        lines.push(Line::styled(detach_hint, self.theme.text_muted));
 
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body_a);
     }
@@ -2490,7 +2356,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     return Ok(());
                 }
                 PanelAction::RestoreShellAndClose => {
-                    let _ = launch::restore_shell_pane(dir);
+                    launch::restore_shell_pane(dir);
                     return Ok(());
                 }
             }
@@ -2705,16 +2571,27 @@ mod tests {
         assert!(wide_ja.contains("Ctrl+B d"), "{wide_ja}");
         assert!(wide_ja.contains("パネル復元"), "{wide_ja}");
 
-        let compact_ja = render_panel(&mut ja, 60, 17);
+        let compact_ja = render_panel(&mut ja, 47, 17);
         assert!(compact_ja.contains("lolipoper の使い方"), "{compact_ja}");
-        assert!(compact_ja.contains("パネル"), "{compact_ja}");
+        for k in ["i  欄", "n  新", "m  選", "q  終", "Esc  閉"] {
+            assert!(
+                compact_ja.contains(k),
+                "80x24 JA guide missing {k}: {compact_ja}"
+            );
+        }
 
         let mut en = mk(false);
         let wide_en = render_panel(&mut en, 110, 28);
         assert!(wide_en.contains("lolipoper Guide"), "{wide_en}");
         assert!(wide_en.contains("restore panel"), "{wide_en}");
-        let compact_en = render_panel(&mut en, 60, 17);
-        assert!(compact_en.contains("Ctrl+B q"), "{compact_en}");
+        let compact_en = render_panel(&mut en, 47, 17);
+        assert!(compact_en.contains("^B q"), "{compact_en}");
+        for k in ["i  pan", "n  new", "m  mod", "q  quit", "Esc  esc"] {
+            assert!(
+                compact_en.contains(k),
+                "80x24 EN guide missing {k}: {compact_en}"
+            );
+        }
 
         // Narrow & below-floor fallback.
         let narrow = render_panel(&mut en, 46, 12);
@@ -2752,9 +2629,17 @@ mod tests {
             None,
             vec![],
         );
-        // Safety gate: Enter and q MUST NOT confirm quit; only y/Y confirms.
+        // Safety gate: Enter, q, and Ctrl+Y / Alt+Y MUST NOT confirm quit; only plain y/Y confirms.
         assert_eq!(app.on_key(key(KeyCode::Enter)), PanelAction::None);
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), PanelAction::None);
+        assert_eq!(
+            app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            PanelAction::None
+        );
+        assert_eq!(
+            app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT)),
+            PanelAction::None
+        );
         assert_eq!(app.on_key(key(KeyCode::Char('n'))), PanelAction::Close);
         assert_eq!(app.on_key(key(KeyCode::Esc)), PanelAction::Close);
         assert_eq!(
@@ -2849,10 +2734,21 @@ mod tests {
             "{wider}"
         );
 
-        // Short/narrow (28x20 -> inner 26x18): auto-collapses inline GUIDE to protect MODELS.
-        let short = render_panel(&mut app, 28, 20);
-        assert!(!short.contains("── 使い方"), "{short}");
-        assert!(short.contains("q  終"), "{short}");
+        // Short/narrow (25x22 -> 80x24 toggled sidebar): auto-collapses inline GUIDE and keeps `?`/`q` in both JA & EN (R2).
+        let short_ja = render_panel(&mut app, 25, 22);
+        assert!(!short_ja.contains("── 使い方"), "{short_ja}");
+        assert!(
+            short_ja.contains("?  詳") && short_ja.contains("q  終"),
+            "{short_ja}"
+        );
+        app.ja = false;
+        let short_en = render_panel(&mut app, 25, 22);
+        assert!(!short_en.contains("── GUIDE"), "{short_en}");
+        assert!(
+            short_en.contains("?  ?") && short_en.contains("q  quit"),
+            "{short_en}"
+        );
+        app.ja = true;
 
         // `?` toggles inline sidebar guide view; `q` opens QuitModal where Enter does NOT quit.
         app.on_key(key(KeyCode::Char('?')));
@@ -2864,6 +2760,22 @@ mod tests {
 
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), PanelAction::OpenQuit);
         assert!(app.quit_confirm);
+        // M1: both 140x36 sidebar (36x33) and 80x24 sidebar (27x23) MUST show both `y` and `Esc` in JA & EN.
+        for (w, h) in [(36, 33), (27, 23)] {
+            app.ja = true;
+            let m_ja = render_panel(&mut app, w, h);
+            assert!(
+                m_ja.contains("y  終了") && m_ja.contains("Esc  戻る"),
+                "{w}x{h} JA quit modal must keep both y and Esc: {m_ja}"
+            );
+            app.ja = false;
+            let m_en = render_panel(&mut app, w, h);
+            assert!(
+                m_en.contains("y  quit") && m_en.contains("Esc  back"),
+                "{w}x{h} EN quit modal must keep both y and Esc: {m_en}"
+            );
+        }
+        app.ja = true;
         assert_eq!(app.on_key(key(KeyCode::Enter)), PanelAction::None);
         assert_eq!(
             app.on_key(key(KeyCode::Char('y'))),

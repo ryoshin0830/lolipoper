@@ -196,11 +196,18 @@ fn herdr_bin_path(dir: &Path) -> PathBuf {
     dir.join("herdr").join(HERDR_VERSION).join("herdr")
 }
 
+fn has_verified_herdr(dir: &Path) -> bool {
+    let Some((_, sha)) = herdr_asset(std::env::consts::OS, std::env::consts::ARCH) else {
+        return false;
+    };
+    sha256_file(&herdr_bin_path(dir)).is_ok_and(|got| got == sha)
+}
+
 fn ensure_herdr(dir: &Path) -> Result<PathBuf> {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let (asset, sha) = herdr_asset(os, arch).ok_or(format!("unsupported platform: {os}/{arch}"))?;
     let bin = herdr_bin_path(dir);
-    if sha256_file(&bin).is_ok_and(|got| got == sha) {
+    if has_verified_herdr(dir) {
         let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o700));
         return Ok(bin);
     }
@@ -440,7 +447,11 @@ fn herdr_config(old: &str, shell: &str, me: &str, dir: &str) -> Result<String> {
     terminal
         .entry("new_cwd")
         .or_insert(toml_edit::value("home"));
-    let update = doc.entry("update").or_insert(toml_edit::table());
+    let update = doc
+        .entry("update")
+        .or_insert(toml_edit::table())
+        .as_table_mut()
+        .ok_or("invalid [update] table in herdr config")?;
     update["version_check"] = toml_edit::value(false);
     update["manifest_check"] = toml_edit::value(false);
 
@@ -477,7 +488,7 @@ fn herdr_config(old: &str, shell: &str, me: &str, dir: &str) -> Result<String> {
     };
 
     let m_cmd = popup_cmd("prefix+m", "panel models --popup", "90%", "85%");
-    let g_cmd = popup_cmd("prefix+?", "panel guide --popup", "80%", "80%");
+    let g_cmd = popup_cmd("prefix+?", "panel guide --popup", "90%", "85%");
     let q_cmd = popup_cmd("prefix+q", "panel quit --popup", "76%", "60%");
 
     let mut i_cmd = toml_edit::Table::new();
@@ -490,8 +501,21 @@ fn herdr_config(old: &str, shell: &str, me: &str, dir: &str) -> Result<String> {
         .or_insert(toml_edit::table())
         .as_table_mut()
         .ok_or("invalid [keys] table in herdr config")?;
-    keys["detach"] = toml_edit::value("prefix+d");
-    keys["help"] = toml_edit::value("prefix+shift+h");
+    // Preserve non-conflicting user overrides; only migrate unset or colliding defaults (Sec Rec #3).
+    if keys
+        .get("detach")
+        .and_then(|v| v.as_str())
+        .is_none_or(|v| v == "prefix+q")
+    {
+        keys["detach"] = toml_edit::value("prefix+d");
+    }
+    if keys
+        .get("help")
+        .and_then(|v| v.as_str())
+        .is_none_or(|v| v == "prefix+?")
+    {
+        keys["help"] = toml_edit::value("prefix+shift+h");
+    }
     upsert_aot(
         keys,
         "command",
@@ -639,9 +663,14 @@ fn consume_intentional_stop(dir: &Path) -> bool {
         .is_ok_and(|ts| store::now_unix().saturating_sub(ts) <= 10)
 }
 
+fn session_dir(dir: &Path) -> PathBuf {
+    dir.join("herdr").join("sessions").join("lolipoper")
+}
+
 /// Checks whether the isolated `herdr --session lolipoper` server is currently running.
+/// Refuses to execute an unverified `herdr` binary (Sec Rec #1).
 pub fn is_session_running(dir: &Path) -> bool {
-    if !herdr_bin_path(dir).exists() {
+    if !has_verified_herdr(dir) {
         return false;
     }
     herdr_cli(dir)
@@ -656,32 +685,53 @@ pub fn is_session_running(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Stops the isolated `herdr --session lolipoper` server cleanly.
-/// Returns `Ok(true)` if a running server was stopped, `Ok(false)` if already stopped.
+fn wait_and_delete_session(dir: &Path) {
+    for _ in 0..20 {
+        if !is_session_running(dir) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if session_dir(dir).exists() && has_verified_herdr(dir) {
+        herdr_ok(dir, &["session", "delete", "lolipoper"]);
+    }
+}
+
+/// Stops the isolated `herdr --session lolipoper` server and deletes its saved session snapshot
+/// so the next launch starts cleanly in `~` or `--cwd` (M2).
+/// Returns `Ok(true)` if a running server or saved session was cleaned up, `Ok(false)` otherwise.
 pub fn stop_session(dir: &Path) -> Result<bool> {
-    if !is_session_running(dir) {
+    if !herdr_bin_path(dir).exists() {
         return Ok(false);
     }
-    let marker = intentional_stop_path(dir);
-    let _ = store::atomic_write(&marker, store::now_unix().to_string().as_bytes(), 0o600);
-    let out = herdr_cli(dir)
-        .args(["server", "stop"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
-    if !out.status.success() {
-        if !is_session_running(dir) {
-            return Ok(true);
-        }
-        let _ = fs::remove_file(&marker);
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if msg.is_empty() {
-            "failed to stop herdr server".into()
-        } else {
-            msg.into()
-        });
+    if !has_verified_herdr(dir) {
+        return Err("herdr binary digest mismatch; refusing to execute".into());
     }
+    let was_running = is_session_running(dir);
+    let had_saved = session_dir(dir).exists();
+    if !was_running && !had_saved {
+        return Ok(false);
+    }
+    if was_running {
+        let marker = intentional_stop_path(dir);
+        let _ = store::atomic_write(&marker, store::now_unix().to_string().as_bytes(), 0o600);
+        let out = herdr_cli(dir)
+            .args(["server", "stop"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if !out.status.success() && is_session_running(dir) {
+            let _ = fs::remove_file(&marker);
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if msg.is_empty() {
+                "failed to stop herdr server".into()
+            } else {
+                msg.into()
+            });
+        }
+    }
+    wait_and_delete_session(dir);
     Ok(true)
 }
 
@@ -714,6 +764,11 @@ pub fn exec_herdr(dir: &Path, cwd_override: Option<&Path>) -> Result<()> {
     check_not_nested()?;
     store::touch_activity(dir);
     let _ = fs::remove_file(intentional_stop_path(dir));
+    // If `--cwd` is specified and no server is running, clear any stale stopped session
+    // snapshot so herdr opens the requested directory instead of reviving an old workspace (M2).
+    if cwd_override.is_some() && !is_session_running(dir) && session_dir(dir).exists() {
+        herdr_ok(dir, &["session", "delete", "lolipoper"]);
+    }
     let me = dir.join("bin").join("lolipoper");
     let _ = Command::new(&me)
         .args(["--dir", &dir.to_string_lossy(), "ensure-panel"])
@@ -730,6 +785,9 @@ pub fn exec_herdr(dir: &Path, cwd_override: Option<&Path>) -> Result<()> {
     }
     let status = cmd.status().map_err(|e| wrap_exec_error(e, &herdr))?;
     if consume_intentional_stop(dir) {
+        // When `y` ran inside a herdr pane, server shutdown terminates the pane before it can
+        // delete the stopped session snapshot; finish cleanup from the outer parent process (M2).
+        wait_and_delete_session(dir);
         println!(
             "{}",
             t("✓ lolipoper を終了しました。", "✓ lolipoper stopped.")
@@ -812,8 +870,12 @@ fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
                 .find(|l| l.get("tab_id").and_then(|s| s.as_str()) == tab_id)
                 .or_else(|| arr.first())
         });
-    let pane_id =
-        |p: &serde_json::Value| p.get("pane_id").and_then(|s| s.as_str()).map(String::from);
+    let pane_id = |p: &serde_json::Value| {
+        p.get("pane_id")
+            .and_then(|s| s.as_str())
+            .filter(|id| is_valid_pane_id(id))
+            .map(String::from)
+    };
     let all_panels = panes
         .iter()
         .filter(|p| is_panel_pane(p))
@@ -908,11 +970,10 @@ fn close_panes(dir: &Path, ids: &[String]) {
 }
 
 fn split_pane_at_home(dir: &Path, args: &[&str]) -> Option<String> {
-    let home = resolve_home_dir().map(|p| p.to_string_lossy().into_owned());
     let mut cmd = herdr_cli(dir);
-    cmd.args(args);
-    if let Some(h) = home.as_deref() {
-        cmd.args(["--cwd", h]);
+    cmd.args(["pane", "split"]).args(args);
+    if let Some(home) = resolve_home_dir() {
+        cmd.arg("--cwd").arg(home);
     }
     let out = cmd.stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
@@ -927,6 +988,9 @@ fn split_pane_at_home(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
+    if !is_valid_pane_id(anchor_pane) {
+        return None;
+    }
     let ratio = if area_w <= 60 {
         "0.50"
     } else if area_w < 90 {
@@ -937,8 +1001,6 @@ fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
     let new_id = split_pane_at_home(
         dir,
         &[
-            "pane",
-            "split",
             anchor_pane,
             "--direction",
             "right",
@@ -957,18 +1019,16 @@ fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
 /// When the active tab only contains the `lolipoper` sidebar (e.g. after closing the left shell),
 /// splits right, swaps so the shell sits on the left (68%) and sidebar on the right (32%),
 /// and focuses the new shell pane without destroying the workspace.
-pub fn restore_shell_pane(dir: &Path) -> Result<()> {
+pub fn restore_shell_pane(dir: &Path) {
     let Some(snap) = inspect_snapshot(dir) else {
-        return Ok(());
+        return;
     };
     if snap.anchor_pane.is_none()
-        && let Some(sidebar_id) = snap.tab_panels.first().filter(|id| is_valid_pane_id(id))
+        && let Some(sidebar_id) = snap.tab_panels.first()
     {
         if let Some(new_id) = split_pane_at_home(
             dir,
             &[
-                "pane",
-                "split",
                 sidebar_id.as_str(),
                 "--direction",
                 "right",
@@ -993,18 +1053,10 @@ pub fn restore_shell_pane(dir: &Path) -> Result<()> {
                 &["pane", "focus", "--direction", "left", "--pane", sidebar_id],
             );
         }
-    } else if let Some(anchor) = snap
-        .anchor_pane
-        .as_deref()
-        .filter(|id| is_valid_pane_id(id))
-    {
+    } else if let Some(anchor) = snap.anchor_pane.as_deref() {
         let direction = if snap.area_w >= 80 { "right" } else { "down" };
-        let _ = split_pane_at_home(
-            dir,
-            &["pane", "split", anchor, "--direction", direction, "--focus"],
-        );
+        let _ = split_pane_at_home(dir, &[anchor, "--direction", direction, "--focus"]);
     }
-    Ok(())
 }
 
 /// `lolipoper ensure-panel`: idempotently ensures the active tab has a current-revision
@@ -1037,7 +1089,7 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
                 && !snap.tab_panels.is_empty()
                 && snap.tab_panels.iter().all(|p| stale.contains(p))
             {
-                let _ = restore_shell_pane(dir);
+                restore_shell_pane(dir);
             }
             if !stale.is_empty() {
                 close_panes(dir, &stale);
@@ -1059,43 +1111,19 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToggleAction {
-    RestoreShell,
-    ClosePanels,
-    OpenSidebar,
-    Noop,
-}
-
-fn decide_toggle_action(snap: &SnapInfo) -> ToggleAction {
-    if !snap.tab_panels.is_empty() {
-        if snap.anchor_pane.is_none() {
-            ToggleAction::RestoreShell
-        } else {
-            ToggleAction::ClosePanels
-        }
-    } else if snap.anchor_pane.is_some() {
-        ToggleAction::OpenSidebar
-    } else {
-        ToggleAction::Noop
-    }
-}
-
 /// `lolipoper toggle-panel` (`Ctrl+B i`): toggles the right-side sidebar pane in the active tab,
 /// or restores a left shell pane if the sidebar is currently the sole pane in the tab.
 pub fn toggle_panel(dir: &Path) -> Result<()> {
     let Some(snap) = inspect_snapshot(dir) else {
         return Ok(());
     };
-    match decide_toggle_action(&snap) {
-        ToggleAction::RestoreShell => restore_shell_pane(dir)?,
-        ToggleAction::ClosePanels => close_panes(dir, &snap.tab_panels),
-        ToggleAction::OpenSidebar => {
-            if let Some(anchor) = snap.anchor_pane.as_deref() {
-                let _ = split_sidebar(dir, anchor, snap.area_w);
-            }
+    match (snap.tab_panels.is_empty(), snap.anchor_pane.as_deref()) {
+        (false, None) => restore_shell_pane(dir),
+        (false, Some(_)) => close_panes(dir, &snap.tab_panels),
+        (true, Some(anchor)) => {
+            let _ = split_sidebar(dir, anchor, snap.area_w);
         }
-        ToggleAction::Noop => {}
+        (true, None) => {}
     }
     Ok(())
 }
@@ -2713,8 +2741,8 @@ mod tests {
     #[test]
     fn herdr_config_keeps_herdr_settings_and_adds_panels() {
         let first = herdr_config("", "/x/shell", "/x/me", "/x/dir").unwrap();
-        assert!(first.contains("width = \"90%\""));
-        assert!(first.contains("height = \"85%\""));
+        assert_eq!(first.matches("width = \"90%\"").count(), 2);
+        assert_eq!(first.matches("height = \"85%\"").count(), 2);
         assert!(first.contains("manifest_check = false"));
         assert!(first.contains("new_cwd = \"home\""));
         assert!(first.contains("detach = \"prefix+d\""));
@@ -2724,53 +2752,40 @@ mod tests {
         assert_eq!(first.matches("prefix+?").count(), 1);
         assert_eq!(first.matches("prefix+q").count(), 1);
 
-        // User-edited `new_cwd = "follow"` and custom `[theme]` must be preserved.
-        let customized = first.replace("new_cwd = \"home\"", "new_cwd = \"follow\"");
+        // User-edited `new_cwd`, non-conflicting `detach`/`help`, and custom `[theme]` must be preserved.
+        let customized = first
+            .replace("new_cwd = \"home\"", "new_cwd = \"follow\"")
+            .replace("detach = \"prefix+d\"", "detach = \"ctrl+alt+d\"")
+            .replace("help = \"prefix+shift+h\"", "help = \"prefix+f1\"");
         let herdr = format!("{customized}\n[theme]\nname = \"catppuccin\"\n");
         let next = herdr_config(&herdr, "/y/shell", "/y/me", "/y/dir").unwrap();
         assert!(next.contains("name = \"catppuccin\""));
         assert!(next.contains("new_cwd = \"follow\""));
         assert!(!next.contains("new_cwd = \"home\""));
+        assert!(next.contains("detach = \"ctrl+alt+d\""));
+        assert!(next.contains("help = \"prefix+f1\""));
         assert_eq!(next.matches("prefix+m").count(), 1);
         assert_eq!(next.matches("prefix+i").count(), 1);
         assert_eq!(next.matches("prefix+?").count(), 1);
         assert_eq!(next.matches("prefix+q").count(), 1);
         assert_eq!(next.matches("status-line").count(), 1);
+
+        // Colliding defaults (`detach = "prefix+q"`, `help = "prefix+?"`) are migrated cleanly.
+        let colliding = "[keys]\ndetach = \"prefix+q\"\nhelp = \"prefix+?\"\n";
+        let migrated = herdr_config(colliding, "/y/shell", "/y/me", "/y/dir").unwrap();
+        assert!(migrated.contains("detach = \"prefix+d\""));
+        assert!(migrated.contains("help = \"prefix+shift+h\""));
     }
 
     #[test]
-    fn toggle_panel_decides_shell_restore_for_solo_sidebar() {
-        let solo = SnapInfo {
-            area_w: 100,
-            anchor_pane: None,
-            tab_panels: vec!["w1:p2".into()],
-            all_panels: vec!["w1:p2".into()],
-        };
-        assert_eq!(decide_toggle_action(&solo), ToggleAction::RestoreShell);
-
-        let both = SnapInfo {
-            area_w: 100,
-            anchor_pane: Some("w1:p1".into()),
-            tab_panels: vec!["w1:p2".into()],
-            all_panels: vec!["w1:p2".into()],
-        };
-        assert_eq!(decide_toggle_action(&both), ToggleAction::ClosePanels);
-
-        let work_only = SnapInfo {
-            area_w: 100,
-            anchor_pane: Some("w1:p1".into()),
-            tab_panels: vec![],
-            all_panels: vec![],
-        };
-        assert_eq!(decide_toggle_action(&work_only), ToggleAction::OpenSidebar);
-
-        let empty = SnapInfo {
-            area_w: 100,
-            anchor_pane: None,
-            tab_panels: vec![],
-            all_panels: vec![],
-        };
-        assert_eq!(decide_toggle_action(&empty), ToggleAction::Noop);
+    fn unverified_herdr_binary_is_refused() {
+        let dir = store::tests::tmpdir("unverified-herdr");
+        let bin = herdr_bin_path(&dir);
+        store::atomic_write(&bin, b"#!/bin/sh\necho tampered\n", 0o700).unwrap();
+        assert!(!has_verified_herdr(&dir));
+        assert!(!is_session_running(&dir));
+        assert!(stop_session(&dir).is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
