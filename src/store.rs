@@ -3,42 +3,99 @@
 //! Model choices live in `models-state.json`, caches in `*-cache.json`.
 //! Secrets live in the macOS Keychain or, elsewhere, in a 0600 file.
 
-use crate::Result;
 use crate::gateway::{GatewayError, KeyInfo};
+use crate::{Result, SecretString, t};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// `LOLIPOPER_DIR`, or `$XDG_CONFIG_HOME/lolipoper`, or `~/.config/lolipoper`.
-pub fn config_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("LOLIPOPER_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(d);
-    }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config"));
-    base.join("lolipoper")
+/// Resolves the lolipoper config directory (`LOLIPOPER_DIR`, or `$XDG_CONFIG_HOME/lolipoper`,
+/// or `$HOME/.config/lolipoper`). Rejects relative paths and unset `HOME` (S-04).
+pub fn config_dir() -> Result<PathBuf> {
+    config_dir_from(
+        std::env::var_os("LOLIPOPER_DIR").map(PathBuf::from),
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
 }
 
-pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
+fn config_dir_from(
+    lolipoper_dir: Option<PathBuf>,
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(d) = lolipoper_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if !d.is_absolute() {
+            return Err(t(
+                "LOLIPOPER_DIR には絶対パスを指定してください。",
+                "LOLIPOPER_DIR must be an absolute path.",
+            )
+            .into());
+        }
+        return Ok(d);
+    }
+    // XDG Base Directory Specification: ignore relative XDG_CONFIG_HOME.
+    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+        return Ok(xdg.join("lolipoper"));
+    }
+    match home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+        Some(h) => Ok(h.join(".config").join("lolipoper")),
+        None => Err(t(
+            "HOME 環境変数が未設定または絶対パスではないため、設定ディレクトリを決定できません。",
+            "HOME is unset or not an absolute path; cannot determine config directory.",
+        )
+        .into()),
+    }
+}
+
+/// Validates a key ID against `^k[0-9a-f]{1,32}$` to prevent path traversal and
+/// `security -i` command injection (S-01).
+pub fn validate_id(id: &str) -> Result<()> {
+    let Some(hex) = id.strip_prefix('k') else {
+        return Err("invalid key id".into());
+    };
+    if hex.is_empty()
+        || hex.len() > 32
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid key id".into());
+    }
+    Ok(())
+}
+
+/// Ensures `path` exists as a private `0700` directory, tightening permissions if it already exists (S-05).
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Tightens `~/.config/lolipoper` and all managed subdirectories to `0700` (S-05).
+pub fn harden_dir_tree(dir: &Path) -> Result<()> {
+    ensure_private_dir(dir)?;
+    for sub in ["keys", "bin", "shims", "herdr", "pi", "state"] {
+        let p = dir.join(sub);
+        if p.exists() {
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
 }
 
 /// Atomically writes `data` to `path` via a unique sibling temp file (`create_new`, `mode`).
 pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        ensure_private_dir(parent)?;
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = path.with_file_name(format!(
@@ -153,27 +210,90 @@ pub fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 impl State {
     pub fn load(dir: &Path) -> Result<State> {
-        match fs::read(dir.join("state.json")) {
-            Ok(b) => Ok(serde_json::from_slice(&b)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
-            Err(e) => Err(e.into()),
+        let path = dir.join("state.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut st: State = match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                // Back up corrupt state.json so the user can inspect or recover it (P1-3).
+                let bak = dir.join(format!("state.json.corrupt.{}.bak", now_unix()));
+                let _ = atomic_write(&bak, &bytes, 0o600);
+                let _ = fs::remove_file(&path);
+                return Err(if crate::is_ja() {
+                    format!(
+                        "{} が破損していたため {} に退避しました。もう一度 lolipoper を実行してください。",
+                        path.display(),
+                        bak.display()
+                    )
+                } else {
+                    format!(
+                        "{} was corrupt and has been backed up to {}. Please run lolipoper again.",
+                        path.display(),
+                        bak.display()
+                    )
+                }
+                .into());
+            }
+        };
+        // Validate all key IDs and sanitize labels loaded from disk (S-01, S-15).
+        for k in &mut st.keys {
+            validate_id(&k.id)?;
+            k.label = crate::gateway::sanitize_text(&k.label, 128);
         }
+        if let Some(last) = st.last.as_deref() {
+            validate_id(last)?;
+        }
+        Ok(st)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
+        harden_dir_tree(dir)?;
         write_json(&dir.join("state.json"), self)
     }
 
     /// Stores the secret first, then the label, so a failed secret write leaves no entry.
+    /// Rejects duplicate keys already stored in the key backend (P2-4).
     pub fn add(&mut self, dir: &Path, label: &str, secret: &str) -> Result<String> {
-        let id = new_id();
+        harden_dir_tree(dir)?;
+        for existing in &self.keys {
+            if let Ok(stored) = get_secret(dir, &existing.id)
+                && ct_eq(stored.as_str().as_bytes(), secret.as_bytes())
+            {
+                return Err(if crate::is_ja() {
+                    format!("このキーは既に登録されています ({})。", existing.label)
+                } else {
+                    format!("This key is already saved ({}).", existing.label)
+                }
+                .into());
+            }
+        }
+        let mut id = new_id()?;
+        while self.keys.iter().any(|k| k.id == id) {
+            id = new_id()?;
+        }
         secret::set(dir, &id, secret)?;
-        let label = if label.trim().is_empty() {
+        let clean_label = crate::gateway::sanitize_text(label, 128);
+        let label = if clean_label.trim().is_empty() {
             id.clone()
         } else {
-            label.to_string()
+            clean_label
         };
         self.keys.push(SavedKey {
             id: id.clone(),
@@ -184,6 +304,7 @@ impl State {
     }
 
     pub fn delete(&mut self, dir: &Path, id: &str) -> Result<()> {
+        validate_id(id)?;
         secret::delete(dir, id)?;
         self.keys.retain(|k| k.id != id);
         if self.last.as_deref() == Some(id) {
@@ -276,25 +397,29 @@ pub fn is_session_active(dir: &Path) -> bool {
         .is_ok_and(|ts| now_unix().saturating_sub(ts) < 1800)
 }
 
-pub use secret::get as get_secret;
+pub fn get_secret(dir: &Path, id: &str) -> Result<SecretString> {
+    validate_id(id)?;
+    secret::get(dir, id)
+}
 
 /// Reads a secret and maps failures into `GatewayError` directly (preserving Keychain lock).
-pub fn get_secret_gateway(dir: &Path, id: &str) -> std::result::Result<String, GatewayError> {
+pub fn get_secret_gateway(dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
+    validate_id(id).map_err(|_| GatewayError::InvalidKey)?;
     secret::get_typed(dir, id)
 }
 
-fn new_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("k{nanos:x}")
+/// Generates a 128-bit cryptographically random key ID (`k` + 32 hex chars) from `/dev/urandom` (S-06).
+fn new_id() -> Result<String> {
+    let mut buf = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(format!("k{}", crate::hex_encode(&buf)))
 }
 
 #[cfg(target_os = "macos")]
 mod secret {
-    use crate::Result;
+    use super::validate_id;
     use crate::gateway::GatewayError;
+    use crate::{Result, SecretString};
     use std::io::Write;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -302,18 +427,28 @@ mod secret {
     const SERVICE: &str = "lolipoper";
 
     pub fn set(dir: &Path, id: &str, value: &str) -> Result<()> {
-        let hex = crate::hex_encode(value.as_bytes());
+        validate_id(id)?;
+        let hex = SecretString::new(crate::hex_encode(value.as_bytes()));
+        // No `-U`: never silently overwrite an existing Keychain entry on collision (S-06).
+        let cmd_line = SecretString::new(format!(
+            "add-generic-password -s {SERVICE} -a {id} -X {}\n",
+            hex.as_str()
+        ));
+        drop(hex);
         let mut child = Command::new("/usr/bin/security")
             .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        child.stdin.take().ok_or("no stdin")?.write_all(
-            format!("add-generic-password -U -s {SERVICE} -a {id} -X {hex}\n").as_bytes(),
-        )?;
+        child
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(cmd_line.as_str().as_bytes())?;
+        drop(cmd_line);
         let _ = child.wait_with_output()?;
-        if get(dir, id).ok().as_deref() != Some(value) {
+        if get(dir, id).ok().as_ref().map(SecretString::as_str) != Some(value) {
             return Err(crate::t(
                 "キーチェーンに保存できませんでした (ロックされている場合は `security unlock-keychain` を実行してください)",
                 "could not save the key to Keychain (if locked, run `security unlock-keychain`)",
@@ -323,7 +458,8 @@ mod secret {
         Ok(())
     }
 
-    pub fn get_typed(_dir: &Path, id: &str) -> std::result::Result<String, GatewayError> {
+    pub fn get_typed(_dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
+        validate_id(id).map_err(|_| GatewayError::InvalidKey)?;
         let out = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", SERVICE, "-a", id, "-w"])
             .stderr(Stdio::piped())
@@ -339,11 +475,17 @@ mod secret {
                 },
             );
         }
-        let s = String::from_utf8(out.stdout).map_err(|_| GatewayError::InvalidKey)?;
-        Ok(s.strip_suffix('\n').unwrap_or(&s).to_string())
+        let raw =
+            SecretString::new(String::from_utf8(out.stdout).map_err(|_| GatewayError::InvalidKey)?);
+        let trimmed = raw
+            .as_str()
+            .strip_suffix('\n')
+            .unwrap_or(raw.as_str())
+            .to_string();
+        Ok(SecretString::new(trimmed))
     }
 
-    pub fn get(dir: &Path, id: &str) -> Result<String> {
+    pub fn get(dir: &Path, id: &str) -> Result<SecretString> {
         get_typed(dir, id).map_err(|e| match e {
             GatewayError::KeychainLocked => e.to_string().into(),
             _ => "key not found in Keychain".into(),
@@ -351,6 +493,7 @@ mod secret {
     }
 
     pub fn delete(_dir: &Path, id: &str) -> Result<()> {
+        validate_id(id)?;
         Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", SERVICE, "-a", id])
             .stdout(Stdio::null())
@@ -365,42 +508,76 @@ use file_secret as secret;
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod file_secret {
-    use crate::Result;
+    use super::{ensure_private_dir, validate_id};
     use crate::gateway::GatewayError;
+    use crate::{Result, SecretString};
     use std::fs;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    fn path(dir: &Path, id: &str) -> PathBuf {
-        dir.join("keys").join(id)
+    fn path(dir: &Path, id: &str) -> Result<PathBuf> {
+        validate_id(id)?;
+        Ok(dir.join("keys").join(id))
     }
 
     pub fn set(dir: &Path, id: &str, value: &str) -> Result<()> {
         let keys = dir.join("keys");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&keys)?;
+        ensure_private_dir(&keys)?;
+        let p = path(dir, id)?;
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(path(dir, id))?;
+            .open(&p)?;
         f.write_all(value.as_bytes())?;
+        f.sync_all().ok();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        if let Ok(meta) = fs::metadata(&p)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            eprintln!(
+                "lolipoper: {}",
+                crate::t(
+                    "警告: 鍵ファイルの権限を 0600 に設定できませんでした (WSL2 の /mnt/c 等では Linux 側ディレクトリを XDG_CONFIG_HOME に指定してください)",
+                    "warning: could not restrict key file permissions to 0600 (on WSL2 /mnt/c, point XDG_CONFIG_HOME to a Linux filesystem)"
+                )
+            );
+        }
         Ok(())
     }
 
-    pub fn get(dir: &Path, id: &str) -> Result<String> {
-        Ok(fs::read_to_string(path(dir, id))?.trim_end().to_string())
+    pub fn get(dir: &Path, id: &str) -> Result<SecretString> {
+        let p = path(dir, id)?;
+        let meta = fs::metadata(&p)?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(if crate::is_ja() {
+                format!(
+                    "鍵ファイル {} のパーミッションが広すぎます (0600 にしてください: chmod 600 {})",
+                    p.display(),
+                    p.display()
+                )
+            } else {
+                format!(
+                    "key file {} has overly broad permissions (run `chmod 600 {}`)",
+                    p.display(),
+                    p.display()
+                )
+            }
+            .into());
+        }
+        let raw = SecretString::new(fs::read_to_string(&p)?);
+        let trimmed = raw.as_str().trim_end().to_string();
+        Ok(SecretString::new(trimmed))
     }
 
-    pub fn get_typed(dir: &Path, id: &str) -> std::result::Result<String, GatewayError> {
+    pub fn get_typed(dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
         get(dir, id).map_err(|_| GatewayError::Auth(401))
     }
 
     pub fn delete(dir: &Path, id: &str) -> Result<()> {
-        match fs::remove_file(path(dir, id)) {
+        let p = path(dir, id)?;
+        match fs::remove_file(p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
@@ -418,8 +595,63 @@ pub mod tests {
     }
 
     #[test]
-    fn file_secret_roundtrip_and_mode() {
+    fn config_dir_rejects_relative_and_missing_home() {
+        assert!(config_dir_from(Some("rel/dir".into()), None, Some("/home/u".into())).is_err());
+        assert_eq!(
+            config_dir_from(Some("/abs/lp".into()), None, None).unwrap(),
+            PathBuf::from("/abs/lp")
+        );
+        // Relative XDG_CONFIG_HOME is ignored per XDG spec, falling back to absolute HOME.
+        assert_eq!(
+            config_dir_from(None, Some("rel/xdg".into()), Some("/home/u".into())).unwrap(),
+            PathBuf::from("/home/u/.config/lolipoper")
+        );
+        assert_eq!(
+            config_dir_from(None, Some("/etc/xdg".into()), Some("/home/u".into())).unwrap(),
+            PathBuf::from("/etc/xdg/lolipoper")
+        );
+        // Unset or relative HOME errors instead of falling back to CWD.
+        assert!(config_dir_from(None, None, None).is_err());
+        assert!(config_dir_from(None, None, Some("".into())).is_err());
+        assert!(config_dir_from(None, None, Some("relative".into())).is_err());
+    }
+
+    #[test]
+    fn validate_id_blocks_traversal_and_injection() {
+        assert!(validate_id("k1").is_ok());
+        assert!(validate_id("k0123456789abcdef0123456789abcdef").is_ok());
+        for bad in [
+            "",
+            "k",
+            "../etc/passwd",
+            "/etc/passwd",
+            "k1/../k2",
+            "k1 -X evil",
+            "k1\nadd-generic-password",
+            "K1",
+            "k1g",
+            "k0123456789abcdef0123456789abcdef0",
+        ] {
+            assert!(validate_id(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn new_id_is_random_and_valid() {
+        let a = new_id().unwrap();
+        let b = new_id().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 33);
+        assert!(validate_id(&a).is_ok());
+    }
+
+    #[test]
+    fn file_secret_roundtrip_and_mode_enforcement() {
         let dir = tmpdir("file");
+        // Pre-create loose 0755 keys dir to confirm ensure_private_dir tightens it to 0700.
+        fs::create_dir_all(dir.join("keys")).unwrap();
+        fs::set_permissions(dir.join("keys"), fs::Permissions::from_mode(0o755)).unwrap();
+
         file_secret::set(&dir, "k1", "dummy-secret").unwrap();
         let p = dir.join("keys/k1");
         assert_eq!(
@@ -430,7 +662,20 @@ pub mod tests {
             fs::metadata(dir.join("keys")).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert_eq!(file_secret::get(&dir, "k1").unwrap(), "dummy-secret");
+        assert_eq!(
+            file_secret::get(&dir, "k1").unwrap().as_str(),
+            "dummy-secret"
+        );
+        // Reject key files with overly broad permissions (S-05).
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(file_secret::get(&dir, "k1").is_err());
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Reject path traversal IDs (S-01).
+        assert!(file_secret::get(&dir, "../state.json").is_err());
+        assert!(file_secret::set(&dir, "/tmp/evil", "x").is_err());
+        assert!(file_secret::delete(&dir, "../state.json").is_err());
+
         file_secret::delete(&dir, "k1").unwrap();
         file_secret::delete(&dir, "k1").unwrap();
         assert!(file_secret::get(&dir, "k1").is_err());
@@ -438,7 +683,7 @@ pub mod tests {
     }
 
     #[test]
-    fn state_and_models_roundtrip() {
+    fn state_corrupt_backup_and_id_validation() {
         let dir = tmpdir("state");
         assert!(State::load(&dir).unwrap().keys.is_empty());
         let s = State {
@@ -451,6 +696,10 @@ pub mod tests {
         };
         s.save(&dir).unwrap();
         assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
             fs::metadata(dir.join("state.json"))
                 .unwrap()
                 .permissions()
@@ -461,6 +710,25 @@ pub mod tests {
         let t = State::load(&dir).unwrap();
         assert_eq!(t.keys, s.keys);
         assert_eq!(t.last.as_deref(), Some("k1"));
+
+        // Tampered key ID in state.json is rejected on load (S-01).
+        fs::write(
+            dir.join("state.json"),
+            r#"{"keys":[{"id":"../etc/passwd","label":"x"}],"last":"../etc/passwd"}"#,
+        )
+        .unwrap();
+        assert!(State::load(&dir).is_err());
+
+        // Corrupt JSON is backed up and removed so next launch recovers (P1-3).
+        fs::write(dir.join("state.json"), b"{not valid json").unwrap();
+        assert!(State::load(&dir).is_err());
+        assert!(!dir.join("state.json").exists());
+        let has_bak = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_bak);
+        assert!(State::load(&dir).unwrap().keys.is_empty());
 
         let m = Models {
             claude: Some("claude-opus-5-5".into()),
@@ -482,8 +750,10 @@ pub mod tests {
         let dir = tmpdir("real");
         let mut s = State::default();
         let id = s.add(&dir, "dummy", DUMMY).unwrap();
+        // Duplicate key is rejected (P2-4).
+        assert!(s.add(&dir, "dummy2", DUMMY).is_err());
         s.last = Some(id.clone());
-        assert_eq!(get_secret(&dir, &id).unwrap(), DUMMY);
+        assert_eq!(get_secret(&dir, &id).unwrap().as_str(), DUMMY);
         s.delete(&dir, &id).unwrap();
         assert!(s.keys.is_empty() && s.last.is_none());
         assert!(get_secret(&dir, &id).is_err());

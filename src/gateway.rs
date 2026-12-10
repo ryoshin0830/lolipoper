@@ -4,19 +4,70 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use ureq::tls::{RootCerts, TlsConfig};
 
 pub const BASE_URL: &str = "https://ai-gateway.lolipop.jp";
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 128;
 
+/// Returns true only for loopback URLs (`http(s)://127.0.0.1`, `localhost`, `[::1]`) (S-12).
+pub fn is_loopback_url(u: &str) -> bool {
+    let Some(rest) = u
+        .strip_prefix("http://")
+        .or_else(|| u.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        return after_v6.is_empty()
+            || after_v6
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let valid_host = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
+    let valid_port = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    valid_host && valid_port
+}
+
 /// The gateway. Release builds always use `BASE_URL`; debug builds accept
-/// `LOLIPOPER_DEBUG_BASE_URL` so a local mock can stand in for manual checks.
+/// `LOLIPOPER_DEBUG_BASE_URL` only when it targets a loopback address (S-12).
 pub fn base_url() -> String {
     #[cfg(debug_assertions)]
     if let Ok(u) = std::env::var("LOLIPOPER_DEBUG_BASE_URL") {
-        return u;
+        let trimmed = u.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            if is_loopback_url(trimmed) {
+                return trimmed.to_string();
+            }
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| {
+                eprintln!(
+                    "lolipoper: ignoring non-loopback LOLIPOPER_DEBUG_BASE_URL; only 127.0.0.1/localhost/[::1] is allowed"
+                );
+            });
+        }
     }
     BASE_URL.to_string()
+}
+
+/// True when a debug build is actively targeting a loopback mock via `LOLIPOPER_DEBUG_BASE_URL`.
+pub fn is_debug_base_url() -> bool {
+    base_url() != BASE_URL
+}
+
+/// Shared TLS configuration honoring the OS certificate store / `SSL_CERT_FILE` (P1-1).
+pub fn platform_tls() -> TlsConfig {
+    TlsConfig::builder()
+        .root_certs(RootCerts::PlatformVerifier)
+        .build()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +109,7 @@ impl KeyInfo {
 
     pub fn budget_state(&self) -> BudgetState {
         match (self.limit, self.remaining()) {
-            (Some(lim), Some(rem)) if rem <= 0.0 => {
-                let _ = lim;
-                BudgetState::Exhausted
-            }
+            (Some(_), Some(rem)) if rem <= 0.0 => BudgetState::Exhausted,
             (Some(lim), Some(rem)) if (lim > 0.0 && rem / lim <= 0.15) || rem <= 500.0 => {
                 BudgetState::Low
             }
@@ -220,6 +268,7 @@ fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let b = ureq::Agent::config_builder()
+            .tls_config(platform_tls())
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_global(Some(Duration::from_secs(10)))
             .max_redirects(0)
@@ -238,42 +287,59 @@ fn get<T: serde::de::DeserializeOwned>(
     if !is_valid_api_key(key) {
         return Err(GatewayError::InvalidKey);
     }
-    let mut res = match shared_agent()
-        .get(format!("{base}{path}"))
-        .header("Authorization", format!("Bearer {key}"))
-        .header(
-            "User-Agent",
-            concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
-        )
-        .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Timeout(_)) => return Err(GatewayError::Network(true)),
-        Err(_) => return Err(GatewayError::Network(false)),
-    };
-    match res.status().as_u16() {
-        200..=299 => {
-            let bytes = res
-                .body_mut()
-                .with_config()
-                .limit(MAX_BODY_BYTES)
-                .read_to_vec()
-                .map_err(|_| GatewayError::Http(0))?;
-            Ok(serde_json::from_slice::<Data<T>>(&bytes)
-                .map_err(|_| GatewayError::Http(0))?
-                .data)
+    let auth = crate::SecretString::new(format!("Bearer {key}"));
+    let mut last_err = GatewayError::Network(false);
+    // One brief retry on transient 502/503/504 gateway errors (P2-1).
+    for attempt in 0..2 {
+        let res = shared_agent()
+            .get(format!("{base}{path}"))
+            .header("Authorization", auth.as_str())
+            .header(
+                "User-Agent",
+                concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
+            )
+            .call();
+        let mut res = match res {
+            Ok(r) => r,
+            Err(ureq::Error::Timeout(_)) => return Err(GatewayError::Network(true)),
+            Err(_) => return Err(GatewayError::Network(false)),
+        };
+        match res.status().as_u16() {
+            200..=299 => {
+                let bytes = res
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_BODY_BYTES)
+                    .read_to_vec()
+                    .map_err(|_| GatewayError::Http(0))?;
+                return Ok(serde_json::from_slice::<Data<T>>(&bytes)
+                    .map_err(|_| GatewayError::Http(0))?
+                    .data);
+            }
+            c @ (401 | 403) => return Err(GatewayError::Auth(c)),
+            429 => {
+                let retry = res
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                return Err(GatewayError::RateLimited(retry));
+            }
+            c @ 502..=504 if attempt == 0 => {
+                last_err = GatewayError::Http(c);
+                let delay = res
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|s| Duration::from_secs(s.min(2)))
+                    .unwrap_or(Duration::from_millis(400));
+                std::thread::sleep(delay);
+            }
+            c => return Err(GatewayError::Http(c)),
         }
-        c @ (401 | 403) => Err(GatewayError::Auth(c)),
-        429 => {
-            let retry = res
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            Err(GatewayError::RateLimited(retry))
-        }
-        c => Err(GatewayError::Http(c)),
     }
+    Err(last_err)
 }
 
 pub fn key_info(base: &str, key: &str) -> std::result::Result<KeyInfo, GatewayError> {
@@ -385,11 +451,63 @@ pub mod mock {
         });
         (base, rx)
     }
+
+    pub fn serve_sequence(responses: Vec<(u16, &'static str)>) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (s, (status, body)) in l.incoming().zip(responses) {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    s,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        base
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_url_validation() {
+        for good in [
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1",
+            "https://127.0.0.1:8443/v1",
+            "http://localhost:3000",
+            "http://LOCALHOST",
+            "http://[::1]:8080",
+            "http://[::1]",
+        ] {
+            assert!(is_loopback_url(good), "should allow {good}");
+        }
+        for bad in [
+            "http://attacker.example",
+            "https://ai-gateway.lolipop.jp",
+            "http://localhost.attacker.example:8080",
+            "http://127.0.0.1.attacker.example",
+            "http://127.0.0.1@attacker.example",
+            "http://127.0.0.1:abc",
+            "ftp://127.0.0.1",
+            "",
+        ] {
+            assert!(!is_loopback_url(bad), "should reject {bad}");
+        }
+    }
 
     #[test]
     fn key_info_parses_and_sends_one_bearer_header() {
@@ -408,6 +526,16 @@ mod tests {
         assert_eq!(k.budget_state(), BudgetState::Ok);
         assert_eq!(k.reset_label(true), Some("毎月"));
         assert_eq!(k.reset_label(false), Some("monthly"));
+    }
+
+    #[test]
+    fn transient_503_retries_once() {
+        let base = mock::serve_sequence(vec![
+            (503, r#"{"error":"busy"}"#),
+            (200, r#"{"data":{"label":"recovered","usage":0}}"#),
+        ]);
+        let k = key_info(&base, "test-key").unwrap();
+        assert_eq!(k.label, "recovered");
     }
 
     #[test]

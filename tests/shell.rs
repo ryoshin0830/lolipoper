@@ -1,5 +1,6 @@
-//! `lolipoper shell <shell>` with real shells: after the user's rc files prepend
-//! their own dir to PATH, `claude` must still resolve to lolipoper's shim.
+//! `lolipoper shell <shell>` with real shells: after the user's rc files or dynamic PATH
+//! hooks (mise/direnv/nvm/fnm) prepend their own dir to PATH, `claude` must still resolve
+//! to lolipoper's shim.
 
 use std::fs;
 use std::io::Write;
@@ -20,12 +21,15 @@ fn find_shell(name: &str) -> Option<String> {
         .find(|p| Path::new(p).exists())
 }
 
-fn check(name: &str, rc_files: &[&str], script: &str) {
+fn check(name: &str, tag: &str, rc_files: &[&str], script: &str) -> Option<String> {
     let Some(sh) = find_shell(name) else {
         eprintln!("{name} not installed; skipped");
-        return;
+        return None;
     };
-    let root = std::env::temp_dir().join(format!("lolipoper-shell-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "lolipoper-shell-{name}-{tag}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&root);
     let home = root.join("home");
     exe(&home.join("userbin/claude"));
@@ -65,42 +69,72 @@ fn check(name: &str, rc_files: &[&str], script: &str) {
     let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
     assert!(
         out.contains(&format!("CLAUDE={}", shim.display())),
-        "{name}: {out}"
+        "{name} ({tag}): {out}"
+    );
+    assert!(
+        out.contains(&format!("AFTER_HOOK={}", shim.display())),
+        "{name} ({tag}) dynamic PATH hook lost shim: {out}"
     );
     // The user's rc files ran and were not edited.
     assert!(
         out.contains(&format!("{}/userbin", home.display())),
-        "{name}: {out}"
+        "{name} ({tag}): {out}"
     );
     for f in rc_files {
         assert_eq!(fs::read_to_string(rc_path(f)).unwrap(), rc_line);
     }
     let _ = fs::remove_dir_all(&root);
+    Some(out)
 }
 
 #[test]
-fn zsh_keeps_shims_first() {
-    check(
+fn zsh_keeps_shims_first_and_unsets_zdotdir() {
+    // Simulate mise/direnv prepending $HOME/userbin then firing precmd_functions.
+    let script = concat!(
+        "echo \"CLAUDE=$(command -v claude)\"\n",
+        "echo \"ZDOTDIR_SET=${ZDOTDIR+yes}\"\n",
+        "path=(\"$HOME/userbin\" $path)\n",
+        "for fn in $precmd_functions; do $fn; done\n",
+        "echo \"AFTER_HOOK=$(command -v claude)\"\n",
+        "echo \"PATH=$PATH\"\n",
+        "exit\n",
+    );
+    if let Some(out) = check(
         "zsh",
+        "default",
         &[".zshenv", ".zprofile", ".zshrc", ".zlogin"],
-        "echo \"CLAUDE=$(command -v claude)\"; echo \"PATH=$PATH\"; echo \"ZDOTDIR=$ZDOTDIR\"; exit\n",
-    );
+        script,
+    ) {
+        assert!(
+            out.contains("ZDOTDIR_SET=\n"),
+            "ZDOTDIR should be unset when originally unset: {out}"
+        );
+    }
 }
 
 #[test]
-fn bash_keeps_shims_first() {
-    check(
-        "bash",
-        &[".bash_profile"],
-        "echo \"CLAUDE=$(command -v claude)\"; echo \"PATH=$PATH\"; exit\n",
+fn bash_keeps_shims_first_with_profile_and_bashrc_fallback() {
+    let script = concat!(
+        "echo \"CLAUDE=$(command -v claude)\"\n",
+        "PATH=\"$HOME/userbin:$PATH\"; export PATH\n",
+        "eval \"$PROMPT_COMMAND\"\n",
+        "echo \"AFTER_HOOK=$(command -v claude)\"\n",
+        "echo \"PATH=$PATH\"\n",
+        "exit\n",
     );
+    check("bash", "profile", &[".bash_profile"], script);
+    // Non-login-style Linux/WSL2 setup where only ~/.bashrc exists (P1-8).
+    check("bash", "bashrc", &[".bashrc"], script);
 }
 
 #[test]
 fn fish_keeps_shims_first() {
-    check(
-        "fish",
-        &[".config/fish/config.fish"],
-        "echo \"CLAUDE=\"(command -v claude); echo \"PATH=$PATH\"; exit\n",
+    let script = concat!(
+        "echo \"CLAUDE=\"(command -v claude)\n",
+        "set -gx PATH \"$HOME/userbin\" $PATH\n",
+        "echo \"AFTER_HOOK=\"(command -v claude)\n",
+        "echo \"PATH=$PATH\"\n",
+        "exit\n",
     );
+    check("fish", "default", &[".config/fish/config.fish"], script);
 }

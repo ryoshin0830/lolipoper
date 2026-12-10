@@ -3,17 +3,20 @@
 use crate::gateway::{self, BudgetState, ExpiryState, GatewayError};
 use crate::store::{self, Models, State, StatusCache};
 use crate::tui::{truncate_width, yen};
-use crate::{Result, is_ja, t};
+use crate::{Result, SecretString, is_ja, t};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{IsTerminal, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Pinned herdr release. Updating it is a PR that changes the version and digests.
 pub const HERDR_VERSION: &str = "0.9.5";
+const MAX_HERDR_BYTES: u64 = 200 * 1024 * 1024;
 
 fn herdr_asset(os: &str, arch: &str) -> Option<(String, &'static str)> {
     let sha = match (os, arch) {
@@ -66,28 +69,38 @@ pub fn choose(default: &str, prefix: &str, ids: &[String]) -> Option<String> {
         .map(|(_, i)| i.clone())
 }
 
-/// Codex's name for a gateway OpenAI model (`openai/gpt-5-6-sol` -> `gpt-5.6-sol`).
+/// Codex's name for a gateway OpenAI model (`openai/gpt-5-6-sol` -> `gpt-5.6-sol`),
+/// preserving `-YYYY-MM-DD` date suffixes intact (P1-7).
 pub fn codex_name(id: &str) -> Option<String> {
-    let b = id.strip_prefix("openai/")?.as_bytes();
-    let digit = |i: Option<&u8>| i.is_some_and(u8::is_ascii_digit);
-    Some(
-        (0..b.len())
-            .map(|i| {
-                let dot = b[i] == b'-' && i > 0 && digit(b.get(i - 1)) && digit(b.get(i + 1));
-                if dot { '.' } else { b[i] as char }
-            })
-            .collect(),
-    )
+    let rest = id.strip_prefix("openai/")?;
+    let tokens: Vec<&str> = rest.split('-').collect();
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_short_ver = |s: &str| (1..=2).contains(&s.len()) && is_digits(s);
+    let is_year = |s: &str| s.len() == 4 && is_digits(s);
+
+    let mut out = String::with_capacity(rest.len());
+    for (i, tok) in tokens.iter().enumerate() {
+        if i > 0 {
+            let prev = tokens[i - 1];
+            let prev_prev_is_year = i >= 2 && is_year(tokens[i - 2]);
+            let join_dot = is_short_ver(prev) && is_short_ver(tok) && !prev_prev_is_year;
+            out.push(if join_dot { '.' } else { '-' });
+        }
+        out.push_str(tok);
+    }
+    Some(out)
 }
 
 pub fn pick_models(ids: &[String]) -> Models {
     let codex: Vec<_> = ids.iter().filter_map(|i| codex_name(i)).collect();
     let claude = choose(CLAUDE_DEFAULT, "claude-", ids);
+    let claude_haiku = choose(CLAUDE_HAIKU_DEFAULT, "claude-haiku-", ids)
+        .or_else(|| choose("claude-sonnet-5-5", "claude-sonnet-", ids));
     let pi = claude.clone().or_else(|| ids.first().cloned());
     Models {
         claude,
-        claude_haiku: choose(CLAUDE_HAIKU_DEFAULT, "claude-", ids),
-        codex: choose(CODEX_DEFAULT, "gpt-", &codex),
+        claude_haiku,
+        codex: choose(CODEX_DEFAULT, "gpt-", &codex).or_else(|| codex.first().cloned()),
         pi,
         fetched: !ids.is_empty(),
     }
@@ -132,28 +145,137 @@ pub fn compute_preset(preset: ModelPreset, current: &Models, ids: &[String]) -> 
     next
 }
 
-fn sha256_hex(b: &[u8]) -> String {
-    crate::hex_encode(&Sha256::digest(b))
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(crate::hex_encode(&hasher.finalize()))
 }
 
+/// Streams a download directly to a `0700` temp file while computing SHA-256, enforcing
+/// HTTPS in non-test builds, OS CA verification, timeouts, and retries (S-11, P0-4, P1-1).
 fn fetch_verified(url: &str, sha: &str, dest: &Path) -> Result<()> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(120)))
-        .build()
-        .into();
-    let bytes = agent
-        .get(url)
-        .call()?
-        .body_mut()
-        .with_config()
-        .limit(200 * 1024 * 1024)
-        .read_to_vec()?;
-    let got = sha256_hex(&bytes);
-    if got != sha {
-        return Err(format!("digest mismatch for {url}: expected {sha}, got {got}").into());
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = dest.parent() {
+        store::ensure_private_dir(parent)?;
     }
-    store::atomic_write(dest, &bytes, 0o755)
+    let b = ureq::Agent::config_builder()
+        .tls_config(gateway::platform_tls())
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_body(Some(Duration::from_secs(60)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .http_status_as_error(false);
+    #[cfg(not(test))]
+    let b = b.https_only(true);
+    let agent: ureq::Agent = b.build().into();
+
+    let mut last_err: Option<String> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(1 << (attempt - 1)));
+        }
+        let resp = match agent
+            .get(url)
+            .header(
+                "User-Agent",
+                concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
+            )
+            .call()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        if status == 403 || status == 429 {
+            return Err(if is_ja() {
+                format!(
+                    "GitHub からの herdr 取得が制限されました (HTTP {status})。時間をおくか HTTPS_PROXY を確認してください。\n手動配置先: {} (SHA-256: {sha})",
+                    dest.display()
+                )
+            } else {
+                format!(
+                    "herdr download from GitHub was blocked/rate-limited (HTTP {status}). Retry later or check HTTPS_PROXY.\nManual placement: {} (SHA-256: {sha})",
+                    dest.display()
+                )
+            }
+            .into());
+        }
+        if (500..=599).contains(&status) {
+            last_err = Some(format!("HTTP {status}"));
+            continue;
+        }
+        if !(200..=299).contains(&status) {
+            return Err(format!(
+                "failed to download {url} (HTTP {status}); manual placement: {} (SHA-256: {sha})",
+                dest.display()
+            )
+            .into());
+        }
+
+        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+        let tmp = dest.with_file_name(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let stream_res = (|| -> Result<String> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&tmp)?;
+            let mut reader = resp.into_body().into_reader();
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > MAX_HERDR_BYTES {
+                    return Err("downloaded file exceeded 200 MiB size limit".into());
+                }
+                hasher.update(&buf[..n]);
+                f.write_all(&buf[..n])?;
+            }
+            f.sync_all().ok();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+            Ok(crate::hex_encode(&hasher.finalize()))
+        })();
+
+        match stream_res {
+            Ok(got) if got == sha => {
+                fs::rename(&tmp, dest)?;
+                return Ok(());
+            }
+            Ok(got) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("digest mismatch for {url}: expected {sha}, got {got}").into());
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+    Err(format!(
+        "failed to download {url}: {}. Manual placement: {} (SHA-256: {sha})",
+        last_err.unwrap_or_else(|| "unknown error".into()),
+        dest.display()
+    )
+    .into())
 }
 
 fn herdr_bin_path(dir: &Path) -> PathBuf {
@@ -164,7 +286,8 @@ fn ensure_herdr(dir: &Path) -> Result<PathBuf> {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let (asset, sha) = herdr_asset(os, arch).ok_or(format!("unsupported platform: {os}/{arch}"))?;
     let bin = herdr_bin_path(dir);
-    if fs::read(&bin).is_ok_and(|b| sha256_hex(&b) == sha) {
+    if sha256_file(&bin).is_ok_and(|got| got == sha) {
+        let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o700));
         return Ok(bin);
     }
     let url =
@@ -181,6 +304,25 @@ fn toml_str(s: &str) -> String {
     toml_edit::Value::from(s).to_string()
 }
 
+fn is_executable_file(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Resolves a valid, executable user shell, falling back if `$SHELL` is missing or broken (P1-8).
+fn resolve_user_shell(dir: &Path, env_shell: Option<&str>) -> String {
+    if let Some(s) = env_shell.filter(|s| {
+        !s.is_empty() && !s.starts_with(&*dir.to_string_lossy()) && is_executable_file(Path::new(s))
+    }) {
+        return s.to_string();
+    }
+    for candidate in ["/bin/zsh", "/bin/bash", "/usr/bin/bash", "/bin/sh"] {
+        if is_executable_file(Path::new(candidate)) {
+            return candidate.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+
 /// Refuses nested `lolipoper` invocations from inside a lolipoper herdr pane (P0-6).
 pub fn check_not_nested() -> Result<()> {
     if std::env::var_os("LOLIPOPER_ACTIVE").is_some()
@@ -195,7 +337,7 @@ pub fn check_not_nested() -> Result<()> {
     Ok(())
 }
 
-/// Writes shell rc files (once, during `prepare`) and returns the `exec ...` line for `bin/shell`.
+/// Writes shell rc files (once, during `prepare`) and returns the `exec ...` lines for `bin/shell`.
 fn write_shell_rc_and_exec(dir: &Path, user_shell: &str) -> Result<String> {
     let shims = dir.join("shims");
     let shims_s = shims.to_string_lossy().to_string();
@@ -203,11 +345,19 @@ fn write_shell_rc_and_exec(dir: &Path, user_shell: &str) -> Result<String> {
     match Path::new(user_shell).file_name().and_then(|n| n.to_str()) {
         Some("zsh") => {
             let zdir = dir.join("zsh");
+            store::ensure_private_dir(&zdir)?;
             for f in ZSH_FILES {
                 store::atomic_write(&zdir.join(f), zsh_file(f, &shims_s).as_bytes(), 0o600)?;
             }
+            // Track whether ZDOTDIR was originally set so `.zlogin` can restore or unset it (S-09).
             Ok(format!(
-                "LOLIPOPER_USER_ZDOTDIR=\"${{ZDOTDIR:-$HOME}}\"; export LOLIPOPER_USER_ZDOTDIR\n\
+                "if [ \"${{ZDOTDIR+x}}\" = x ]; then\n\
+                   LOLIPOPER_USER_ZDOTDIR=\"$ZDOTDIR\"; LOLIPOPER_HAD_ZDOTDIR=1\n\
+                   export LOLIPOPER_USER_ZDOTDIR LOLIPOPER_HAD_ZDOTDIR\n\
+                 else\n\
+                   LOLIPOPER_USER_ZDOTDIR=\"$HOME\"; unset LOLIPOPER_HAD_ZDOTDIR\n\
+                   export LOLIPOPER_USER_ZDOTDIR\n\
+                 fi\n\
                  ZDOTDIR={}; export ZDOTDIR\n\
                  exec {us_q} -l -i\n",
                 sq(&zdir.to_string_lossy())
@@ -223,37 +373,77 @@ fn write_shell_rc_and_exec(dir: &Path, user_shell: &str) -> Result<String> {
         }
         Some("fish") => {
             let q = shims_s.replace('\\', r"\\").replace('\'', r"\'");
-            Ok(format!(
-                "exec {us_q} -l -i -C {}\n",
-                sq(&format!("set -gx PATH '{q}' $PATH"))
-            ))
+            // Keep shims first across dynamic PATH changes (mise/direnv/fnm) and deduplicate (S-10, P0-1).
+            let init = format!(
+                "function _lp_keep_shims --on-variable PATH --on-event fish_prompt; \
+                   if test (count $PATH) -eq 0 -o \"$PATH[1]\" != '{q}'; \
+                     set -l _lp_r; \
+                     for _lp_d in $PATH; \
+                       if test \"$_lp_d\" != '{q}'; set -a _lp_r \"$_lp_d\"; end; \
+                     end; \
+                     set -gx PATH '{q}' $_lp_r; \
+                   end; \
+                 end; \
+                 _lp_keep_shims"
+            );
+            Ok(format!("exec {us_q} -l -i -C {}\n", sq(&init)))
         }
-        _ => Ok(format!(
+        Some("sh" | "dash" | "ksh" | "mksh" | "ash" | "csh" | "tcsh" | "nu") => Ok(format!(
             "PATH={}:\"$PATH\"; export PATH\nexec {us_q} -l\n",
+            sq(&shims_s)
+        )),
+        // Shells like `elvish` reject `-l` (P1-8).
+        _ => Ok(format!(
+            "PATH={}:\"$PATH\"; export PATH\nexec {us_q}\n",
             sq(&shims_s)
         )),
     }
 }
 
+/// Ensures an existing `pi/models.json` always points at the current `gateway::base_url()`,
+/// preventing stale debug URLs from persisting into release launches (S-12).
+fn ensure_pi_base_url(dir: &Path) {
+    let path = dir.join("pi").join("models.json");
+    let Some(mut v) = store::read_json::<serde_json::Value>(&path) else {
+        return;
+    };
+    let want = format!("{}/v1", gateway::base_url());
+    let cur = v
+        .pointer("/providers/lolipop/baseUrl")
+        .and_then(|s| s.as_str());
+    if cur != Some(want.as_str())
+        && let Some(prov) = v
+            .pointer_mut("/providers/lolipop")
+            .and_then(|p| p.as_object_mut())
+    {
+        prov.insert("baseUrl".into(), serde_json::Value::String(want));
+        let _ = store::write_json(&path, &v);
+    }
+}
+
 /// Writes stable copy of this binary, shims, shell rc + `bin/shell` (direct `exec`), and herdr config.
 fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
+    store::harden_dir_tree(dir)?;
     let bin = dir.join("bin");
     let shims = dir.join("shims");
-    fs::create_dir_all(&bin)?;
-    fs::create_dir_all(&shims)?;
+    store::ensure_private_dir(&bin)?;
+    store::ensure_private_dir(&shims)?;
     let me_path = bin.join("lolipoper");
-    store::atomic_write(&me_path, &fs::read(std::env::current_exe()?)?, 0o755)?;
+    store::atomic_write(&me_path, &fs::read(std::env::current_exe()?)?, 0o700)?;
     let me = sq(&me_path.to_string_lossy());
     let dir_q = sq(&dir.to_string_lossy());
     for cli in CLIS {
         store::atomic_write(
             &shims.join(cli),
             format!("#!/bin/sh\nexec {me} --dir {dir_q} shim {cli} \"$@\"\n").as_bytes(),
-            0o755,
+            0o700,
         )?;
     }
+    ensure_pi_base_url(dir);
     let exec_shell = write_shell_rc_and_exec(dir, user_shell)?;
     let shell = bin.join("shell");
+    let shims_q = sq(&shims.to_string_lossy());
+    let us_q = sq(user_shell);
     let shell_script = format!(
         "#!/bin/sh\n\
          {restore}\
@@ -262,13 +452,24 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
            unset LOLIPOPER_PANE\n\
            exec {me} --dir {dir_q} panel \"$_lp_pane\"\n\
          fi\n\
+         SHELL={us_q}; export SHELL\n\
          LOLIPOPER_ACTIVE=1; export LOLIPOPER_ACTIVE\n\
+         if [ \"$#\" -gt 0 ]; then\n\
+           PATH={shims_q}:\"$PATH\"; export PATH\n\
+           exec {us_q} \"$@\"\n\
+         fi\n\
          {exec_shell}",
         restore = restore_env(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())),
     );
-    store::atomic_write(&shell, shell_script.as_bytes(), 0o755)?;
+    store::atomic_write(&shell, shell_script.as_bytes(), 0o700)?;
     let config = dir.join("herdr").join("config.toml");
     let old = fs::read_to_string(&config).unwrap_or_default();
+    if !old.is_empty() && old.parse::<toml_edit::DocumentMut>().is_err() {
+        let bak = dir
+            .join("herdr")
+            .join(format!("config.toml.corrupt.{}.bak", store::now_unix()));
+        let _ = store::atomic_write(&bak, old.as_bytes(), 0o600);
+    }
     let new_cfg = herdr_config(
         &old,
         &shell.to_string_lossy(),
@@ -278,10 +479,11 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
     store::atomic_write(&config, new_cfg.as_bytes(), 0o600)
 }
 
-const HERDR_XDG: [&str; 2] = ["XDG_CONFIG_HOME", "XDG_STATE_HOME"];
+/// Environment variables overridden only for the herdr process and restored inside panes (S-19).
+const HERDR_ENV: [&str; 3] = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "HERDR_CONFIG_PATH"];
 
 fn restore_env(user: impl Fn(&str) -> Option<String>) -> String {
-    HERDR_XDG
+    HERDR_ENV
         .iter()
         .map(|k| match user(k) {
             Some(v) => format!("{k}={}; export {k}\n", sq(&v)),
@@ -388,14 +590,15 @@ fn write_pi_default(dir: &Path, model: &str, served_ids: Option<&[String]>) -> R
     store::write_json(&path, &s)
 }
 
-/// Writes `pi/models.json` and ensures `pi/settings.json` has a valid default model.
+/// Writes `pi/models.json` (with `maxTokens: 8192`, P1-7) and ensures `pi/settings.json`
+/// has a valid default model.
 pub fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
     let pi = dir.join("pi");
     let me = dir.join("bin").join("lolipoper");
     let models: Vec<_> = ids
         .iter()
         .filter(|id| gateway::is_valid_model_id(id))
-        .map(|id| serde_json::json!({ "id": id }))
+        .map(|id| serde_json::json!({ "id": id, "maxTokens": 8192 }))
         .collect();
     let json = serde_json::json!({
         "providers": { "lolipop": {
@@ -439,7 +642,7 @@ pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
 
 pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), GatewayError> {
     let key = store::get_secret_gateway(dir, key_id)?;
-    let ids = gateway::models(&gateway::base_url(), &key)?;
+    let ids = gateway::models(&gateway::base_url(), key.as_str())?;
     let _ = store::save_models_cache(dir, &ids);
     let picked = pick_models(&ids);
     let prev = store::load_models(dir);
@@ -461,11 +664,27 @@ pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), Gatew
 
 pub fn prepare_session(dir: &Path) -> Result<()> {
     ensure_herdr(dir)?;
-    let user_shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty() && !s.starts_with(&*dir.to_string_lossy()))
-        .unwrap_or_else(|| "/bin/sh".into());
+    let env_shell = std::env::var("SHELL").ok();
+    let user_shell = resolve_user_shell(dir, env_shell.as_deref());
     prepare(dir, &user_shell)
+}
+
+fn wrap_exec_error(err: std::io::Error, path: &Path) -> Box<dyn std::error::Error + Send + Sync> {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return if is_ja() {
+            format!(
+                "{} を実行できませんでした ({err})。ホーム配下が noexec マウントの場合は、実行可能なディレクトリを LOLIPOPER_DIR または XDG_CONFIG_HOME に指定してください。",
+                path.display()
+            )
+        } else {
+            format!(
+                "could not execute {} ({err}). If your home directory is mounted noexec, set LOLIPOPER_DIR or XDG_CONFIG_HOME to an executable filesystem.",
+                path.display()
+            )
+        }
+        .into();
+    }
+    err.into()
 }
 
 pub fn exec_herdr(dir: &Path) -> Result<()> {
@@ -478,7 +697,8 @@ pub fn exec_herdr(dir: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    Err(herdr_cli(dir).exec().into())
+    let herdr = herdr_bin_path(dir);
+    Err(wrap_exec_error(herdr_cli(dir).exec(), &herdr))
 }
 
 fn herdr_cli(dir: &Path) -> Command {
@@ -489,9 +709,9 @@ fn herdr_cli(dir: &Path) -> Command {
         }
     }
     cmd.args(["--session", "lolipoper"])
-        .env("HERDR_CONFIG_PATH", dir.join("herdr").join("config.toml"))
-        .env(HERDR_XDG[0], dir)
-        .env(HERDR_XDG[1], dir.join("state"));
+        .env(HERDR_ENV[2], dir.join("herdr").join("config.toml"))
+        .env(HERDR_ENV[0], dir)
+        .env(HERDR_ENV[1], dir.join("state"));
     cmd
 }
 
@@ -737,7 +957,7 @@ pub fn status_line(dir: &Path) -> Result<()> {
     if need_fetch && store::is_session_active(dir) {
         let prev = cache.as_ref().and_then(|c| c.info.clone());
         let res = store::get_secret_gateway(dir, key_id)
-            .and_then(|s| gateway::key_info(&gateway::base_url(), &s));
+            .and_then(|s| gateway::key_info(&gateway::base_url(), s.as_str()));
         cache = Some(store::update_status_cache(
             dir,
             key_id,
@@ -831,20 +1051,48 @@ pub fn format_status_line(cache: Option<&StatusCache>, fallback_label: &str, ja:
     }
 }
 
+/// Prints the active API key to a piped stdout for Codex `auth.command` and pi `!command`.
+/// Refuses to write raw secrets directly to an interactive terminal (S-03).
 pub fn token(dir: &Path) -> Result<()> {
+    if std::io::stdout().is_terminal() {
+        return Err(t(
+            "`lolipoper token` は端末へ直接キーを表示しません (Codex / pi からのパイプ実行専用です)。",
+            "`lolipoper token` refuses to print the raw API key to a terminal (intended for piped CLI auth only).",
+        )
+        .into());
+    }
     let state = State::load(dir)?;
     let id = state.last.ok_or("no key selected; run lolipoper")?;
-    println!("{}", store::get_secret(dir, &id)?);
+    let secret = store::get_secret(dir, &id)?;
+    println!("{}", secret.as_str());
     Ok(())
 }
 
-fn find_real(cli: &str, shims: &Path) -> Option<PathBuf> {
-    let shims = fs::canonicalize(shims).ok();
+/// Resolves the real CLI executable on `PATH`, skipping relative/empty entries,
+/// lolipoper's shim directory, and symlinks pointing back to shims or lolipoper (S-08).
+fn find_real(cli: &str, dir: &Path) -> Option<PathBuf> {
+    let shims = dir.join("shims");
+    let shims_canon = fs::canonicalize(&shims).ok();
+    let shim_file_canon = fs::canonicalize(shims.join(cli)).ok();
+    let self_canon = fs::canonicalize(dir.join("bin").join("lolipoper")).ok();
+    let exe_canon = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok());
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
-        .filter(|d| fs::canonicalize(d).ok() != shims)
+        .filter(|d| fs::canonicalize(d).ok() != shims_canon)
         .map(|d| d.join(cli))
-        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .find(|p| {
+            if !is_executable_file(p) {
+                return false;
+            }
+            let Ok(canon) = fs::canonicalize(p) else {
+                return false;
+            };
+            Some(&canon) != shim_file_canon.as_ref()
+                && Some(&canon) != self_canon.as_ref()
+                && Some(&canon) != exe_canon.as_ref()
+        })
 }
 
 fn install_hint(cli: &str) -> String {
@@ -878,15 +1126,70 @@ fn no_codex_model(fetched: bool) -> &'static str {
     }
 }
 
+/// Checks (read-only) whether `~/.claude/settings.json` defines `apiKeyHelper` or
+/// `env.ANTHROPIC_API_KEY`, which would send a duplicate auth header to the gateway (P1-7).
+fn warn_claude_settings_conflict() {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return;
+    };
+    let path = PathBuf::from(home).join(".claude").join("settings.json");
+    let Some(v) = store::read_json::<serde_json::Value>(&path) else {
+        return;
+    };
+    let has_helper = v
+        .get("apiKeyHelper")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| !s.is_empty());
+    let has_env_key = v
+        .pointer("/env/ANTHROPIC_API_KEY")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| !s.is_empty());
+    if has_helper || has_env_key {
+        eprintln!(
+            "lolipoper: {}",
+            t(
+                "警告: ~/.claude/settings.json に apiKeyHelper または env.ANTHROPIC_API_KEY が設定されています。ゲートウェイは認証ヘッダー重複を拒否する場合があります (lolipoper は外部設定を書き換えません)。",
+                "warning: ~/.claude/settings.json defines apiKeyHelper or env.ANTHROPIC_API_KEY, which may cause duplicate auth headers on the gateway (lolipoper does not modify external configs)."
+            )
+        );
+    }
+}
+
+fn is_info_only_args(args: &[String]) -> bool {
+    matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "-V" | "--help" | "-h" | "help")
+    )
+}
+
+fn claude_max_output_tokens(thinking_env: Option<&str>) -> String {
+    if let Some(n) = thinking_env.and_then(|s| s.trim().parse::<u64>().ok())
+        && n >= 8192
+    {
+        return (n.saturating_add(1024)).to_string();
+    }
+    "8192".to_string()
+}
+
 fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Command {
     let mut cmd = Command::new(real);
     match cli {
         "claude" => {
-            cmd.env_remove("ANTHROPIC_API_KEY")
-                .env_remove("ANTHROPIC_DEFAULT_SONNET_MODEL")
-                .env_remove("ANTHROPIC_DEFAULT_OPUS_MODEL")
-                .env_remove("ANTHROPIC_SMALL_FAST_MODEL")
-                .env("ANTHROPIC_BASE_URL", gateway::base_url())
+            // Clear competing provider/auth/model env vars so Claude Code never bypasses
+            // the gateway or bills a personal provider account (S-18, P1-7).
+            for var in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_SMALL_FAST_MODEL",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+                "ANTHROPIC_CUSTOM_HEADERS",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("ANTHROPIC_BASE_URL", gateway::base_url())
                 .env("ANTHROPIC_AUTH_TOKEN", key);
             if let Some(x) = m
                 .claude
@@ -903,10 +1206,17 @@ fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Co
                 cmd.env("ANTHROPIC_DEFAULT_HAIKU_MODEL", x);
             }
             if std::env::var_os("CLAUDE_CODE_MAX_OUTPUT_TOKENS").is_none() {
-                cmd.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "8192");
+                let thinking = std::env::var("MAX_THINKING_TOKENS").ok();
+                cmd.env(
+                    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+                    claude_max_output_tokens(thinking.as_deref()),
+                );
             }
         }
         "codex" => {
+            for var in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"] {
+                cmd.env_remove(var);
+            }
             let me = dir.join("bin").join("lolipoper");
             cmd.args([
                 "-c",
@@ -924,6 +1234,18 @@ fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Co
             }
         }
         _ => {
+            for var in [
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "OPENROUTER_API_KEY",
+                "MISTRAL_API_KEY",
+                "GROQ_API_KEY",
+                "XAI_API_KEY",
+            ] {
+                cmd.env_remove(var);
+            }
             cmd.env("PI_CODING_AGENT_DIR", dir.join("pi"));
         }
     }
@@ -931,10 +1253,17 @@ fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Co
 }
 
 pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
-    let Some(real) = find_real(cli, &dir.join("shims")) else {
+    let Some(real) = find_real(cli, dir) else {
         eprintln!("{}", install_hint(cli));
         std::process::exit(127);
     };
+    // Allow `--version` / `--help` directly without blocking on gateway model state (P1-7).
+    if cli == "codex" && is_info_only_args(args) {
+        return Err(wrap_exec_error(
+            Command::new(&real).args(args).exec(),
+            &real,
+        ));
+    }
     store::touch_activity(dir);
     let state = State::load(dir)?;
     let models = store::load_models(dir);
@@ -947,13 +1276,18 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         .as_deref()
         .ok_or("no key selected; run lolipoper")?;
     let key = match cli {
-        "claude" => store::get_secret(dir, id)?,
-        _ => String::new(),
+        "claude" => {
+            warn_claude_settings_conflict();
+            store::get_secret(dir, id)?
+        }
+        _ => SecretString::default(),
     };
-    Err(shim_command(cli, &real, dir, &key, &models)
-        .args(args)
-        .exec()
-        .into())
+    Err(wrap_exec_error(
+        shim_command(cli, &real, dir, key.as_str(), &models)
+            .args(args)
+            .exec(),
+        &real,
+    ))
 }
 
 const ZSH_FILES: [&str; 4] = [".zshenv", ".zprofile", ".zshrc", ".zlogin"];
@@ -969,23 +1303,58 @@ fn zsh_file(name: &str, shims: &str) -> String {
          unset _lp_dir\n"
     );
     if name == ".zlogin" {
+        let q = sq(shims);
+        // Keep shims first after dynamic PATH hooks (mise/direnv/nvm/fnm/asdf) and restore ZDOTDIR (S-09, S-10, P0-1).
         s += &format!(
-            "_lp_shims={}\npath=(\"$_lp_shims\" ${{path:#\"$_lp_shims\"}})\nunset _lp_shims\n\
-             ZDOTDIR=\"$LOLIPOPER_USER_ZDOTDIR\"\nunset LOLIPOPER_USER_ZDOTDIR\n",
-            sq(shims)
+            "_lp_keep_shims() {{\n\
+               local _lp_s={q}\n\
+               [[ \"${{path[1]}}\" == \"$_lp_s\" ]] || path=(\"$_lp_s\" ${{path:#\"$_lp_s\"}})\n\
+             }}\n\
+             _lp_keep_shims\n\
+             precmd_functions+=(_lp_keep_shims)\n\
+             chpwd_functions+=(_lp_keep_shims)\n\
+             if [[ -n ${{LOLIPOPER_HAD_ZDOTDIR+x}} ]]; then\n\
+               ZDOTDIR=\"$LOLIPOPER_USER_ZDOTDIR\"\n\
+             else\n\
+               unset ZDOTDIR\n\
+             fi\n\
+             unset LOLIPOPER_USER_ZDOTDIR LOLIPOPER_HAD_ZDOTDIR\n"
         );
     }
     s
 }
 
 fn bash_rc(shims: &str) -> String {
+    let q = sq(shims);
     format!(
-        "# Written by lolipoper. Runs your login files like `bash -l` would.\n\
+        "# Written by lolipoper. Runs your login files and keeps shims first in PATH.\n\
          [ -r /etc/profile ] && . /etc/profile\n\
-         for _lp in ~/.bash_profile ~/.bash_login ~/.profile; do [ -r \"$_lp\" ] && {{ . \"$_lp\"; break; }}; done\n\
-         unset _lp\n\
-         PATH={}:\"$PATH\"; export PATH\n",
-        sq(shims)
+         _lp_found=0\n\
+         for _lp in ~/.bash_profile ~/.bash_login ~/.profile; do\n\
+           if [ -r \"$_lp\" ]; then . \"$_lp\"; _lp_found=1; break; fi\n\
+         done\n\
+         if [ \"$_lp_found\" = 0 ] && [ -r ~/.bashrc ]; then . ~/.bashrc; fi\n\
+         unset _lp _lp_found\n\
+         _lp_keep_shims() {{\n\
+           local _lp_s={q}\n\
+           case \":$PATH:\" in\n\
+             \":$_lp_s:\"*) ;;\n\
+             *)\n\
+               local _lp_p=\":$PATH:\"\n\
+               _lp_p=\"${{_lp_p//:$_lp_s:/:}}\"\n\
+               _lp_p=\"${{_lp_p#:}}\"; _lp_p=\"${{_lp_p%:}}\"\n\
+               PATH=\"$_lp_s${{_lp_p:+:$_lp_p}}\"; export PATH\n\
+               ;;\n\
+           esac\n\
+         }}\n\
+         _lp_keep_shims\n\
+         if [ -z \"${{PROMPT_COMMAND:-}}\" ]; then\n\
+           PROMPT_COMMAND=\"_lp_keep_shims\"\n\
+         elif [ \"$(declare -p PROMPT_COMMAND 2>/dev/null | cut -d' ' -f2)\" = \"-a\" ]; then\n\
+           PROMPT_COMMAND+=(\"_lp_keep_shims\")\n\
+         else\n\
+           PROMPT_COMMAND=\"${{PROMPT_COMMAND%;}}; _lp_keep_shims\"\n\
+         fi\n"
     )
 }
 
@@ -1002,6 +1371,10 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn sha256_hex(b: &[u8]) -> String {
+        crate::hex_encode(&Sha256::digest(b))
     }
 
     #[test]
@@ -1032,13 +1405,30 @@ mod tests {
     }
 
     #[test]
-    fn codex_names_pick_and_presets() {
+    fn codex_names_preserve_dates_and_pick_models() {
         assert_eq!(
             codex_name("openai/gpt-5-6-sol").as_deref(),
             Some("gpt-5.6-sol")
         );
         assert_eq!(codex_name("openai/gpt-6-sol").as_deref(), Some("gpt-6-sol"));
+        assert_eq!(codex_name("openai/gpt-5-4").as_deref(), Some("gpt-5.4"));
+        assert_eq!(
+            codex_name("openai/gpt-5-2026-01-15").as_deref(),
+            Some("gpt-5-2026-01-15")
+        );
+        assert_eq!(
+            codex_name("openai/gpt-5-6-2026-01-15").as_deref(),
+            Some("gpt-5.6-2026-01-15")
+        );
+        assert_eq!(codex_name("openai/o4-mini").as_deref(), Some("o4-mini"));
         assert_eq!(codex_name("claude-opus-5-5"), None);
+
+        // Haiku does not fall back to expensive Opus when only Opus is present (P1-7).
+        let opus_only = ids(&["claude-opus-5-5", "openai/o3"]);
+        let picked = pick_models(&opus_only);
+        assert_eq!(picked.claude.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(picked.claude_haiku, None);
+        assert_eq!(picked.codex.as_deref(), Some("o3"));
 
         let catalog = ids(&[
             "claude-opus-5-5",
@@ -1069,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_verified_checks_digest() {
+    fn fetch_verified_checks_digest_and_retries_5xx() {
         let dir = store::tests::tmpdir("fetch");
         fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("bin");
@@ -1082,8 +1472,20 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"hello");
         assert_eq!(
             fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
-            0o755
+            0o700
         );
+
+        let dest2 = dir.join("bin2");
+        let retry_base = gateway::mock::serve_sequence(vec![(503, "busy"), (200, "hello")]);
+        fetch_verified(&retry_base, &good, &dest2).unwrap();
+        assert_eq!(fs::read(&dest2).unwrap(), b"hello");
+
+        let dest3 = dir.join("bin3");
+        let (rl_base, _) = gateway::mock::serve(1, 429, "limit");
+        let err = fetch_verified(&rl_base, &good, &dest3)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&good), "error should show expected sha: {err}");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1102,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_codex_shims() {
+    fn shims_strip_competing_provider_envs() {
         let m = Models {
             claude: Some("claude-x".into()),
             claude_haiku: Some("claude-h".into()),
@@ -1126,16 +1528,38 @@ mod tests {
                 )
             })
             .collect();
-        assert!(envs.contains(&("ANTHROPIC_API_KEY".into(), None)));
+        for removed in [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_CUSTOM_HEADERS",
+        ] {
+            assert!(
+                envs.contains(&(removed.into(), None)),
+                "claude should remove {removed}"
+            );
+        }
         assert!(envs.contains(&("ANTHROPIC_AUTH_TOKEN".into(), Some("tk".into()))));
         assert!(envs.contains(&("ANTHROPIC_MODEL".into(), Some("claude-x".into()))));
         assert!(envs.contains(&(
             "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
             Some("claude-h".into())
         )));
+        assert_eq!(claude_max_output_tokens(None), "8192");
+        assert_eq!(claude_max_output_tokens(Some("10000")), "11024");
 
         let cx = shim_command("codex", Path::new("/bin/codex"), Path::new("/d"), "", &m);
-        assert_eq!(cx.get_envs().count(), 0);
+        let cx_envs: Vec<_> = cx
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
+            .collect();
+        for removed in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"] {
+            assert!(
+                cx_envs.contains(&(removed.into(), false)),
+                "codex should remove {removed}"
+            );
+        }
         let args: Vec<_> = cx
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1143,16 +1567,48 @@ mod tests {
         assert_eq!(args[1], "model_provider=\"lolipop\"");
         assert!(args[3].contains("args=[\"--dir\",\"/d\",\"token\"]"));
         assert_eq!(args[5], "model=\"gpt-x\"");
+
+        let pi = shim_command("pi", Path::new("/bin/pi"), Path::new("/d"), "", &m);
+        let pi_envs: Vec<_> = pi
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
+            .collect();
+        for removed in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+        ] {
+            assert!(
+                pi_envs.contains(&(removed.into(), false)),
+                "pi should remove {removed}"
+            );
+        }
+        assert!(pi_envs.contains(&("PI_CODING_AGENT_DIR".into(), true)));
     }
 
     #[test]
-    fn pi_files_and_apply_models_isolated() {
+    fn pi_files_include_max_tokens_and_repair_stale_base_url() {
         let dir = store::tests::tmpdir("pi");
         let read = |f: &str| -> serde_json::Value {
             serde_json::from_slice(&fs::read(dir.join("pi").join(f)).unwrap()).unwrap()
         };
         write_pi(&dir, &ids(&["a", "claude-a", "claude-b"]), Some("claude-a")).unwrap();
         assert_eq!(read("settings.json")["defaultModel"], "claude-a");
+        assert_eq!(
+            read("models.json")["providers"]["lolipop"]["models"][0]["maxTokens"],
+            8192
+        );
+
+        // Simulate a stale debug baseUrl in pi/models.json and verify ensure_pi_base_url repairs it (S-12).
+        let mut stale = read("models.json");
+        stale["providers"]["lolipop"]["baseUrl"] = "http://127.0.0.1:9999/v1".into();
+        store::write_json(&dir.join("pi").join("models.json"), &stale).unwrap();
+        ensure_pi_base_url(&dir);
+        assert_eq!(
+            read("models.json")["providers"]["lolipop"]["baseUrl"],
+            format!("{}/v1", gateway::base_url())
+        );
 
         let m = Models {
             claude: Some("claude-b".into()),
@@ -1220,18 +1676,30 @@ mod tests {
     }
 
     #[test]
-    fn panes_get_the_users_xdg_back() {
+    fn panes_get_the_users_xdg_and_herdr_config_back() {
         let lines = restore_env(|k| (k == "XDG_CONFIG_HOME").then(|| "/u/c'x".into()));
         let out = Command::new("sh")
             .arg("-c")
             .arg(format!("{lines}env"))
             .env("XDG_CONFIG_HOME", "/lolipoper")
             .env("XDG_STATE_HOME", "/lolipoper/state")
+            .env("HERDR_CONFIG_PATH", "/lolipoper/herdr/config.toml")
             .output()
             .unwrap();
         let env = String::from_utf8(out.stdout).unwrap();
         assert!(env.lines().any(|l| l == "XDG_CONFIG_HOME=/u/c'x"));
         assert!(!env.lines().any(|l| l.starts_with("XDG_STATE_HOME=")));
+        assert!(!env.lines().any(|l| l.starts_with("HERDR_CONFIG_PATH=")));
+    }
+
+    #[test]
+    fn shell_resolution_and_elvish_no_login_flag() {
+        let dir = store::tests::tmpdir("shell-resolve");
+        let sh = resolve_user_shell(&dir, Some("/nonexistent/broken/shell"));
+        assert!(is_executable_file(Path::new(&sh)));
+        let elvish = write_shell_rc_and_exec(&dir, "/usr/bin/elvish").unwrap();
+        assert!(!elvish.contains(" -l"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
