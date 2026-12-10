@@ -199,6 +199,7 @@ fn mask(s: &str) -> String {
 pub enum ConfirmTarget {
     Delete(String),
     LaunchRisk(String),
+    StopSession,
 }
 
 #[derive(Debug, PartialEq)]
@@ -233,6 +234,7 @@ pub enum Action {
     RefreshAll,
     StartCheck { check_id: u64, secret: SecretString },
     Delete(String),
+    StopSession,
     StartLaunch { id: String, allow_no_models: bool },
     Suspend,
 }
@@ -245,6 +247,7 @@ pub struct App {
     /// `None` = loading, `Some(Ok)` = fetched, `Some(Err)` = error.
     pub infos: HashMap<String, Option<std::result::Result<KeyInfo, GatewayError>>>,
     pub table: TableState,
+    pub session_running: bool,
     pub started_at: Instant,
     pub tick: usize,
     next_id: u64,
@@ -267,6 +270,7 @@ impl App {
             state,
             infos,
             table,
+            session_running: false,
             started_at: Instant::now(),
             tick: 0,
             next_id: 1,
@@ -369,6 +373,18 @@ impl App {
                         self.started_at = Instant::now();
                         return Action::RefreshAll;
                     }
+                    KeyCode::Char('s') if self.session_running => {
+                        self.mode = Mode::Confirm {
+                            msg: self
+                                .s(
+                                    "稼働中の lolipoper セッションを完全に停止しますか？ (全ペイン終了)",
+                                    "Stop the running lolipoper session? (Closes all panes)",
+                                )
+                                .into(),
+                            is_danger: true,
+                            target: ConfirmTarget::StopSession,
+                        };
+                    }
                     KeyCode::Char('?') => self.mode = Mode::Help,
                     KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
                     _ => {}
@@ -426,6 +442,7 @@ impl App {
                 if matches!(k.code, KeyCode::Char('y' | 'Y')) {
                     return match target {
                         ConfirmTarget::Delete(id) => Action::Delete(id),
+                        ConfirmTarget::StopSession => Action::StopSession,
                         ConfirmTarget::LaunchRisk(id) => {
                             let label = self.state.key_label(&id).unwrap_or(&id).to_string();
                             self.begin_launch(&id, &label, false)
@@ -674,12 +691,24 @@ impl App {
         } else {
             self.theme.text_muted
         };
-        let max_tag = (area.width as usize).saturating_sub("lolipoper   ".len());
-        let mut h_lines = vec![Line::from(vec![
+        let badge = self
+            .session_running
+            .then(|| self.s("● 稼働中", "● running"));
+        let badge_reserve = badge.map_or(0, |b| b.width() + 2);
+        let max_tag = (area.width as usize).saturating_sub("lolipoper   ".len() + badge_reserve);
+        let shown_tag = truncate_width(tagline, max_tag);
+        let mut h1_spans = vec![
             Span::styled("lolipoper", self.theme.accent_brand),
             Span::raw("   "),
-            Span::styled(truncate_width(tagline, max_tag), tag_style),
-        ])];
+            Span::styled(shown_tag.clone(), tag_style),
+        ];
+        if let Some(b) = badge {
+            let used = "lolipoper   ".len() + shown_tag.width() + b.width();
+            let gap = (area.width as usize).saturating_sub(used).max(1);
+            h1_spans.push(Span::raw(" ".repeat(gap)));
+            h1_spans.push(Span::styled(b, self.theme.status_ok));
+        }
+        let mut h_lines = vec![Line::from(h1_spans)];
         if wide {
             h_lines.push(Line::styled(
                 truncate_width(
@@ -724,7 +753,9 @@ impl App {
                     let budget = text_w.saturating_sub(pre.width() + suf.width()).max(6);
                     format!("{pre}{}{suf}", truncate_width(msg, budget))
                 }
-                ConfirmTarget::LaunchRisk(_) => truncate_width(msg, text_w),
+                ConfirmTarget::LaunchRisk(_) | ConfirmTarget::StopSession => {
+                    truncate_width(msg, text_w)
+                }
             };
             let block = Block::bordered()
                 .border_type(BorderType::Rounded)
@@ -909,13 +940,13 @@ impl App {
 
     fn render_footer(&self, f: &mut Frame, foot: Rect) {
         let pairs: Vec<(&str, &str)> = match &self.mode {
-            Mode::Confirm { is_danger, .. } => vec![
+            Mode::Confirm { target, .. } => vec![
                 (
                     "y",
-                    if *is_danger {
-                        self.s("削除を実行", "confirm delete")
-                    } else {
-                        self.s("起動する", "launch")
+                    match target {
+                        ConfirmTarget::Delete(_) => self.s("削除を実行", "confirm delete"),
+                        ConfirmTarget::StopSession => self.s("停止を実行", "stop"),
+                        ConfirmTarget::LaunchRisk(_) => self.s("起動する", "launch"),
                     },
                 ),
                 (
@@ -946,8 +977,20 @@ impl App {
                 v.push(("Esc", self.s("戻る", "back")));
                 v
             }
-            Mode::Picker if self.state.keys.is_empty() => vec![
-                ("Enter / a", self.s("追加", "add")),
+            Mode::Picker if self.state.keys.is_empty() => {
+                let mut v = vec![("Enter / a", self.s("追加", "add"))];
+                if self.session_running {
+                    v.push(("s", self.s("停止", "stop")));
+                }
+                v.push(("?", self.s("詳細", "details")));
+                v.push(("q", self.s("終了", "quit")));
+                v
+            }
+            Mode::Picker if self.session_running => vec![
+                ("Enter", self.s("再接続", "resume")),
+                ("a", self.s("追加", "add")),
+                ("d", self.s("削除", "delete")),
+                ("s", self.s("停止", "stop")),
                 ("?", self.s("詳細", "details")),
                 ("q", self.s("終了", "quit")),
             ],
@@ -1065,9 +1108,9 @@ impl App {
             f,
             area,
             74,
-            19,
+            21,
             self.s(" lolipoper について ", " About lolipoper "),
-            area.width < 66 || area.height <= 20,
+            area.width < 66 || area.height <= 22,
         );
         let head = |s: &'static str| Line::styled(s, self.theme.accent_brand);
         let body = |s: &'static str| Line::styled(s, self.theme.text_primary);
@@ -1076,36 +1119,38 @@ impl App {
                 body("ロリポップ！AIゲートウェイ利用者による非公式ツールです。"),
                 Line::from(""),
                 head("仕組み"),
-                body(" · herdr 専用セッション「lolipoper」で起動します"),
-                body(" · ~/.claude / ~/.codex / ~/.pi / 通常の herdr は変更しません"),
+                body(" · herdr 専用セッションで起動 (~/.claude / ~/.codex / ~/.pi は非変更)"),
                 body(" · キーは各 CLI 起動時のみ読み出し、シェル環境変数に置きません"),
-                body(" · Claude Code の出力上限は既定 8192 (402 防止。環境変数で上書可)"),
+                body(" · Claude Code 出力上限は既定 8192 (402 防止。環境変数で上書可)"),
                 Line::from(""),
                 head("キーの保存先"),
-                body(" · macOS: キーチェーン (サービス名 lolipoper)"),
-                body(" · Linux / WSL2: ~/.config/lolipoper/keys/ (0600)"),
+                body(" · macOS キーチェーン / Linux ~/.config/lolipoper/keys (0600)"),
                 Line::from(""),
                 head("herdr 内ショートカット"),
+                body(" · Ctrl+B ?: 使い方とペイン復元メニューを開く"),
                 body(" · Ctrl+B m: モデル選択 (全ハーネスへ適用・稼働中は自動再開)"),
-                body(" · Ctrl+B i: 右側パネル (Gateway + Models) の表示切替"),
+                body(" · Ctrl+B i: 右側パネル (lolipoper) の表示 / 復元 / 非表示"),
+                body(" · Ctrl+B q: lolipoper を完全に終了 (確認つき・サーバー停止)"),
+                body(" · Ctrl+B d: 作業を残して一時離脱 (停止は lolipoper stop)"),
             ]
         } else {
             vec![
                 body("Unofficial tool made by a Lolipop! AI Gateway user."),
                 Line::from(""),
                 head("How it works"),
-                body(" - Opens a dedicated herdr session \"lolipoper\""),
-                body(" - Does not modify ~/.claude, ~/.codex, ~/.pi, or usual herdr"),
+                body(" - Dedicated herdr session (~/.claude, ~/.codex, ~/.pi untouched)"),
                 body(" - Reads the key only when a CLI starts; never exported to shell"),
                 body(" - Sets CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192 unless already set"),
                 Line::from(""),
                 head("Key storage"),
-                body(" - macOS: Keychain (service \"lolipoper\")"),
-                body(" - Linux / WSL2: ~/.config/lolipoper/keys/ (mode 0600)"),
+                body(" - macOS Keychain (lolipoper) / Linux ~/.config/lolipoper/keys (0600)"),
                 Line::from(""),
                 head("Inside herdr"),
+                body(" - Ctrl+B ?: Open guide & pane recovery hub"),
                 body(" - Ctrl+B m: Select model for all harnesses (auto-resumes CLIs)"),
-                body(" - Ctrl+B i: Toggle right-side lolipoper panel (Gateway + Models)"),
+                body(" - Ctrl+B i: Show / restore / hide right lolipoper panel"),
+                body(" - Ctrl+B q: Quit lolipoper completely (confirm, stops server)"),
+                body(" - Ctrl+B d: Detach & keep running (stop: lolipoper stop)"),
             ]
         };
         if (inner.height as usize) < lines.len() {
@@ -1162,6 +1207,7 @@ impl App {
 
 enum BgMsg {
     KeyInfo(String, std::result::Result<KeyInfo, GatewayError>),
+    SessionRunning(bool),
     Checked {
         check_id: u64,
         secret: SecretString,
@@ -1249,6 +1295,12 @@ pub fn run(dir: &Path) -> Result<bool> {
     let (tx, rx) = mpsc::channel::<BgMsg>();
     let ids: Vec<String> = state.keys.iter().map(|k| k.id.clone()).collect();
     spawn_key_fetches(dir, ids, tx.clone());
+    {
+        let (dir_bg, tx_bg) = (dir.to_path_buf(), tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx_bg.send(BgMsg::SessionRunning(launch::is_session_running(&dir_bg)));
+        });
+    }
 
     let ja = is_ja();
     let mut app = App::new(ja, theme, state);
@@ -1273,6 +1325,9 @@ pub fn run(dir: &Path) -> Result<bool> {
                             let _ = app.state.save(dir);
                         }
                         app.infos.insert(id, Some(res));
+                    }
+                    BgMsg::SessionRunning(running) => {
+                        app.session_running = running;
                     }
                     BgMsg::Checked {
                         check_id,
@@ -1360,6 +1415,14 @@ pub fn run(dir: &Path) -> Result<bool> {
                 Action::Delete(id) => {
                     app.state.delete(dir, &id)?;
                     app.on_deleted(&id);
+                }
+                Action::StopSession => {
+                    let (dir_bg, tx_bg) = (dir.to_path_buf(), tx.clone());
+                    std::thread::spawn(move || {
+                        let _ = launch::stop_session(&dir_bg);
+                        let _ =
+                            tx_bg.send(BgMsg::SessionRunning(launch::is_session_running(&dir_bg)));
+                    });
                 }
                 Action::StartLaunch {
                     id,
@@ -1505,11 +1568,34 @@ pub mod tests {
 
         app.on_key(key(KeyCode::Char('?')));
         let h = render_at(&mut app, 80, 24);
-        assert!(h.contains("Ctrl+B m") && h.contains("Ctrl+B i"), "{h}");
+        for k in ["Ctrl+B ?", "Ctrl+B m", "Ctrl+B i", "Ctrl+B q", "Ctrl+B d"] {
+            assert!(h.contains(k), "help modal missing {k}: {h}");
+        }
         assert!(h.contains("? / Esc"), "{h}");
         // M4-a: Help modal never collides with header row 2 (`h╭`).
         assert!(!h.contains("h╭") && !h.contains("A╭"), "{h}");
         app.on_key(key(KeyCode::Esc));
+
+        // Running session badge, resume/stop footer, and `s` stop confirmation.
+        app.session_running = true;
+        let run_en = render_at(&mut app, 80, 24);
+        assert!(run_en.contains("● running"), "{run_en}");
+        assert!(run_en.contains("Enter  resume"), "{run_en}");
+        assert!(run_en.contains("s  stop"), "{run_en}");
+        app.ja = true;
+        let run_ja = render_at(&mut app, 80, 24);
+        assert!(run_ja.contains("● 稼働中"), "{run_ja}");
+        assert!(run_ja.contains("Enter  再接続"), "{run_ja}");
+        assert!(run_ja.contains("s  停止"), "{run_ja}");
+        app.on_key(key(KeyCode::Char('s')));
+        let confirm_stop = render_at(&mut app, 80, 24);
+        assert!(
+            confirm_stop.contains("完全に停止しますか"),
+            "{confirm_stop}"
+        );
+        assert_eq!(app.on_key(key(KeyCode::Char('y'))), Action::StopSession);
+        app.ja = false;
+        app.session_running = false;
 
         app.on_key(key(KeyCode::Char('d')));
         let d = render_at(&mut app, 80, 24);

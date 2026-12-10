@@ -28,7 +28,14 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, or your usual herdr config and sessions.
 - herdr runs as its own session (`lolipoper`) with its own config file, and keeps that session and its state in `~/.config/lolipoper/`, not in `~/.config/herdr/`.
-- Inside herdr, a single unified right-side panel (`lolipoper`) shows the active API key status and searchable model list. Choosing a model applies it to all harnesses (`claude` / `codex` / `pi`) strictly inside lolipoper and offers to safely restart and resume any running harnesses. Use `Ctrl+B m` anywhere to open the model selector popup, or `Ctrl+B i` to toggle the right panel in the current tab.
+- Inside herdr, a single unified right-side panel (`lolipoper`) shows the active API key status, searchable model list, and a compact quick guide. Choosing a model applies it to all harnesses (`claude` / `codex` / `pi`) strictly inside lolipoper and offers to safely restart and resume any running harnesses.
+  - `Ctrl+B ?`: open the lolipoper guide & pane recovery hub (`i` restore panel, `n` new shell, `m` models, `q` quit)
+  - `Ctrl+B m`: open the model selector popup anywhere
+  - `Ctrl+B i`: toggle or restore the right-side `lolipoper` panel (restores a shell pane if the panel is alone)
+  - `Ctrl+B q`: quit lolipoper completely with confirmation (stops the background herdr server)
+  - `Ctrl+B d`: detach and keep running in the background (reattach with `lolipoper`, or stop with `lolipoper stop`)
+  - `Ctrl+B H`: show all built-in herdr keybindings
+- By default, herdr starts in your home directory (`~`). Pass `--cwd <path>` (e.g. `lolipoper --cwd .`) to start in a specific directory instead.
 - API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/keys/` (mode 0600, directory mode 0700) on Linux.
 - The key is read only when `claude` / `codex` / `pi` starts and is never exported to your pane shell. Note that Claude Code receives `ANTHROPIC_AUTH_TOKEN` as a process environment variable (due to the gateway's single-auth-header constraint) and may pass it to child processes it spawns, and any process running as your user can run `lolipoper token` over a pipe; set a spending limit and expiry on keys used with untrusted repositories.
 - No telemetry.

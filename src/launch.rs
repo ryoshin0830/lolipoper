@@ -237,14 +237,18 @@ fn resolve_user_shell(dir: &Path, env_shell: Option<&str>) -> String {
     "/bin/sh".to_string()
 }
 
+/// Returns true when running inside an active lolipoper herdr session.
+pub fn is_nested() -> bool {
+    std::env::var_os("LOLIPOPER_ACTIVE").is_some()
+        || std::env::var("HERDR_SESSION").is_ok_and(|s| s == "lolipoper")
+}
+
 /// Refuses nested `lolipoper` invocations from inside a lolipoper herdr pane (P0-6).
 pub fn check_not_nested() -> Result<()> {
-    if std::env::var_os("LOLIPOPER_ACTIVE").is_some()
-        || std::env::var("HERDR_SESSION").is_ok_and(|s| s == "lolipoper")
-    {
+    if is_nested() {
         return Err(t(
-            "既に lolipoper セッションの中にいます。モデル変更は Ctrl+B m、右ペイン切替は Ctrl+B i を使ってください。",
-            "Already inside a lolipoper session. Use Ctrl+B m to switch models or Ctrl+B i to toggle the right pane.",
+            "既に lolipoper セッションの中にいます。使い方: Ctrl+B ? / 右パネル復元: Ctrl+B i / モデル切替: Ctrl+B m / 完全終了: Ctrl+B q",
+            "Already inside a lolipoper session. Guide: Ctrl+B ? / Restore panel: Ctrl+B i / Models: Ctrl+B m / Quit: Ctrl+B q",
         )
         .into());
     }
@@ -426,7 +430,16 @@ fn upsert_aot(
 fn herdr_config(old: &str, shell: &str, me: &str, dir: &str) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = old.parse().unwrap_or_default();
     doc["onboarding"] = toml_edit::value(false);
-    doc.entry("terminal").or_insert(toml_edit::table())["default_shell"] = toml_edit::value(shell);
+    let terminal = doc
+        .entry("terminal")
+        .or_insert(toml_edit::table())
+        .as_table_mut()
+        .ok_or("invalid [terminal] table in herdr config")?;
+    terminal["default_shell"] = toml_edit::value(shell);
+    // Default new panes/tabs/workspaces to `~`, while preserving explicit user edits (e.g. "follow").
+    terminal
+        .entry("new_cwd")
+        .or_insert(toml_edit::value("home"));
     let update = doc.entry("update").or_insert(toml_edit::table());
     update["version_check"] = toml_edit::value(false);
     update["manifest_check"] = toml_edit::value(false);
@@ -453,12 +466,19 @@ fn herdr_config(old: &str, shell: &str, me: &str, dir: &str) -> Result<String> {
         vec![status_tbl],
     );
 
-    let mut m_cmd = toml_edit::Table::new();
-    m_cmd["key"] = toml_edit::value("prefix+m");
-    m_cmd["type"] = toml_edit::value("popup");
-    m_cmd["command"] = toml_edit::value(format!("{base_cmd} panel models --popup"));
-    m_cmd["width"] = toml_edit::value("90%");
-    m_cmd["height"] = toml_edit::value("85%");
+    let popup_cmd = |key: &str, sub: &str, width: &str, height: &str| {
+        let mut t = toml_edit::Table::new();
+        t["key"] = toml_edit::value(key);
+        t["type"] = toml_edit::value("popup");
+        t["command"] = toml_edit::value(format!("{base_cmd} {sub}"));
+        t["width"] = toml_edit::value(width);
+        t["height"] = toml_edit::value(height);
+        t
+    };
+
+    let m_cmd = popup_cmd("prefix+m", "panel models --popup", "90%", "85%");
+    let g_cmd = popup_cmd("prefix+?", "panel guide --popup", "80%", "80%");
+    let q_cmd = popup_cmd("prefix+q", "panel quit --popup", "76%", "60%");
 
     let mut i_cmd = toml_edit::Table::new();
     i_cmd["key"] = toml_edit::value("prefix+i");
@@ -470,15 +490,17 @@ fn herdr_config(old: &str, shell: &str, me: &str, dir: &str) -> Result<String> {
         .or_insert(toml_edit::table())
         .as_table_mut()
         .ok_or("invalid [keys] table in herdr config")?;
+    keys["detach"] = toml_edit::value("prefix+d");
+    keys["help"] = toml_edit::value("prefix+shift+h");
     upsert_aot(
         keys,
         "command",
         |t| {
             t.get("key")
                 .and_then(|v| v.as_str())
-                .is_some_and(|k| k == "prefix+m" || k == "prefix+i")
+                .is_some_and(|k| matches!(k, "prefix+m" | "prefix+i" | "prefix+?" | "prefix+q"))
         },
-        vec![m_cmd, i_cmd],
+        vec![m_cmd, i_cmd, g_cmd, q_cmd],
     );
     Ok(doc.to_string())
 }
@@ -595,9 +617,103 @@ fn wrap_exec_error(err: std::io::Error, path: &Path) -> Box<dyn std::error::Erro
     err.into()
 }
 
-pub fn exec_herdr(dir: &Path) -> Result<()> {
+fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+}
+
+fn intentional_stop_path(dir: &Path) -> PathBuf {
+    dir.join("state").join("intentional-stop")
+}
+
+fn consume_intentional_stop(dir: &Path) -> bool {
+    let p = intentional_stop_path(dir);
+    let Ok(s) = fs::read_to_string(&p) else {
+        return false;
+    };
+    let _ = fs::remove_file(&p);
+    s.trim()
+        .parse::<u64>()
+        .is_ok_and(|ts| store::now_unix().saturating_sub(ts) <= 10)
+}
+
+/// Checks whether the isolated `herdr --session lolipoper` server is currently running.
+pub fn is_session_running(dir: &Path) -> bool {
+    if !herdr_bin_path(dir).exists() {
+        return false;
+    }
+    herdr_cli(dir)
+        .args(["status", "server", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v.get("running").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Stops the isolated `herdr --session lolipoper` server cleanly.
+/// Returns `Ok(true)` if a running server was stopped, `Ok(false)` if already stopped.
+pub fn stop_session(dir: &Path) -> Result<bool> {
+    if !is_session_running(dir) {
+        return Ok(false);
+    }
+    let marker = intentional_stop_path(dir);
+    let _ = store::atomic_write(&marker, store::now_unix().to_string().as_bytes(), 0o600);
+    let out = herdr_cli(dir)
+        .args(["server", "stop"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
+        if !is_session_running(dir) {
+            return Ok(true);
+        }
+        let _ = fs::remove_file(&marker);
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            "failed to stop herdr server".into()
+        } else {
+            msg.into()
+        });
+    }
+    Ok(true)
+}
+
+/// `lolipoper stop` (alias `quit`) CLI subcommand.
+pub fn stop_command(dir: &Path) -> Result<()> {
+    if is_nested() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        return crate::panel::run(dir, "quit", true);
+    }
+    if stop_session(dir)? {
+        println!(
+            "{}",
+            t(
+                "✓ lolipoper セッションを終了しました。",
+                "✓ lolipoper session stopped."
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            t(
+                "lolipoper セッションは起動していません。",
+                "lolipoper session is not running."
+            )
+        );
+    }
+    Ok(())
+}
+
+pub fn exec_herdr(dir: &Path, cwd_override: Option<&Path>) -> Result<()> {
     check_not_nested()?;
     store::touch_activity(dir);
+    let _ = fs::remove_file(intentional_stop_path(dir));
     let me = dir.join("bin").join("lolipoper");
     let _ = Command::new(&me)
         .args(["--dir", &dir.to_string_lossy(), "ensure-panel"])
@@ -606,7 +722,33 @@ pub fn exec_herdr(dir: &Path) -> Result<()> {
         .stderr(Stdio::null())
         .spawn();
     let herdr = herdr_bin_path(dir);
-    Err(wrap_exec_error(herdr_cli(dir).exec(), &herdr))
+    let mut cmd = herdr_cli(dir);
+    if let Some(cwd) = cwd_override {
+        cmd.current_dir(cwd);
+    } else if let Some(home) = resolve_home_dir() {
+        cmd.current_dir(home);
+    }
+    let status = cmd.status().map_err(|e| wrap_exec_error(e, &herdr))?;
+    if consume_intentional_stop(dir) {
+        println!(
+            "{}",
+            t("✓ lolipoper を終了しました。", "✓ lolipoper stopped.")
+        );
+        return Ok(());
+    }
+    if status.success() {
+        if is_session_running(dir) {
+            println!(
+                "{}",
+                t(
+                    "lolipoper から一時離脱しました (裏で継続中 · 再接続: lolipoper / 完全終了: lolipoper stop)",
+                    "Detached from lolipoper (still running · reattach: lolipoper / stop: lolipoper stop)",
+                )
+            );
+        }
+        return Ok(());
+    }
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 fn herdr_cli(dir: &Path) -> Command {
@@ -636,7 +778,7 @@ fn is_panel_pane(p: &serde_json::Value) -> bool {
         .is_some_and(|l| l == PANEL_SIDEBAR_LABEL || LEGACY_PANEL_LABELS.contains(&l))
 }
 
-fn inspect_snapshot_json(dir: &Path) -> Option<serde_json::Value> {
+fn inspect_snapshot_value(dir: &Path) -> Option<serde_json::Value> {
     let out = herdr_cli(dir)
         .args(["api", "snapshot"])
         .stderr(Stdio::null())
@@ -645,12 +787,15 @@ fn inspect_snapshot_json(dir: &Path) -> Option<serde_json::Value> {
     if !out.status.success() {
         return None;
     }
-    serde_json::from_slice(&out.stdout).ok()
+    let mut v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    if let Some(s) = v.pointer_mut("/result/snapshot") {
+        return Some(s.take());
+    }
+    v.get_mut("result").map(serde_json::Value::take)
 }
 
 fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
-    let v = inspect_snapshot_json(dir)?;
-    let snap = v.pointer("/result/snapshot").or_else(|| v.get("result"))?;
+    let snap = inspect_snapshot_value(dir)?;
     let panes = snap.get("panes")?.as_array()?;
     if panes.is_empty() {
         return None;
@@ -762,6 +907,25 @@ fn close_panes(dir: &Path, ids: &[String]) {
     }
 }
 
+fn split_pane_at_home(dir: &Path, args: &[&str]) -> Option<String> {
+    let home = resolve_home_dir().map(|p| p.to_string_lossy().into_owned());
+    let mut cmd = herdr_cli(dir);
+    cmd.args(args);
+    if let Some(h) = home.as_deref() {
+        cmd.args(["--cwd", h]);
+    }
+    let out = cmd.stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.pointer("/result/pane/pane_id")
+        .or_else(|| v.pointer("/pane/pane_id"))
+        .and_then(|s| s.as_str())
+        .filter(|id| is_valid_pane_id(id))
+        .map(String::from)
+}
+
 fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
     let ratio = if area_w <= 60 {
         "0.50"
@@ -770,8 +934,9 @@ fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
     } else {
         "0.68"
     };
-    let out = herdr_cli(dir)
-        .args([
+    let new_id = split_pane_at_home(
+        dir,
+        &[
             "pane",
             "split",
             anchor_pane,
@@ -782,25 +947,68 @@ fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
             "--env",
             "LOLIPOPER_PANE=sidebar",
             "--no-focus",
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let new_id = v
-        .pointer("/result/pane/pane_id")
-        .or_else(|| v.pointer("/pane/pane_id"))
-        .and_then(|s| s.as_str())?
-        .to_string();
+        ],
+    )?;
     herdr_ok(dir, &["pane", "rename", &new_id, PANEL_SIDEBAR_LABEL]);
     Some(new_id)
 }
 
-/// `lolipoper ensure-panel`: idempotently adds the unified right-side `lolipoper` sidebar pane
-/// to the initial tab, replacing stale or older-version panes after upgrades/restarts.
+/// Creates and focuses a new interactive shell pane in the active tab.
+/// When the active tab only contains the `lolipoper` sidebar (e.g. after closing the left shell),
+/// splits right, swaps so the shell sits on the left (68%) and sidebar on the right (32%),
+/// and focuses the new shell pane without destroying the workspace.
+pub fn restore_shell_pane(dir: &Path) -> Result<()> {
+    let Some(snap) = inspect_snapshot(dir) else {
+        return Ok(());
+    };
+    if snap.anchor_pane.is_none()
+        && let Some(sidebar_id) = snap.tab_panels.first().filter(|id| is_valid_pane_id(id))
+    {
+        if let Some(new_id) = split_pane_at_home(
+            dir,
+            &[
+                "pane",
+                "split",
+                sidebar_id.as_str(),
+                "--direction",
+                "right",
+                "--ratio",
+                "0.68",
+                "--focus",
+            ],
+        ) {
+            herdr_ok(
+                dir,
+                &[
+                    "pane",
+                    "swap",
+                    "--source-pane",
+                    sidebar_id,
+                    "--target-pane",
+                    &new_id,
+                ],
+            );
+            herdr_ok(
+                dir,
+                &["pane", "focus", "--direction", "left", "--pane", sidebar_id],
+            );
+        }
+    } else if let Some(anchor) = snap
+        .anchor_pane
+        .as_deref()
+        .filter(|id| is_valid_pane_id(id))
+    {
+        let direction = if snap.area_w >= 80 { "right" } else { "down" };
+        let _ = split_pane_at_home(
+            dir,
+            &["pane", "split", anchor, "--direction", direction, "--focus"],
+        );
+    }
+    Ok(())
+}
+
+/// `lolipoper ensure-panel`: idempotently ensures the active tab has a current-revision
+/// right-side `lolipoper` sidebar pane, replacing stale panes across tabs after upgrades.
 pub fn ensure_panel(dir: &Path) -> Result<()> {
     for _ in 0..35 {
         if inspect_snapshot(dir).is_some() {
@@ -812,19 +1020,33 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
             if snap.area_w == 0 {
                 continue;
             }
-            let had_panels = !snap.all_panels.is_empty();
-            if had_panels {
-                let rev_flag = sha256_file(&dir.join("bin").join("lolipoper"))
-                    .ok()
-                    .and_then(|h| h.get(..12).map(|s| format!("--rev={s}")));
-                if let Some(flag) = rev_flag.as_deref()
-                    && snap.all_panels.len() == 1
-                    && pane_runs_current_lolipoper(dir, &snap.all_panels[0], flag)
-                {
-                    return Ok(());
+            let rev_flag = sha256_file(&dir.join("bin").join("lolipoper"))
+                .ok()
+                .and_then(|h| h.get(..12).map(|s| format!("--rev={s}")));
+            let mut stale = Vec::new();
+            for pid in &snap.all_panels {
+                let current = rev_flag
+                    .as_deref()
+                    .is_some_and(|flag| pane_runs_current_lolipoper(dir, pid, flag));
+                if !current {
+                    stale.push(pid.clone());
                 }
-                close_panes(dir, &snap.all_panels);
             }
+            // Avoid closing the sole pane of the active tab; restore a shell pane first if needed.
+            if snap.anchor_pane.is_none()
+                && !snap.tab_panels.is_empty()
+                && snap.tab_panels.iter().all(|p| stale.contains(p))
+            {
+                let _ = restore_shell_pane(dir);
+            }
+            if !stale.is_empty() {
+                close_panes(dir, &stale);
+            }
+            let active_tab_has_current = snap.tab_panels.iter().any(|p| !stale.contains(p));
+            if active_tab_has_current {
+                return Ok(());
+            }
+            let snap = inspect_snapshot(dir).unwrap_or(snap);
             if snap.area_w >= AUTO_PANEL_MIN_AREA_WIDTH
                 && let Some(anchor) = snap.anchor_pane.as_deref()
             {
@@ -837,15 +1059,43 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `lolipoper toggle-panel` (`Ctrl+B i`): toggles the right-side sidebar pane in the active tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleAction {
+    RestoreShell,
+    ClosePanels,
+    OpenSidebar,
+    Noop,
+}
+
+fn decide_toggle_action(snap: &SnapInfo) -> ToggleAction {
+    if !snap.tab_panels.is_empty() {
+        if snap.anchor_pane.is_none() {
+            ToggleAction::RestoreShell
+        } else {
+            ToggleAction::ClosePanels
+        }
+    } else if snap.anchor_pane.is_some() {
+        ToggleAction::OpenSidebar
+    } else {
+        ToggleAction::Noop
+    }
+}
+
+/// `lolipoper toggle-panel` (`Ctrl+B i`): toggles the right-side sidebar pane in the active tab,
+/// or restores a left shell pane if the sidebar is currently the sole pane in the tab.
 pub fn toggle_panel(dir: &Path) -> Result<()> {
     let Some(snap) = inspect_snapshot(dir) else {
         return Ok(());
     };
-    if !snap.tab_panels.is_empty() {
-        close_panes(dir, &snap.tab_panels);
-    } else if let Some(anchor) = snap.anchor_pane.as_deref() {
-        let _ = split_sidebar(dir, anchor, snap.area_w);
+    match decide_toggle_action(&snap) {
+        ToggleAction::RestoreShell => restore_shell_pane(dir)?,
+        ToggleAction::ClosePanels => close_panes(dir, &snap.tab_panels),
+        ToggleAction::OpenSidebar => {
+            if let Some(anchor) = snap.anchor_pane.as_deref() {
+                let _ = split_sidebar(dir, anchor, snap.area_w);
+            }
+        }
+        ToggleAction::Noop => {}
     }
     Ok(())
 }
@@ -1079,19 +1329,14 @@ fn pane_agent_from_snapshot(
     (None, HarnessStatus::Idle)
 }
 
-/// 2-layer detection of running harnesses across all non-panel panes in the `lolipoper` session:
-/// Layer 1: `herdr api snapshot` (`agents` + `panes` + `tabs` + `workspaces`)
-/// Layer 2: `herdr pane process-info --pane <pane_id>` to verify foreground execution and catch `pi`.
-pub fn detect_running_harnesses(dir: &Path) -> Vec<RunningHarness> {
-    let Some(snap_v) = inspect_snapshot_json(dir) else {
-        return Vec::new();
-    };
-    let Some(snap) = snap_v
-        .pointer("/result/snapshot")
-        .or_else(|| snap_v.get("result"))
-    else {
-        return Vec::new();
-    };
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub workspaces: usize,
+    pub work_panes: usize,
+    pub harnesses: Vec<RunningHarness>,
+}
+
+fn detect_running_harnesses_from_snap(dir: &Path, snap: &serde_json::Value) -> Vec<RunningHarness> {
     let Some(panes) = snap.get("panes").and_then(|p| p.as_array()) else {
         return Vec::new();
     };
@@ -1164,6 +1409,38 @@ pub fn detect_running_harnesses(dir: &Path) -> Vec<RunningHarness> {
     out
 }
 
+/// 2-layer detection of running harnesses across all non-panel panes in the `lolipoper` session:
+/// Layer 1: `herdr api snapshot` (`agents` + `panes` + `tabs` + `workspaces`)
+/// Layer 2: `herdr pane process-info --pane <pane_id>` to verify foreground execution and catch `pi`.
+pub fn detect_running_harnesses(dir: &Path) -> Vec<RunningHarness> {
+    inspect_snapshot_value(dir)
+        .map(|snap| detect_running_harnesses_from_snap(dir, &snap))
+        .unwrap_or_default()
+}
+
+/// Returns workspace count, work pane count, and running harnesses for the quit confirmation modal.
+pub fn session_summary(dir: &Path) -> SessionSummary {
+    let Some(snap) = inspect_snapshot_value(dir) else {
+        return SessionSummary::default();
+    };
+    let work_panes = snap
+        .get("panes")
+        .and_then(|p| p.as_array())
+        .map(|arr| arr.iter().filter(|p| !is_panel_pane(p)).count())
+        .unwrap_or(0);
+    let workspaces = snap
+        .get("workspaces")
+        .and_then(|w| w.as_array())
+        .map(|arr| arr.len())
+        .unwrap_or(usize::from(work_panes > 0));
+    let harnesses = detect_running_harnesses_from_snap(dir, &snap);
+    SessionSummary {
+        workspaces,
+        work_panes,
+        harnesses,
+    }
+}
+
 /// Safely restarts a single running harness pane (fail-closed at every step, Sec #2):
 /// 1. Re-verifies `pane_id`, snapshot `agent_status != Blocked`, and live foreground process
 ///    immediately before sending ANY keystrokes (eliminates TOCTOU).
@@ -1181,16 +1458,10 @@ pub fn restart_harness_pane(
         return Err("invalid_pane");
     }
     // TOCTOU pre-flight: re-verify live status and foreground harness right before sending keys.
-    let Some(snap_v) = inspect_snapshot_json(dir) else {
+    let Some(snap) = inspect_snapshot_value(dir) else {
         return Err("snapshot_failed");
     };
-    let Some(snap) = snap_v
-        .pointer("/result/snapshot")
-        .or_else(|| snap_v.get("result"))
-    else {
-        return Err("snapshot_failed");
-    };
-    let (hint, live_status) = pane_agent_from_snapshot(snap, &target.pane_id);
+    let (hint, live_status) = pane_agent_from_snapshot(&snap, &target.pane_id);
     if live_status == HarnessStatus::Blocked {
         return Err("blocked");
     }
@@ -1302,8 +1573,9 @@ pub fn status_line(dir: &Path) -> Result<()> {
 
 pub fn format_status_line(cache: Option<&StatusCache>, fallback_label: &str, ja: bool) -> String {
     let s = |j: &'static str, e: &'static str| if ja { j } else { e };
+    let hint = s("^B ? ヘルプ", "^B ? help");
     let Some(c) = cache else {
-        return format!("lolipoper · {}", s("取得中…", "loading…"));
+        return format!("lolipoper · {} · {hint}", s("取得中…", "loading…"));
     };
     let name = truncate_width(
         if c.label.is_empty() {
@@ -1311,7 +1583,7 @@ pub fn format_status_line(cache: Option<&StatusCache>, fallback_label: &str, ja:
         } else {
             &c.label
         },
-        16,
+        8,
     );
     let detail: String = if c.auth_failed {
         s("無効なキー", "invalid key").into()
@@ -1347,7 +1619,7 @@ pub fn format_status_line(cache: Option<&StatusCache>, fallback_label: &str, ja:
     } else {
         s("オフライン", "offline").into()
     };
-    format!("{name} · {detail}")
+    format!("{name} · {detail} · {hint}")
 }
 
 /// Prints the active API key to a piped stdout for Codex `auth.command` and pi `!command`.
@@ -2444,21 +2716,88 @@ mod tests {
         assert!(first.contains("width = \"90%\""));
         assert!(first.contains("height = \"85%\""));
         assert!(first.contains("manifest_check = false"));
-        let herdr = format!("{first}\n[theme]\nname = \"catppuccin\"\n");
+        assert!(first.contains("new_cwd = \"home\""));
+        assert!(first.contains("detach = \"prefix+d\""));
+        assert!(first.contains("help = \"prefix+shift+h\""));
+        assert_eq!(first.matches("prefix+m").count(), 1);
+        assert_eq!(first.matches("prefix+i").count(), 1);
+        assert_eq!(first.matches("prefix+?").count(), 1);
+        assert_eq!(first.matches("prefix+q").count(), 1);
+
+        // User-edited `new_cwd = "follow"` and custom `[theme]` must be preserved.
+        let customized = first.replace("new_cwd = \"home\"", "new_cwd = \"follow\"");
+        let herdr = format!("{customized}\n[theme]\nname = \"catppuccin\"\n");
         let next = herdr_config(&herdr, "/y/shell", "/y/me", "/y/dir").unwrap();
         assert!(next.contains("name = \"catppuccin\""));
+        assert!(next.contains("new_cwd = \"follow\""));
+        assert!(!next.contains("new_cwd = \"home\""));
         assert_eq!(next.matches("prefix+m").count(), 1);
         assert_eq!(next.matches("prefix+i").count(), 1);
+        assert_eq!(next.matches("prefix+?").count(), 1);
+        assert_eq!(next.matches("prefix+q").count(), 1);
         assert_eq!(next.matches("status-line").count(), 1);
     }
 
     #[test]
+    fn toggle_panel_decides_shell_restore_for_solo_sidebar() {
+        let solo = SnapInfo {
+            area_w: 100,
+            anchor_pane: None,
+            tab_panels: vec!["w1:p2".into()],
+            all_panels: vec!["w1:p2".into()],
+        };
+        assert_eq!(decide_toggle_action(&solo), ToggleAction::RestoreShell);
+
+        let both = SnapInfo {
+            area_w: 100,
+            anchor_pane: Some("w1:p1".into()),
+            tab_panels: vec!["w1:p2".into()],
+            all_panels: vec!["w1:p2".into()],
+        };
+        assert_eq!(decide_toggle_action(&both), ToggleAction::ClosePanels);
+
+        let work_only = SnapInfo {
+            area_w: 100,
+            anchor_pane: Some("w1:p1".into()),
+            tab_panels: vec![],
+            all_panels: vec![],
+        };
+        assert_eq!(decide_toggle_action(&work_only), ToggleAction::OpenSidebar);
+
+        let empty = SnapInfo {
+            area_w: 100,
+            anchor_pane: None,
+            tab_panels: vec![],
+            all_panels: vec![],
+        };
+        assert_eq!(decide_toggle_action(&empty), ToggleAction::Noop);
+    }
+
+    #[test]
+    fn intentional_stop_marker_roundtrip() {
+        let dir = store::tests::tmpdir("stop-marker");
+        let marker = intentional_stop_path(&dir);
+        assert!(!consume_intentional_stop(&dir));
+
+        store::atomic_write(&marker, store::now_unix().to_string().as_bytes(), 0o600).unwrap();
+        assert!(consume_intentional_stop(&dir));
+        assert!(!marker.exists());
+        assert!(!consume_intentional_stop(&dir));
+
+        let stale = store::now_unix().saturating_sub(60).to_string();
+        store::atomic_write(&marker, stale.as_bytes(), 0o600).unwrap();
+        assert!(!consume_intentional_stop(&dir));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn status_line_formats_all_states() {
+        use unicode_width::UnicodeWidthStr;
         let ok = StatusCache {
             key_id: "k1".into(),
-            label: "dev-key".into(),
+            label: "dev-project-key".into(),
             info: Some(KeyInfo {
-                label: "dev-key".into(),
+                label: "dev-project-key".into(),
                 limit: Some(5000.0),
                 limit_remaining: Some(3750.0),
                 limit_reset: None,
@@ -2469,13 +2808,27 @@ mod tests {
             auth_failed: false,
             updated_at: 1,
         };
-        assert_eq!(
-            format_status_line(Some(&ok), "dev-key", true),
-            "dev-key · 残 ¥3,750"
+        let ja = format_status_line(Some(&ok), "dev-project-key", true);
+        let en = format_status_line(Some(&ok), "dev-project-key", false);
+        assert_eq!(ja, "dev-pro⋯ · 残 ¥3,750 · ^B ? ヘルプ");
+        assert_eq!(en, "dev-pro⋯ · ¥3,750 left · ^B ? help");
+        assert!(
+            ja.width() <= 35,
+            "must fit 80x24 tab bar: {ja} ({})",
+            ja.width()
+        );
+        assert!(
+            en.width() <= 35,
+            "must fit 80x24 tab bar: {en} ({})",
+            en.width()
         );
         assert_eq!(
-            format_status_line(Some(&ok), "dev-key", false),
-            "dev-key · ¥3,750 left"
+            format_status_line(None, "dev-key", true),
+            "lolipoper · 取得中… · ^B ? ヘルプ"
+        );
+        assert_eq!(
+            format_status_line(None, "dev-key", false),
+            "lolipoper · loading… · ^B ? help"
         );
     }
 

@@ -100,13 +100,34 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 fn print_help() {
     println!(
-        "lolipoper {}\n\n{}\n\nUsage:\n  lolipoper [--dir <abs-path>]\n  lolipoper -V | --version\n  lolipoper -h | --help",
+        "lolipoper {}\n\n{}\n\nUsage:\n  lolipoper [--dir <abs-path>] [--cwd <path>]\n  lolipoper [--dir <abs-path>] stop\n  lolipoper -V | --version\n  lolipoper -h | --help",
         env!("CARGO_PKG_VERSION"),
         t(
             "ロリポップ！AIゲートウェイ利用者による非公式ランチャー (herdr 内で claude / codex / pi を自動接続)",
             "Unofficial Lolipop! AI Gateway launcher (auto-routes claude / codex / pi inside herdr)"
         )
     );
+}
+
+fn resolve_cwd_arg(raw: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(raw);
+    let abs = if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()?.join(p)
+    };
+    if !abs.is_dir() {
+        return Err(if is_ja() {
+            format!(
+                "--cwd に指定されたディレクトリが存在しません: {}",
+                abs.display()
+            )
+        } else {
+            format!("--cwd directory does not exist: {}", abs.display())
+        }
+        .into());
+    }
+    Ok(abs)
 }
 
 fn run(args: &[String]) -> Result<()> {
@@ -121,20 +142,47 @@ fn run(args: &[String]) -> Result<()> {
         }
         _ => {}
     }
-    let (dir, rest) = match args {
-        [flag, d, rest @ ..] if flag == "--dir" => {
-            (store::require_abs_dir("--dir", PathBuf::from(d))?, rest)
+    let mut dir_override: Option<PathBuf> = None;
+    let mut cwd_override: Option<PathBuf> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--dir" => {
+                let d = args
+                    .get(idx + 1)
+                    .ok_or("usage: lolipoper [--dir <abs-path>] [--cwd <path>]")?;
+                dir_override = Some(store::require_abs_dir("--dir", PathBuf::from(d))?);
+                idx += 2;
+            }
+            "--cwd" => {
+                let p = args
+                    .get(idx + 1)
+                    .ok_or("usage: lolipoper [--dir <abs-path>] [--cwd <path>]")?;
+                cwd_override = Some(resolve_cwd_arg(p)?);
+                idx += 2;
+            }
+            _ => break,
         }
-        _ => (store::config_dir()?, args),
+    }
+    let dir = match dir_override {
+        Some(d) => d,
+        None => store::config_dir()?,
     };
+    let rest = &args[idx..];
+    if cwd_override.is_some() && !rest.is_empty() {
+        return Err(
+            "usage: lolipoper [--dir <abs-path>] [--cwd <path>] | stop | --version | --help".into(),
+        );
+    }
     match rest {
         [] => {
             launch::check_not_nested()?;
             if tui::run(&dir)? {
-                launch::exec_herdr(&dir)?;
+                launch::exec_herdr(&dir, cwd_override.as_deref())?;
             }
             Ok(())
         }
+        [cmd] if cmd == "stop" || cmd == "quit" => launch::stop_command(&dir),
         [cmd] if cmd == "token" => launch::token(&dir),
         [cmd, cli, cli_args @ ..] if cmd == "shim" && launch::CLIS.contains(&cli.as_str()) => {
             launch::shim(&dir, cli, cli_args)
@@ -146,7 +194,9 @@ fn run(args: &[String]) -> Result<()> {
         [cmd] if cmd == "ensure-panel" => launch::ensure_panel(&dir),
         [cmd] if cmd == "toggle-panel" => launch::toggle_panel(&dir),
         [cmd] if cmd == "status-line" => launch::status_line(&dir),
-        _ => Err("usage: lolipoper [--version | --help]".into()),
+        _ => Err(
+            "usage: lolipoper [--dir <abs-path>] [--cwd <path>] | stop | --version | --help".into(),
+        ),
     }
 }
 
