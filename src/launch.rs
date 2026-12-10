@@ -7,7 +7,7 @@ use crate::{Result, SecretString, is_ja, t};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1455,12 +1455,240 @@ fn claude_max_output_tokens(thinking_env: Option<&str>) -> String {
     "8192".to_string()
 }
 
-fn args_specify_model(args: &[String], allow_short_m: bool) -> bool {
-    args.iter().any(|a| {
-        a == "--model"
-            || a.starts_with("--model=")
-            || (allow_short_m && (a == "-m" || a.starts_with("-m=")))
-    })
+const CODEX_STRIP_ENVS: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"];
+const CODEX_PROBE_ENV: &str = "LOLIPOPER_CODEX_CATALOG_PROBE";
+const MAX_CODEX_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
+const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_CACHED_CODEX_CATALOGS: usize = 8;
+
+/// Returns the last explicit `--model` (or `-m` when `allow_short_m`) value before `--`.
+/// Returns `Some("")` for a bare/empty flag so callers can distinguish "flag present" from "value present".
+fn explicit_model(args: &[String], allow_short_m: bool) -> Option<&str> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            break;
+        }
+        if let Some(v) = a
+            .strip_prefix("--model=")
+            .or_else(|| allow_short_m.then(|| a.strip_prefix("-m=")).flatten())
+        {
+            found = Some(v);
+        } else if a == "--model" || (allow_short_m && a == "-m") {
+            found = Some(it.next().map(String::as_str).unwrap_or(""));
+        }
+    }
+    found
+}
+
+fn short_sha256(data: &[u8]) -> String {
+    crate::hex_encode(&Sha256::digest(data))[..16].to_string()
+}
+
+fn read_regular_catalog_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (meta.file_type().is_file() && meta.len() > 0 && meta.len() <= MAX_CODEX_CATALOG_BYTES)
+        .then(|| fs::read(path).ok())
+        .flatten()
+}
+
+fn catalog_matches_model(bytes: &[u8], model_id: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| {
+            let arr = v.get("models")?.as_array()?;
+            (arr.len() == 1).then(|| {
+                arr[0].get("slug").and_then(|s| s.as_str()) == Some(model_id)
+                    && arr[0].get("display_name").and_then(|s| s.as_str()) == Some(model_id)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn build_codex_catalog(raw: &[u8], model_id: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let mut entry = v
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|m| {
+            m.get("slug").and_then(|s| s.as_str()).is_some()
+                && m.get("display_name").and_then(|s| s.as_str()).is_some()
+        })
+        .min_by_key(|m| {
+            m.get("priority")
+                .and_then(|p| p.as_i64())
+                .unwrap_or(i64::MAX)
+        })?
+        .clone();
+    let obj = entry.as_object_mut()?;
+    obj.insert("slug".into(), model_id.into());
+    obj.insert("display_name".into(), model_id.into());
+    Some(serde_json::json!({ "models": [entry] }))
+}
+
+fn run_codex_probe(
+    real: &Path,
+    dir: &Path,
+    probe_home: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(real);
+    for var in CODEX_STRIP_ENVS {
+        cmd.env_remove(var);
+    }
+    cmd.env(CODEX_PROBE_ENV, "1").env("CODEX_HOME", probe_home);
+    if let Some(path) = std::env::var_os("PATH") {
+        let shims_canon = fs::canonicalize(dir.join("shims")).ok();
+        let kept: Vec<_> = std::env::split_paths(&path)
+            .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+            .filter(|d| {
+                shims_canon
+                    .as_ref()
+                    .is_none_or(|s| fs::canonicalize(d).ok().as_ref() != Some(s))
+            })
+            .collect();
+        if let Ok(joined) = std::env::join_paths(kept) {
+            cmd.env("PATH", joined);
+        }
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let out = stdout
+            .take(MAX_CODEX_CATALOG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()
+            .filter(|_| buf.len() <= MAX_CODEX_CATALOG_BYTES as usize)
+            .map(|_| buf);
+        let _ = tx.send(out);
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(st) => break st,
+            None if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    rx.recv_timeout(timeout.saturating_sub(start.elapsed()))
+        .ok()?
+}
+
+fn prune_codex_dir(codex_dir: &Path, base_name: &str, cat_prefix: &str, keep_cat: &str) {
+    let Ok(entries) = fs::read_dir(codex_dir) else {
+        return;
+    };
+    let mut current_cats = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name == base_name || name == keep_cat {
+            continue;
+        }
+        if name.starts_with(cat_prefix) && name.ends_with(".json") {
+            let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+            current_cats.push((mtime, path));
+        } else if name.starts_with("base-")
+            || name.starts_with("catalog-")
+            || matches!(name, "catalog.json" | "catalog.key")
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    if current_cats.len() >= MAX_CACHED_CODEX_CATALOGS {
+        current_cats.sort_by_key(|(m, _)| *m);
+        for (_, old) in current_cats
+            .iter()
+            .take(current_cats.len() + 1 - MAX_CACHED_CODEX_CATALOGS)
+        {
+            let _ = fs::remove_file(old);
+        }
+    }
+}
+
+/// Generates (or reuses content-addressed cached) Codex `model_catalog_json` for `model_id`
+/// under `<dir>/codex/` (`0600`). Returns `None` on any error, timeout, recursion, or
+/// non-UTF-8 path so Codex still launches without it.
+fn prepare_codex_catalog(
+    real: &Path,
+    dir: &Path,
+    model_id: &str,
+    timeout: Duration,
+) -> Option<PathBuf> {
+    if std::env::var_os(CODEX_PROBE_ENV).is_some()
+        || !gateway::is_valid_model_id(model_id)
+        || dir.to_str().is_none()
+    {
+        return None;
+    }
+    let meta = fs::metadata(real).ok()?;
+    let fp = format!(
+        "{}:{}:{}:{}.{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    let base_hash = short_sha256(fp.as_bytes());
+    let model_hash = short_sha256(model_id.as_bytes());
+    let codex_dir = dir.join("codex");
+    let base_name = format!("base-{base_hash}.json");
+    let cat_prefix = format!("catalog-{base_hash}-");
+    let cat_name = format!("{cat_prefix}{model_hash}.json");
+    let base_path = codex_dir.join(&base_name);
+    let catalog_path = codex_dir.join(&cat_name);
+
+    if read_regular_catalog_file(&catalog_path).is_some_and(|b| catalog_matches_model(&b, model_id))
+    {
+        return Some(catalog_path);
+    }
+
+    let catalog = read_regular_catalog_file(&base_path)
+        .and_then(|b| build_codex_catalog(&b, model_id))
+        .or_else(|| {
+            let probe_home = codex_dir.join("probe-home");
+            store::ensure_private_dir(&probe_home).ok()?;
+            let built = [
+                ["debug", "models", "--bundled"].as_slice(),
+                &["debug", "models"],
+            ]
+            .into_iter()
+            .find_map(|args| {
+                let out = run_codex_probe(real, dir, &probe_home, args, timeout)?;
+                build_codex_catalog(&out, model_id)
+            })?;
+            let _ = store::write_json(&base_path, &built);
+            Some(built)
+        })?;
+
+    store::write_json(&catalog_path, &catalog).ok()?;
+    prune_codex_dir(&codex_dir, &base_name, &cat_prefix, &cat_name);
+    Some(catalog_path)
 }
 
 fn shim_command(
@@ -1494,7 +1722,7 @@ fn shim_command(
                 .env("ANTHROPIC_AUTH_TOKEN", key);
             if let Some(x) = active {
                 if !is_info_only_args(cli_args)
-                    && !args_specify_model(cli_args, false)
+                    && explicit_model(cli_args, false).is_none()
                     && env_get("ANTHROPIC_MODEL").is_none()
                 {
                     cmd.arg(format!("--model={x}"));
@@ -1514,7 +1742,7 @@ fn shim_command(
             }
         }
         "codex" => {
-            for var in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"] {
+            for var in CODEX_STRIP_ENVS {
                 cmd.env_remove(var);
             }
             let me = dir.join("bin").join("lolipoper");
@@ -1532,7 +1760,7 @@ fn shim_command(
                 "features.apps=false",
             ]);
             if let Some(x) = active {
-                if !args_specify_model(cli_args, true) {
+                if explicit_model(cli_args, true).is_none() {
                     cmd.arg(format!("--model={x}"));
                 }
                 if is_claude_model(x) {
@@ -1556,7 +1784,7 @@ fn shim_command(
             cmd.env("PI_CODING_AGENT_DIR", dir.join("pi"));
             if let Some(x) = active
                 && !is_info_only_args(cli_args)
-                && !args_specify_model(cli_args, false)
+                && explicit_model(cli_args, false).is_none()
                 && !cli_args
                     .iter()
                     .any(|a| a == "--provider" || a.starts_with("--provider="))
@@ -1608,14 +1836,19 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         }
         _ => SecretString::default(),
     };
-    Err(wrap_exec_error(
-        shim_command(cli, &real, dir, &key, &models, args, |k| {
-            std::env::var(k).ok()
-        })
-        .args(args)
-        .exec(),
-        &real,
-    ))
+    let mut cmd = shim_command(cli, &real, dir, &key, &models, args, |k| {
+        std::env::var(k).ok()
+    });
+    if cli == "codex"
+        && let Some(cat) = explicit_model(args, true)
+            .filter(|s| !s.is_empty())
+            .or(models.active.as_deref())
+            .and_then(|m| prepare_codex_catalog(&real, dir, m, CODEX_PROBE_TIMEOUT))
+        && let Some(cat_str) = cat.to_str()
+    {
+        cmd.args(["-c", &format!("model_catalog_json={}", toml_str(cat_str))]);
+    }
+    Err(wrap_exec_error(cmd.args(args).exec(), &real))
 }
 
 const ZSH_FILES: [&str; 4] = [".zshenv", ".zprofile", ".zshrc", ".zlogin"];
@@ -1970,6 +2203,195 @@ mod tests {
             |_| None,
         );
         assert_eq!(pi_sub.get_args().count(), 0);
+    }
+
+    #[test]
+    fn codex_catalog_builds_caches_and_falls_back_on_error() {
+        let sample = br#"{"models":[
+            {"slug":"second","display_name":"Second","priority":2,"context_window":100},
+            {"slug":"first","display_name":"First","priority":1,"context_window":272000,"extra":"keep"}
+        ]}"#;
+        let built = build_codex_catalog(sample, "openai/gpt-6-sol").unwrap();
+        let arr = built["models"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["slug"], "openai/gpt-6-sol");
+        assert_eq!(arr[0]["display_name"], "openai/gpt-6-sol");
+        assert_eq!(arr[0]["context_window"], 272000);
+        assert_eq!(arr[0]["extra"], "keep");
+
+        // Missing priority falls back to the first valid object.
+        let no_prio =
+            br#"{"models":[{"slug":"a","display_name":"A"},{"slug":"b","display_name":"B"}]}"#;
+        let built2 = build_codex_catalog(no_prio, "claude-opus-5-5").unwrap();
+        assert_eq!(built2["models"][0]["slug"], "claude-opus-5-5");
+
+        // Unexpected shapes return None.
+        for bad in [
+            b"not json".as_slice(),
+            b"{}",
+            b"{\"models\":[]}",
+            b"{\"models\":[{\"slug\":\"only-slug\"}]}",
+        ] {
+            assert!(build_codex_catalog(bad, "claude-opus-5-5").is_none());
+        }
+
+        // Explicit CLI model flag parsing: respects `--` and uses last value (Sec #4).
+        assert_eq!(
+            explicit_model(&["-m".into(), "a".into(), "-m".into(), "b".into()], true),
+            Some("b")
+        );
+        assert_eq!(
+            explicit_model(
+                &["--model=a".into(), "--".into(), "--model=b".into()],
+                false
+            ),
+            Some("a")
+        );
+        assert_eq!(
+            explicit_model(&["exec".into(), "--".into(), "-m".into(), "x".into()], true),
+            None
+        );
+        assert_eq!(explicit_model(&["-m".into()], true), Some(""));
+        assert_eq!(explicit_model(&["-m".into(), "a".into()], false), None);
+
+        // Non-UTF-8 config dir safely falls back to None (Sec #3).
+        use std::os::unix::ffi::OsStrExt;
+        let bad_dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/lolipoper-\xff"));
+        assert!(
+            prepare_codex_catalog(
+                Path::new("/bin/sh"),
+                bad_dir,
+                "openai/gpt-6-sol",
+                CODEX_PROBE_TIMEOUT
+            )
+            .is_none()
+        );
+
+        // End-to-end cache hit, multi-model isolation, corruption recovery, probe env, timeout, cap,
+        // binary replacement + pruning, and failure fallback with fake codex.
+        let dir = store::tests::tmpdir("codex-catalog");
+        store::ensure_private_dir(&dir.join("shims")).unwrap();
+        let fake = dir.join("fake-codex");
+        let count_file = dir.join("calls");
+        let env_log = dir.join("probe-env");
+        let write_fake = |script: &str| {
+            store::atomic_write(&fake, script.as_bytes(), 0o700).unwrap();
+        };
+
+        write_fake(&format!(
+            "#!/bin/sh\nprintf x >> {}\nprintf 'PROBE=%s\\nCODEX_HOME=%s\\nPATH=%s\\n' \"$LOLIPOPER_CODEX_CATALOG_PROBE\" \"$CODEX_HOME\" \"$PATH\" > {}\ncat <<'EOF'\n{}\nEOF\n",
+            sq(&count_file.to_string_lossy()),
+            sq(&env_log.to_string_lossy()),
+            std::str::from_utf8(sample).unwrap()
+        ));
+
+        // Seed legacy files to verify pruning.
+        store::atomic_write(&dir.join("codex/catalog.json"), b"{}", 0o600).unwrap();
+        store::atomic_write(&dir.join("codex/catalog.key"), b"old", 0o600).unwrap();
+
+        // 1. Cold miss: runs fake codex once, writes 0600 catalog, sets probe guard & isolated CODEX_HOME.
+        let p1 =
+            prepare_codex_catalog(&fake, &dir, "openai/gpt-6-sol", CODEX_PROBE_TIMEOUT).unwrap();
+        assert_eq!(
+            fs::metadata(&p1).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+        let probe_env = fs::read_to_string(&env_log).unwrap();
+        assert!(probe_env.contains("PROBE=1\n"));
+        assert!(probe_env.contains(&format!(
+            "CODEX_HOME={}\n",
+            dir.join("codex/probe-home").display()
+        )));
+        assert!(!dir.join("codex/catalog.json").exists());
+        assert!(!dir.join("codex/catalog.key").exists());
+        let j1: serde_json::Value = serde_json::from_slice(&fs::read(&p1).unwrap()).unwrap();
+        assert_eq!(j1["models"][0]["slug"], "openai/gpt-6-sol");
+        assert_eq!(j1["models"][0]["extra"], "keep");
+
+        // 2. Hot cache hit (same binary + same model): does not invoke codex.
+        let p2 =
+            prepare_codex_catalog(&fake, &dir, "openai/gpt-6-sol", CODEX_PROBE_TIMEOUT).unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+
+        // 3. Model switch (same binary + different model): distinct file, zero subprocesses, p1 intact (Sec #2).
+        let p3 =
+            prepare_codex_catalog(&fake, &dir, "claude-opus-5-5", CODEX_PROBE_TIMEOUT).unwrap();
+        assert_ne!(p1, p3);
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+        let j3: serde_json::Value = serde_json::from_slice(&fs::read(&p3).unwrap()).unwrap();
+        assert_eq!(j3["models"][0]["slug"], "claude-opus-5-5");
+        assert_eq!(j3["models"][0]["display_name"], "claude-opus-5-5");
+        assert_eq!(j3["models"][0]["extra"], "keep");
+        assert!(p1.is_file());
+
+        // 4. Corrupt hot cache or symlink at catalog path: detected and rebuilt from base without calling codex.
+        fs::write(&p1, b"corrupt{").unwrap();
+        let p1_rebuilt =
+            prepare_codex_catalog(&fake, &dir, "openai/gpt-6-sol", CODEX_PROBE_TIMEOUT).unwrap();
+        assert_eq!(p1_rebuilt, p1);
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+        assert!(catalog_matches_model(
+            &fs::read(&p1).unwrap(),
+            "openai/gpt-6-sol"
+        ));
+
+        fs::remove_file(&p1).unwrap();
+        std::os::unix::fs::symlink(&p3, &p1).unwrap();
+        let p1_unlinked =
+            prepare_codex_catalog(&fake, &dir, "openai/gpt-6-sol", CODEX_PROBE_TIMEOUT).unwrap();
+        assert!(
+            fs::symlink_metadata(&p1_unlinked)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert!(catalog_matches_model(
+            &fs::read(&p1_unlinked).unwrap(),
+            "openai/gpt-6-sol"
+        ));
+
+        // 5. Binary upgraded (new inode/content) + rejects `--bundled` -> falls back to `debug models` and prunes old files.
+        write_fake(&format!(
+            "#!/bin/sh\nprintf x >> {}\nif [ \"$3\" = \"--bundled\" ]; then exit 2; fi\nprintf '%s' '{{\"models\":[{{\"slug\":\"v2\",\"display_name\":\"V2\",\"v\":2}}]}}'\n",
+            sq(&count_file.to_string_lossy()),
+        ));
+        let p4 =
+            prepare_codex_catalog(&fake, &dir, "claude-opus-5-5", CODEX_PROBE_TIMEOUT).unwrap();
+        assert_ne!(p4, p3);
+        assert!(!p1.exists());
+        assert!(!p3.exists());
+        assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 3);
+        let j4: serde_json::Value = serde_json::from_slice(&fs::read(&p4).unwrap()).unwrap();
+        assert_eq!(j4["models"][0]["v"], 2);
+
+        // 6. Timeout enforcement: hanging binary is killed and returns None (Sec #1).
+        write_fake("#!/bin/sh\nsleep 5\n");
+        let t0 = std::time::Instant::now();
+        assert!(
+            prepare_codex_catalog(&fake, &dir, "claude-opus-5-5", Duration::from_millis(120))
+                .is_none()
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 7. Oversized stdout (> 4 MiB) is rejected and returns None (Sec #1).
+        write_fake("#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\\0' 'a'\n");
+        assert!(
+            prepare_codex_catalog(&fake, &dir, "claude-opus-5-5", CODEX_PROBE_TIMEOUT).is_none()
+        );
+
+        // 8. Binary fails or emits unexpected JSON -> returns None (does not reuse stale catalog).
+        write_fake("#!/bin/sh\nexit 1\n");
+        assert!(
+            prepare_codex_catalog(&fake, &dir, "claude-opus-5-5", CODEX_PROBE_TIMEOUT).is_none()
+        );
+        write_fake("#!/bin/sh\necho '{\"unexpected\":true}'\n");
+        assert!(
+            prepare_codex_catalog(&fake, &dir, "claude-opus-5-5", CODEX_PROBE_TIMEOUT).is_none()
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
