@@ -5,8 +5,72 @@ mod store;
 mod tui;
 
 use std::path::PathBuf;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Overwrites a `String`'s heap buffer with zeros using volatile writes before clearing.
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing zero bytes to valid UTF-8 storage keeps valid UTF-8 (all NULs),
+    // and we immediately clear the string afterward.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    s.clear();
+}
+
+/// Secret string wrapper that zeroes its buffer on `Drop` and redacts `Debug`.
+#[derive(Default, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    pub fn push(&mut self, c: char) {
+        self.0.push(c);
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        self.0.push_str(s);
+    }
+
+    pub fn pop(&mut self) -> Option<char> {
+        self.0.pop()
+    }
+
+    pub fn clear(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+
+    pub fn trim_end_in_place(&mut self) {
+        let len = self.0.trim_end().len();
+        self.0.truncate(len);
+    }
+}
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(***)")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
 
 /// Checks POSIX locale env vars in order: `LC_ALL` -> `LC_MESSAGES` -> `LANG`.
 pub fn is_ja() -> bool {
@@ -33,10 +97,34 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn print_help() {
+    println!(
+        "lolipoper {}\n\n{}\n\nUsage:\n  lolipoper [--dir <abs-path>]\n  lolipoper -V | --version\n  lolipoper -h | --help",
+        env!("CARGO_PKG_VERSION"),
+        t(
+            "ロリポップ！AIゲートウェイ利用者による非公式ランチャー (herdr 内で claude / codex / pi を自動接続)",
+            "Unofficial Lolipop! AI Gateway launcher (auto-routes claude / codex / pi inside herdr)"
+        )
+    );
+}
+
 fn run(args: &[String]) -> Result<()> {
+    match args {
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("lolipoper {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
+            print_help();
+            return Ok(());
+        }
+        _ => {}
+    }
     let (dir, rest) = match args {
-        [flag, d, rest @ ..] if flag == "--dir" => (PathBuf::from(d), rest),
-        _ => (store::config_dir(), args),
+        [flag, d, rest @ ..] if flag == "--dir" => {
+            (store::require_abs_dir("--dir", PathBuf::from(d))?, rest)
+        }
+        _ => (store::config_dir()?, args),
     };
     match rest {
         [] => {
@@ -44,10 +132,6 @@ fn run(args: &[String]) -> Result<()> {
             if tui::run(&dir)? {
                 launch::exec_herdr(&dir)?;
             }
-            Ok(())
-        }
-        [flag] if flag == "--version" || flag == "-V" => {
-            println!("lolipoper {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         [cmd] if cmd == "token" => launch::token(&dir),
@@ -61,7 +145,7 @@ fn run(args: &[String]) -> Result<()> {
         [cmd] if cmd == "ensure-panel" => launch::ensure_panel(&dir),
         [cmd] if cmd == "toggle-panel" => launch::toggle_panel(&dir),
         [cmd] if cmd == "status-line" => launch::status_line(&dir),
-        _ => Err("usage: lolipoper [--version]".into()),
+        _ => Err("usage: lolipoper [--version | --help]".into()),
     }
 }
 
@@ -89,5 +173,14 @@ mod tests {
         assert!(locale_is_ja(None, None, Some("ja_JP.UTF-8")));
         assert!(!locale_is_ja(None, None, Some("C")));
         assert!(!locale_is_ja(None, None, None));
+    }
+
+    #[test]
+    fn secret_string_redacts_debug_and_zeroes_on_clear() {
+        let mut s = SecretString::new("super-secret".into());
+        assert_eq!(format!("{s:?}"), "SecretString(***)");
+        assert_eq!(&*s, "super-secret");
+        s.clear();
+        assert!(s.is_empty());
     }
 }

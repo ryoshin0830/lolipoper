@@ -137,15 +137,42 @@ If listing models fails, the previous choice is kept.
 
 ## Key storage
 
-- macOS: Keychain via the `security` command. When saving, the `add-generic-password`
-  command (with the value hex-encoded via `-X`) is written to `security -i` on stdin, so
-  the value never appears in any `argv`. (`-w` as the last argument was rejected: when a
-  terminal exists, `security` reads that prompt from `/dev/tty` instead of stdin and hangs.)
-- Linux / WSL2: a file under `~/.config/lolipoper/` with mode `0600`.
+- macOS: Keychain via `/usr/bin/security` (absolute path). When saving, the `add-generic-password`
+  command (with the value hex-encoded via `-X`, without `-U`) is written to `/usr/bin/security -i`
+  on stdin, so the value never appears in any `argv`, and temporary buffers are zeroized after use.
+- Linux / WSL2: a `0600` file under `~/.config/lolipoper/keys/` (`0700` directory). Reading refuses
+  key files whose permissions are broader than `0600`.
+- Key IDs are 128-bit random hex (`k<32hex>` from `/dev/urandom`) and strictly validated
+  (`^k[0-9a-f]{1,32}$`) at every storage entry point.
 - No extra keyring dependency.
 
 The non-secret list (key id, label) and the last used key live in
-`~/.config/lolipoper/state.json`.
+`~/.config/lolipoper/state.json` (mode `0600`, written atomically). All managed directories under
+`~/.config/lolipoper/` are tightened to `0700` and managed executables to `0700`.
+
+## Security & threat model
+
+- **Directory & config isolation**: `LOLIPOPER_DIR` and `HOME` must be absolute paths (relative
+  `XDG_CONFIG_HOME` is ignored per XDG spec; unset `HOME` fails instead of writing to CWD).
+  `bin/shell` restores/unsets `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and `HERDR_CONFIG_PATH` before
+  starting the user's shell, and installs lightweight prompt/`PATH` hooks so dynamic version
+  managers (`mise`, `direnv`, `nvm`, `fnm`, `asdf`) cannot silently bypass shims.
+- **Competing provider env stripping**: Shims strip external provider keys/routing variables
+  (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY`, `OPENAI_API_KEY`,
+  `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.) from child CLI environments so agents cannot
+  silently fall back to personal accounts.
+- **Transport security**: Production builds enforce `https_only(true)`, `max_redirects(0)`,
+  2 MiB response caps, and OS certificate store verification (`platform-verifier`, honoring
+  corporate proxy root CAs and `SSL_CERT_FILE`). Debug `LOLIPOPER_DEBUG_BASE_URL` is restricted
+  to loopback addresses only (`127.0.0.1`, `localhost`, `[::1]`), and `pi/models.json` `baseUrl`
+  is verified/repaired on every launch.
+- **Same-UID threat boundary (S-03 / S-17)**: `lolipoper token` refuses to print raw secrets to an
+  interactive TTY, and pane shells never export API keys. However, Claude Code receives
+  `ANTHROPIC_AUTH_TOKEN` in its process environment (because the gateway rejects duplicate auth
+  headers sent by `apiKeyHelper`), which child commands spawned by Claude Code may inherit, and
+  any process running under the same OS user can invoke `lolipoper token` over a pipe or access
+  user key storage. When running coding agents against untrusted repositories, always configure a
+  spending limit and expiration date on the gateway API key.
 
 ## TUI & herdr panels
 

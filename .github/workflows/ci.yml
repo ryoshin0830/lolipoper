@@ -29,4 +29,5 @@ jobs:
           sudo apt-get install -y zsh fish
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --release -- -D warnings
       - run: cargo test --locked

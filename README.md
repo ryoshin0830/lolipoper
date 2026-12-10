@@ -11,10 +11,10 @@ lolipoper is a launcher: pick a Lolipop! AI Gateway API key, and it opens [herdr
 ## Install
 
 ```sh
-npx lolipoper
+npx lolipoper@latest
 ```
 
-or
+(or `npx lolipoper` if already cached) or
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ryoshin0830/lolipoper/releases/latest/download/lolipoper-installer.sh | sh
@@ -29,11 +29,11 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, or your usual herdr config and sessions.
 - herdr runs as its own session (`lolipoper`) with its own config file, and keeps that session and its state in `~/.config/lolipoper/`, not in `~/.config/herdr/`.
 - Inside herdr, a right-side panel shows the active API key status (key limit/usage; organization balance is not exposed by `/v1/key`) and supported models. Use `Ctrl+B m` anywhere to open the model switcher popup, or `Ctrl+B i` to toggle the right panel in the current tab. Batch model changes apply only inside lolipoper and never modify external CLI configs.
-- API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/` (mode 0600) on Linux.
-- The key is read only when `claude` / `codex` / `pi` starts. It is not exported to your shell.
+- API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/keys/` (mode 0600, directory mode 0700) on Linux.
+- The key is read only when `claude` / `codex` / `pi` starts and is never exported to your pane shell. Note that Claude Code receives `ANTHROPIC_AUTH_TOKEN` as a process environment variable (due to the gateway's single-auth-header constraint) and may pass it to child processes it spawns, and any process running as your user can run `lolipoper token` over a pipe; set a spending limit and expiry on keys used with untrusted repositories.
 - No telemetry.
-- Claude Code's output limit is set to 8192 tokens (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`). The gateway reserves the cost of the output limit from your balance before each request, so Claude Code's large default can fail with `402 Insufficient balance` on a small balance. If you set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` yourself, lolipoper keeps your value.
-  Claude Code の出力上限を 8192 トークンにします。ゲートウェイはリクエストの前に出力上限ぶんの料金を残高から見積もるため、既定の大きな上限だと残高が少ないときに 402 になります。`CLAUDE_CODE_MAX_OUTPUT_TOKENS` を自分で設定していれば、その値を使います。
+- Claude Code's output limit (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`) and pi's model `maxTokens` are set to 8192 tokens. The gateway reserves the cost of the output limit from your balance before each request, so large defaults can fail with `402 Insufficient balance` on a small balance. If you set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` yourself, lolipoper keeps your value.
+  Claude Code の出力上限 (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`) と pi の `maxTokens` を 8192 トークンにします。ゲートウェイはリクエストの前に出力上限ぶんの料金を残高から見積もるため、既定の大きな上限だと残高が少ないときに 402 になります。`CLAUDE_CODE_MAX_OUTPUT_TOKENS` を自分で設定していれば、その値を使います。
 
 See [docs/design.md](docs/design.md) for details.
 

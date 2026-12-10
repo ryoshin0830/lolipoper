@@ -20,7 +20,7 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 unicode-width = "0.2"
-ureq = { version = "3.6.0", features = ["json"] }
+ureq = { version = "3.6.0", features = ["json", "platform-verifier"] }
 
 # The profile that 'dist' will build with
 [profile.dist]
