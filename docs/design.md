@@ -158,13 +158,25 @@ Full-screen, built with ratatui. Japanese when `LANG` starts with `ja`, English 
 
 - Rust + ratatui.
 - [dist](https://github.com/axodotdev/cargo-dist) builds an npm package (`lolipoper`) and a
-  shell installer for macOS arm64/x64 and Linux arm64/x64.
+  shell installer for macOS arm64/x64 and Linux arm64/x64 (both glibc and static musl, so
+  older glibc distributions and Alpine/musl work as well; `herdr` Linux binaries are also
+  statically linked).
+- Pull requests run cross-target builds (`pr-run-mode = "upload"`) to catch platform
+  breakage before release.
 - release-please opens a release PR. Merging it creates a **draft** GitHub Release and its
-  tag (`force-tag-creation`), then starts `release.yml` with `workflow_dispatch` (a tag
-  pushed with `GITHUB_TOKEN` does not start other workflows; `workflow_dispatch` does).
-- dist (`dispatch-releases = true`, `create-release = false`) builds the artifacts, uploads
-  them to that draft and publishes it, then runs `publish-npm.yml`, which publishes the
-  npm package with npm Trusted Publishing (OIDC, no npm token stored).
+  tag (`v<version>` from 0.2.0 onward via `include-component-in-tag: false`, with
+  `force-tag-creation`), then starts `release.yml` with `workflow_dispatch` (a tag pushed
+  with `GITHUB_TOKEN` does not start other workflows; `workflow_dispatch` does).
+- dist (`dispatch-releases = true`, `create-release = false`, `allow-dirty = ["ci"]`)
+  builds the artifacts, uploads them to that draft and publishes it, then runs
+  `publish-npm.yml`, which verifies the tarball SHA-256 against `sha256.sum` and publishes
+  the npm package with npm Trusted Publishing (OIDC + provenance, no npm token stored).
+- Manual recovery commands:
+  - If `release-please` fails to dispatch `release.yml` after creating a draft release:
+    `gh workflow run release.yml --ref <TAG> -f tag=<TAG>`
+  - If GitHub Release succeeded (`host`) but `publish-npm` failed:
+    `gh workflow run release.yml --ref <TAG> -f tag=<TAG> -f npm_only=true`
+    (runs through `release.yml` so the OIDC workflow claim matches npm Trusted Publishing).
 - Both steps are off until the maintainer turns them on with repository variables:
   `RELEASE_ENABLED=true` (release-please) and `NPM_PUBLISH_ENABLED=true` (npm, after
   Trusted Publishing is configured for the package on npmjs.com).

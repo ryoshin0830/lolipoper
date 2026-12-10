@@ -7,6 +7,7 @@ license = "MIT"
 repository = "https://github.com/ryoshin0830/lolipoper"
 readme = "README.md"
 publish = false
+exclude = ["notebook/**"]
 
 [package.metadata.dist]
 # `publish = false` keeps it off crates.io; dist still releases the binary.
