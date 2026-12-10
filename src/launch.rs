@@ -406,8 +406,10 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
     store::harden_dir_tree(dir)?;
     let bin = dir.join("bin");
     let shims = dir.join("shims");
+    let me_bytes = fs::read(std::env::current_exe()?)?;
+    let me_rev = crate::hex_encode(&Sha256::digest(&me_bytes))[..12].to_string();
     let me_path = bin.join("lolipoper");
-    store::atomic_write(&me_path, &fs::read(std::env::current_exe()?)?, 0o700)?;
+    store::atomic_write(&me_path, &me_bytes, 0o700)?;
     let me = sq(&me_path.to_string_lossy());
     let dir_q = sq(&dir.to_string_lossy());
     for cli in CLIS {
@@ -428,7 +430,7 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
          if [ -n \"$LOLIPOPER_PANE\" ]; then\n\
            _lp_pane=\"$LOLIPOPER_PANE\"\n\
            unset LOLIPOPER_PANE\n\
-           exec {me} --dir {dir_q} panel \"$_lp_pane\"\n\
+           exec {me} --dir {dir_q} panel \"$_lp_pane\" --rev={me_rev}\n\
          fi\n\
          SHELL={us_q}; export SHELL\n\
          LOLIPOPER_ACTIVE=1; export LOLIPOPER_ACTIVE\n\
@@ -780,7 +782,20 @@ fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
     })
 }
 
-fn pane_runs_lolipoper(dir: &Path, pane_id: &str) -> bool {
+fn process_info_matches_rev(v: &serde_json::Value, rev_flag: &str) -> bool {
+    v.pointer("/result/process_info/foreground_processes")
+        .and_then(|p| p.as_array())
+        .is_some_and(|ps| {
+            ps.iter().any(|p| {
+                p.get("name").and_then(|n| n.as_str()) == Some("lolipoper")
+                    && p.get("argv")
+                        .and_then(|a| a.as_array())
+                        .is_some_and(|argv| argv.iter().any(|a| a.as_str() == Some(rev_flag)))
+            })
+        })
+}
+
+fn pane_runs_current_lolipoper(dir: &Path, pane_id: &str, rev_flag: &str) -> bool {
     herdr_cli(dir)
         .args(["pane", "process-info", "--pane", pane_id])
         .stderr(Stdio::null())
@@ -788,15 +803,7 @@ fn pane_runs_lolipoper(dir: &Path, pane_id: &str) -> bool {
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
-        .and_then(|v| {
-            v.pointer("/result/process_info/foreground_processes")?
-                .as_array()
-                .cloned()
-        })
-        .is_some_and(|ps| {
-            ps.iter()
-                .any(|p| p.get("name").and_then(|n| n.as_str()) == Some("lolipoper"))
-        })
+        .is_some_and(|v| process_info_matches_rev(&v, rev_flag))
 }
 
 fn close_panes(dir: &Path, ids: &[String]) {
@@ -894,17 +901,22 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
             if snap.area_w == 0 {
                 continue;
             }
-            if !snap.all_panels.is_empty() {
-                if snap
-                    .all_panels
-                    .iter()
-                    .all(|id| pane_runs_lolipoper(dir, id))
+            let had_panels = !snap.all_panels.is_empty();
+            if had_panels {
+                let rev_flag = sha256_file(&dir.join("bin").join("lolipoper"))
+                    .ok()
+                    .and_then(|h| h.get(..12).map(|s| format!("--rev={s}")));
+                if let Some(flag) = rev_flag.as_deref()
+                    && snap
+                        .all_panels
+                        .iter()
+                        .all(|id| pane_runs_current_lolipoper(dir, id, flag))
                 {
                     return Ok(());
                 }
                 close_panes(dir, &snap.all_panels);
             }
-            if snap.area_w >= AUTO_PANEL_MIN_AREA_WIDTH
+            if (had_panels || snap.area_w >= AUTO_PANEL_MIN_AREA_WIDTH)
                 && let Some(anchor) = snap.anchor_pane.as_deref()
             {
                 open_right_panels(dir, anchor, snap.area_w, snap.area_h);
@@ -1697,5 +1709,36 @@ mod tests {
         let lit = toml_str("a\"b\\c\nd");
         let doc: toml_edit::DocumentMut = format!("x = {lit}\n").parse().unwrap();
         assert_eq!(doc["x"].as_str(), Some("a\"b\\c\nd"));
+    }
+
+    #[test]
+    fn process_info_rev_matching() {
+        let mk = |name: &str, argv: &[&str]| {
+            serde_json::json!({
+                "result": { "process_info": { "foreground_processes": [{ "name": name, "argv": argv }] } }
+            })
+        };
+        assert!(process_info_matches_rev(
+            &mk(
+                "lolipoper",
+                &["lolipoper", "panel", "status", "--rev=abcdef012345"]
+            ),
+            "--rev=abcdef012345"
+        ));
+        assert!(!process_info_matches_rev(
+            &mk("lolipoper", &["lolipoper", "panel", "status"]),
+            "--rev=abcdef012345"
+        ));
+        assert!(!process_info_matches_rev(
+            &mk(
+                "lolipoper",
+                &["lolipoper", "panel", "status", "--rev=000000000000"]
+            ),
+            "--rev=abcdef012345"
+        ));
+        assert!(!process_info_matches_rev(
+            &mk("zsh", &["zsh", "--rev=abcdef012345"]),
+            "--rev=abcdef012345"
+        ));
     }
 }
