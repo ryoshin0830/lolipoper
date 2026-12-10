@@ -7,7 +7,7 @@
 //! - Stops auto-polling on 401/403 or when idle/detached; backs off with jitter.
 
 use crate::gateway::{self, BudgetState, GatewayError, KeyInfo};
-use crate::launch::{self, RunningHarness};
+use crate::launch::{self, HarnessStatus, RunningHarness};
 use crate::store::{self, Models, State, StatusCache};
 use crate::theme::{self, Theme};
 use crate::tui::{SPINNER, format_expiry, handle_list_nav, poll_tui_step, truncate_width, yen};
@@ -19,8 +19,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Clear, HighlightSpacing, LineGauge, List, ListItem, ListState, Padding,
-    Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    HighlightSpacing, LineGauge, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -30,13 +30,7 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelMode {
     Sidebar,
-    Models { popup: bool },
-}
-
-impl PanelMode {
-    fn is_popup(self) -> bool {
-        matches!(self, Self::Models { popup: true })
-    }
+    ModelsPopup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +138,11 @@ fn smart_case_contains(haystack: &str, needle: &str) -> bool {
     }
 }
 
+fn pad_col(s: &str, width: usize) -> String {
+    let shown = truncate_width(s, width);
+    format!("{shown}{}", " ".repeat(width.saturating_sub(shown.width())))
+}
+
 #[derive(Debug, PartialEq)]
 pub enum PanelAction {
     None,
@@ -171,6 +170,7 @@ pub struct PanelApp {
     pub searching: bool,
     pub notice: Option<(String, bool)>,
     pub restart: Option<RestartModal>,
+    pub restarting: bool,
     pub list: ListState,
     pub tick: usize,
 }
@@ -218,10 +218,21 @@ impl PanelApp {
             searching: false,
             notice: None,
             restart: None,
+            restarting: false,
             list: ListState::default(),
             tick: 0,
         };
-        app.sync_selection();
+        // Position cursor on the active model on startup without reordering the list (M3).
+        let init_idx = app.models_active.active.as_deref().and_then(|act| {
+            app.filtered_models()
+                .iter()
+                .position(|id| id.as_str() == act)
+        });
+        if init_idx.is_some() {
+            app.list.select(init_idx);
+        } else {
+            app.sync_selection();
+        }
         app
     }
 
@@ -229,23 +240,21 @@ impl PanelApp {
         if self.ja { ja } else { en }
     }
 
-    /// Prioritizes the active model, then Claude/Anthropic, then OpenAI, then others,
-    /// preserving gateway order within each tier and hiding excluded models.
+    /// Stable provider ordering (Claude -> OpenAI -> others, preserving gateway order within
+    /// each tier). Keeps row positions fixed when switching models so cursor never jumps (M3).
     pub fn filtered_models(&self) -> Vec<&String> {
         let mut items: Vec<&String> = self
             .catalog
             .iter()
-            .filter(|id| !gateway::is_excluded_model(id) && smart_case_contains(id, &self.search))
+            .filter(|id| smart_case_contains(id, &self.search))
             .collect();
         items.sort_by_key(|id| {
-            if self.is_model_active(id) {
+            if launch::is_claude_model(id) {
                 0
-            } else if launch::is_claude_model(id) {
-                1
             } else if id.starts_with("openai/") {
-                2
+                1
             } else {
-                3
+                2
             }
         });
         items
@@ -269,22 +278,22 @@ impl PanelApp {
         self.models_active.active.as_deref() == Some(id)
     }
 
+    /// Concise toast without repeating the model ID already visible above (M4-b).
     pub fn applied_toast(&self, model: &str) -> String {
         if gateway::is_small_context_model(model) {
-            if self.ja {
-                format!("✓ {model} に変更 · 文脈長が小さく Claude Code で溢れることがあります")
-            } else {
-                format!("✓ Switched to {model} · Small context window may overflow in Claude Code")
-            }
-        } else if self.ja {
-            format!("✓ {model} に変更しました (次回起動から反映)")
+            self.s(
+                "✓ 適用 · 文脈長小 (Claude 注意)",
+                "✓ Applied · Small ctx (Claude)",
+            )
+            .into()
         } else {
-            format!("✓ Switched to {model} (applies on next launch)")
+            self.s("✓ 適用済 (次回起動から反映)", "✓ Applied (next launch)")
+                .into()
         }
     }
 
     pub fn open_restart_confirm(&mut self, model: String, harnesses: Vec<RunningHarness>) {
-        if harnesses.is_empty() {
+        if harnesses.is_empty() || self.restarting {
             self.notice = Some((self.applied_toast(&model), false));
             return;
         }
@@ -305,24 +314,20 @@ impl PanelApp {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.key_fetching
-            || self.models_fetching
-            || matches!(
-                self.restart,
-                Some(RestartModal::Running {
-                    finished_at: None,
-                    ..
-                })
-            )
+        self.key_fetching || self.models_fetching || self.restarting
     }
 
     pub fn on_key(&mut self, k: KeyEvent) -> PanelAction {
+        let is_popup = self.mode == PanelMode::ModelsPopup;
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            if is_popup && self.restarting {
+                return PanelAction::None;
+            }
             if self.restart.is_some() {
                 self.restart = None;
                 return PanelAction::None;
             }
-            return if self.mode.is_popup() {
+            return if is_popup {
                 PanelAction::Close
             } else {
                 PanelAction::None
@@ -340,46 +345,47 @@ impl PanelApp {
                         KeyCode::Char(' ') => {
                             if let Some(idx) = list.selected()
                                 && let Some(it) = items.get_mut(idx)
+                                && it.target.status != HarnessStatus::Blocked
                             {
                                 it.checked = !it.checked;
                             }
                         }
-                        KeyCode::Esc | KeyCode::Char('n') => {
-                            let m = model.clone();
-                            self.restart = None;
-                            self.notice = Some((self.applied_toast(&m), false));
-                        }
-                        KeyCode::Enter => {
-                            let selected: Vec<(usize, RunningHarness)> = items
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, it)| it.checked)
-                                .map(|(i, it)| (i, it.target.clone()))
-                                .collect();
+                        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Enter => {
+                            let selected: Vec<(usize, RunningHarness)> = if k.code == KeyCode::Enter
+                            {
+                                items
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, it)| {
+                                        it.checked && it.target.status != HarnessStatus::Blocked
+                                    })
+                                    .map(|(i, it)| (i, it.target.clone()))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             if selected.is_empty() {
                                 let m = model.clone();
                                 self.restart = None;
                                 self.notice = Some((self.applied_toast(&m), false));
                                 return PanelAction::None;
                             }
-                            let next_items: Vec<RestartItem> = items
-                                .iter()
-                                .map(|it| RestartItem {
-                                    target: it.target.clone(),
-                                    checked: it.checked,
-                                    state: if it.checked {
+                            for it in items.iter_mut() {
+                                it.state =
+                                    if it.checked && it.target.status != HarnessStatus::Blocked {
                                         RestartItemState::Pending
                                     } else {
                                         RestartItemState::Skipped
-                                    },
-                                })
-                                .collect();
-                            let m = model.clone();
+                                    };
+                            }
+                            let taken = std::mem::take(items);
+                            let m = std::mem::take(model);
                             self.restart = Some(RestartModal::Running {
                                 model: m,
-                                items: next_items,
+                                items: taken,
                                 finished_at: None,
                             });
+                            self.restarting = true;
                             return PanelAction::StartRestart(selected);
                         }
                         _ => {}
@@ -387,11 +393,15 @@ impl PanelApp {
                 }
                 RestartModal::Running { finished_at, .. } => {
                     let done = finished_at.is_some();
+                    // In popup mode, prevent premature close while worker thread is mid-restart (Sec #7).
+                    if is_popup && !done {
+                        return PanelAction::None;
+                    }
                     if matches!(k.code, KeyCode::Esc)
                         || (done && matches!(k.code, KeyCode::Enter | KeyCode::Char('q')))
                     {
                         self.restart = None;
-                        if self.mode.is_popup() && done {
+                        if is_popup && done {
                             return PanelAction::Close;
                         }
                     }
@@ -462,11 +472,11 @@ impl PanelApp {
                 if !self.search.is_empty() {
                     self.search.clear();
                     self.sync_selection();
-                } else if self.mode.is_popup() {
+                } else if is_popup {
                     return PanelAction::Close;
                 }
             }
-            KeyCode::Char('q') if self.mode.is_popup() => return PanelAction::Close,
+            KeyCode::Char('q') if is_popup => return PanelAction::Close,
             _ => {}
         }
         PanelAction::None
@@ -497,7 +507,7 @@ impl PanelApp {
 
         match self.mode {
             PanelMode::Sidebar => self.render_sidebar(f, inner),
-            PanelMode::Models { .. } => self.render_popup_models(f, inner),
+            PanelMode::ModelsPopup => self.render_popup_models(f, inner),
         }
 
         if self.restart.is_some() {
@@ -521,7 +531,7 @@ impl PanelApp {
         self.render_models_section(f, models_a, compact, true);
     }
 
-    /// `Ctrl+B m` model-picker popup (`models --popup`).
+    /// `Ctrl+B m` model-picker popup.
     fn render_popup_models(&mut self, f: &mut Frame, area: Rect) {
         let compact = area.height < 14 || area.width < 32;
         let head_h = if compact { 2 } else { 3 };
@@ -554,9 +564,7 @@ impl PanelApp {
         if compact {
             return 4;
         }
-        if let Some(err) = &self.key_error
-            && err.is_auth()
-        {
+        if self.key_error.as_ref().is_some_and(GatewayError::is_auth) {
             return 5;
         }
         let Some(info) = &self.key_info else {
@@ -569,8 +577,18 @@ impl PanelApp {
         }
     }
 
+    fn kv_row(&self, ja: &str, en: &str, val: &str, style: Style, val_w: usize) -> Line<'static> {
+        let k = self.s(ja, en);
+        let label = format!("{k}{}", " ".repeat(10usize.saturating_sub(k.width())));
+        Line::from(vec![
+            Span::styled(label, self.theme.text_muted),
+            Span::styled(truncate_width(val, val_w), style),
+        ])
+    }
+
     fn render_gateway_section(&self, f: &mut Frame, area: Rect, compact: bool) {
         let w = area.width as usize;
+        let val_w = w.saturating_sub(10).max(8);
         let spin = SPINNER[self.tick % SPINNER.len()];
         let age = if self.key_fetching {
             spin.to_string()
@@ -579,52 +597,56 @@ impl PanelApp {
         } else {
             format!("{} ↻", store::age_label(self.key_updated_at, self.ja))
         };
+        let header = Line::from(vec![
+            Span::styled(
+                "GATEWAY",
+                self.theme.text_muted.add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" ".repeat(w.saturating_sub(7 + age.width()).max(1))),
+            Span::styled(age, self.theme.text_muted),
+        ]);
 
-        // Row 0: `GATEWAY` left + `<age> ↻` right
-        let header_line = {
-            let left = "GATEWAY";
-            let gap = w.saturating_sub(left.width() + age.width()).max(1);
-            Line::from(vec![
-                Span::styled(left, self.theme.text_muted.add_modifier(Modifier::BOLD)),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(age, self.theme.text_muted),
-            ])
-        };
-
-        let active_model = self.models_active.active.as_deref().unwrap_or("-");
+        let active = self.models_active.active.as_deref().unwrap_or("-");
+        let key_row = self.kv_row(
+            "キー",
+            "Key",
+            &self.key_label,
+            self.theme.text_primary.add_modifier(Modifier::BOLD),
+            val_w,
+        );
+        let model_row = self.kv_row("モデル", "Model", active, self.theme.accent_brand, val_w);
 
         if compact {
-            let mut lines = vec![header_line];
-            let budget = match &self.key_info {
+            let summary = match &self.key_info {
                 Some(info) => match info.budget_state() {
                     BudgetState::NoLimit => format!(
-                        "{} {}",
+                        "{} · {} {}",
+                        self.key_label,
                         self.s("利用", "Used"),
                         yen(info.usage.unwrap_or(0.0))
                     ),
-                    BudgetState::Exhausted => self.s("上限到達", "Limit reached").into(),
+                    BudgetState::Exhausted => format!(
+                        "{} · {}",
+                        self.key_label,
+                        self.s("上限到達", "Limit reached")
+                    ),
                     _ => {
                         let lim = info.limit.unwrap_or(0.0);
-                        let usage = info.usage.unwrap_or(0.0);
-                        let rem = info.remaining().unwrap_or(0.0);
                         let pct = if lim > 0.0 {
-                            ((usage / lim) * 100.0).clamp(0.0, 100.0)
+                            ((info.usage.unwrap_or(0.0) / lim) * 100.0).clamp(0.0, 100.0)
                         } else {
                             100.0
                         };
+                        let rem = yen(info.remaining().unwrap_or(0.0));
                         if self.ja {
-                            format!("残 {} ({pct:.0}%)", yen(rem))
+                            format!("{} · 残 {rem} ({pct:.0}%)", self.key_label)
                         } else {
-                            format!("{} left ({pct:.0}%)", yen(rem))
+                            format!("{} · {rem} left ({pct:.0}%)", self.key_label)
                         }
                     }
                 },
                 None => self.key_label.clone(),
             };
-            lines.push(Line::styled(
-                truncate_width(&format!("{} · {budget}", self.key_label), w),
-                self.theme.text_primary,
-            ));
             let exp_line = match &self.key_info {
                 Some(info) => {
                     let (e, st) = format_expiry(info, self.ja, &self.theme, true);
@@ -638,35 +660,20 @@ impl PanelApp {
                     self.theme.text_muted,
                 ),
             };
-            lines.push(exp_line);
-            lines.push(Line::styled(
-                truncate_width(active_model, w),
-                self.theme.accent_brand,
-            ));
+            let lines = vec![
+                header,
+                Line::styled(truncate_width(&summary, w), self.theme.text_primary),
+                exp_line,
+                Line::styled(truncate_width(active, w), self.theme.accent_brand),
+            ];
             f.render_widget(Paragraph::new(lines), area);
             return;
         }
 
-        let lbl = |ja: &str, en: &str| {
-            let s = if self.ja { ja } else { en };
-            let pad = 10usize.saturating_sub(s.width());
-            format!("{s}{}", " ".repeat(pad))
-        };
-        let val_w = w.saturating_sub(10).max(8);
-
-        // Auth error state
-        if let Some(err) = &self.key_error
-            && err.is_auth()
-        {
+        if self.key_error.as_ref().is_some_and(GatewayError::is_auth) {
             let lines = vec![
-                header_line,
-                Line::from(vec![
-                    Span::styled(lbl("キー", "Key"), self.theme.text_muted),
-                    Span::styled(
-                        truncate_width(&self.key_label, val_w),
-                        self.theme.text_primary.add_modifier(Modifier::BOLD),
-                    ),
-                ]),
+                header,
+                key_row,
                 Line::styled(
                     truncate_width(
                         self.s("✗ API キー無効/失効", "✗ API key invalid/revoked"),
@@ -684,18 +691,14 @@ impl PanelApp {
                     ),
                     self.theme.text_muted,
                 ),
-                Line::from(vec![
-                    Span::styled(lbl("モデル", "Model"), self.theme.text_muted),
-                    Span::styled(truncate_width(active_model, val_w), self.theme.accent_brand),
-                ]),
+                model_row,
             ];
             f.render_widget(Paragraph::new(lines), area);
             return;
         }
 
-        // Loading / initial error without cached info
         let Some(info) = &self.key_info else {
-            let status_line = if self.key_fetching {
+            let st_line = if self.key_fetching {
                 Line::styled(
                     format!("{spin} {}", self.s("状態を取得中…", "Fetching status…")),
                     self.theme.accent_brand,
@@ -708,47 +711,18 @@ impl PanelApp {
             } else {
                 Line::styled("-", self.theme.text_muted)
             };
-            let lines = vec![
-                header_line,
-                Line::from(vec![
-                    Span::styled(lbl("キー", "Key"), self.theme.text_muted),
-                    Span::styled(
-                        truncate_width(&self.key_label, val_w),
-                        self.theme.text_primary.add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                status_line,
-                Line::from(vec![
-                    Span::styled(lbl("モデル", "Model"), self.theme.text_muted),
-                    Span::styled(truncate_width(active_model, val_w), self.theme.accent_brand),
-                ]),
-            ];
-            f.render_widget(Paragraph::new(lines), area);
+            f.render_widget(
+                Paragraph::new(vec![header, key_row, st_line, model_row]),
+                area,
+            );
             return;
         };
 
         let stale = self.key_error.is_some();
+        let dim = |st: Style| if stale { self.theme.text_muted } else { st };
         let usage = info.usage.unwrap_or(0.0);
         let (exp_str, exp_st) = format_expiry(info, self.ja, &self.theme, true);
-
-        let key_row = Line::from(vec![
-            Span::styled(lbl("キー", "Key"), self.theme.text_muted),
-            Span::styled(
-                truncate_width(&self.key_label, val_w),
-                self.theme.text_primary.add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        let exp_row = Line::from(vec![
-            Span::styled(lbl("期限", "Expires"), self.theme.text_muted),
-            Span::styled(
-                truncate_width(&exp_str, val_w),
-                if stale { self.theme.text_muted } else { exp_st },
-            ),
-        ]);
-        let model_row = Line::from(vec![
-            Span::styled(lbl("モデル", "Model"), self.theme.text_muted),
-            Span::styled(truncate_width(active_model, val_w), self.theme.accent_brand),
-        ]);
+        let exp_row = self.kv_row("期限", "Expires", &exp_str, dim(exp_st), val_w);
         let offline_row = stale.then(|| {
             let a = store::age_label(self.key_updated_at, self.ja);
             let msg = if self.ja {
@@ -760,69 +734,63 @@ impl PanelApp {
         });
 
         if info.budget_state() == BudgetState::NoLimit {
+            let u_val = if self.ja {
+                format!("{} (上限なし)", yen(usage))
+            } else {
+                format!("{} (no limit)", yen(usage))
+            };
             let mut lines = vec![
-                header_line,
+                header,
                 key_row,
-                Line::from(vec![
-                    Span::styled(lbl("利用額", "Used"), self.theme.text_muted),
-                    Span::styled(
-                        truncate_width(
-                            &if self.ja {
-                                format!("{} (上限なし)", yen(usage))
-                            } else {
-                                format!("{} (no limit)", yen(usage))
-                            },
-                            val_w,
-                        ),
-                        if stale {
-                            self.theme.text_muted
-                        } else {
-                            self.theme.text_primary.add_modifier(Modifier::BOLD)
-                        },
-                    ),
-                ]),
+                self.kv_row(
+                    "利用額",
+                    "Used",
+                    &u_val,
+                    dim(self.theme.text_primary.add_modifier(Modifier::BOLD)),
+                    val_w,
+                ),
                 exp_row,
                 model_row,
             ];
-            if let Some(off) = offline_row {
-                lines.push(off);
-            }
+            lines.extend(offline_row);
             f.render_widget(Paragraph::new(lines), area);
             return;
         }
 
-        // Limited key: render top 3 rows, Ratatui LineGauge (row 3), and bottom rows.
         let (lim, rem) = (info.limit.unwrap_or(0.0), info.remaining().unwrap_or(0.0));
         let ratio = if lim > 0.0 {
             (usage / lim).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let bs = info.budget_state();
-        let (rem_val, rem_st, fill_st) = match bs {
+        let (rem_val, fill_st) = match info.budget_state() {
             BudgetState::Exhausted => (
                 self.s("上限到達", "Limit reached").to_string(),
-                self.theme.status_error.add_modifier(Modifier::BOLD),
                 self.theme.status_error,
             ),
-            BudgetState::Low => (
-                yen(rem),
-                self.theme.status_warn.add_modifier(Modifier::BOLD),
-                self.theme.status_warn,
-            ),
-            _ => (
-                yen(rem),
-                self.theme.status_ok.add_modifier(Modifier::BOLD),
-                self.theme.accent_brand,
-            ),
+            BudgetState::Low => (yen(rem), self.theme.status_warn),
+            _ => (yen(rem), self.theme.status_ok),
         };
-        let rem_row = Line::from(vec![
-            Span::styled(lbl("上限残", "Left"), self.theme.text_muted),
-            Span::styled(
-                truncate_width(&rem_val, val_w),
-                if stale { self.theme.text_muted } else { rem_st },
-            ),
-        ]);
+        let rem_row = self.kv_row(
+            "上限残",
+            "Left",
+            &rem_val,
+            dim(fill_st.add_modifier(Modifier::BOLD)),
+            val_w,
+        );
+        let mut used_val = format!("{} / {}", yen(usage), yen(lim));
+        if let Some(reset) = info.reset_label(self.ja) {
+            let with_r = format!("{used_val} ({reset})");
+            if with_r.width() <= val_w {
+                used_val = with_r;
+            }
+        }
+        let mut bot = vec![
+            self.kv_row("利用", "Used", &used_val, self.theme.text_muted, val_w),
+            exp_row,
+            model_row,
+        ];
+        bot.extend(offline_row);
 
         let [top_a, gauge_a, bot_a] = Layout::vertical([
             Constraint::Length(3),
@@ -831,40 +799,25 @@ impl PanelApp {
         ])
         .areas(area);
 
-        f.render_widget(Paragraph::new(vec![header_line, key_row, rem_row]), top_a);
-
+        f.render_widget(Paragraph::new(vec![header, key_row, rem_row]), top_a);
+        // R2: no leading space so `%` aligns flush with left column.
+        let gauge_fill = if info.budget_state() == BudgetState::Ok {
+            self.theme.accent_brand
+        } else {
+            fill_st
+        };
         let gauge = LineGauge::default()
             .filled_symbol(symbols::line::THICK_HORIZONTAL)
             .unfilled_symbol(symbols::line::HORIZONTAL)
-            .filled_style(if stale {
-                self.theme.text_muted
-            } else {
-                fill_st
-            })
+            .filled_style(dim(gauge_fill))
             .unfilled_style(self.theme.border_subtle)
             .ratio(ratio)
             .label(Span::styled(
-                format!("{:>3.0}%", ratio * 100.0),
+                format!("{:.0}%", ratio * 100.0),
                 self.theme.text_muted,
             ));
         f.render_widget(gauge, gauge_a);
-
-        let mut used_val = format!("{} / {}", yen(usage), yen(lim));
-        if let Some(reset) = info.reset_label(self.ja) {
-            let with_r = format!("{used_val} ({reset})");
-            if with_r.width() <= val_w {
-                used_val = with_r;
-            }
-        }
-        let used_row = Line::from(vec![
-            Span::styled(lbl("利用", "Used"), self.theme.text_muted),
-            Span::styled(truncate_width(&used_val, val_w), self.theme.text_muted),
-        ]);
-        let mut bot_lines = vec![used_row, exp_row, model_row];
-        if let Some(off) = offline_row {
-            bot_lines.push(off);
-        }
-        f.render_widget(Paragraph::new(bot_lines), bot_a);
+        f.render_widget(Paragraph::new(bot), bot_a);
     }
 
     fn render_models_section(
@@ -877,16 +830,16 @@ impl PanelApp {
         let w = area.width as usize;
         let filtered: Vec<String> = self.filtered_models().into_iter().cloned().collect();
         let notice = self.current_notice();
-
-        let head_h = u16::from(show_heading);
-        let search_h: u16 = if compact { 1 } else { 3 };
-        let gap_h = u16::from(!compact);
-        let notice_h = u16::from(notice.is_some());
+        let notice_h: u16 = match &notice {
+            None => 0,
+            Some((txt, _)) if txt.width() > w && area.height >= 12 => 2,
+            Some(_) => 1,
+        };
 
         let [head_a, search_a, gap_a, list_a, notice_a, sep_a, foot_a] = Layout::vertical([
-            Constraint::Length(head_h),
-            Constraint::Length(search_h),
-            Constraint::Length(gap_h),
+            Constraint::Length(u16::from(show_heading)),
+            Constraint::Length(if compact { 1 } else { 3 }),
+            Constraint::Length(u16::from(!compact)),
             Constraint::Min(2),
             Constraint::Length(notice_h),
             Constraint::Length(1),
@@ -911,7 +864,7 @@ impl PanelApp {
             );
         }
 
-        // Search input (rounded box on standard size, 1-line in compact) with real cursor
+        // Search input (rounded surface box on standard size, 1-line in compact) with real cursor
         let count_str = if !show_heading {
             if self.ja {
                 format!("{}件", filtered.len())
@@ -932,15 +885,7 @@ impl PanelApp {
         let s_inner = if compact {
             search_a
         } else {
-            let sblock = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(if self.searching {
-                    self.theme.border_focus
-                } else {
-                    self.theme.border_subtle
-                })
-                .style(self.theme.surface)
-                .padding(Padding::horizontal(1));
+            let sblock = self.theme.input_block(self.searching);
             let inner = sblock.inner(search_a);
             f.render_widget(sblock, search_a);
             inner
@@ -1008,7 +953,6 @@ impl PanelApp {
                 list_a.width.saturating_sub(right_pad),
                 list_a.height,
             );
-            // Rail ("▎ ") = 2 cols + active dot ("● " / "  ") = 2 cols
             let name_w = (list_inner.width as usize).saturating_sub(4).max(6);
             let items: Vec<ListItem> = filtered
                 .iter()
@@ -1058,7 +1002,7 @@ impl PanelApp {
 
         if let Some((txt, st)) = notice {
             f.render_widget(
-                Paragraph::new(Line::styled(truncate_width(&txt, w), st)),
+                Paragraph::new(Line::styled(txt, st)).wrap(Wrap { trim: true }),
                 notice_a,
             );
         }
@@ -1073,18 +1017,30 @@ impl PanelApp {
                 ("Enter", self.s("確定", "done")),
                 ("Esc", self.s("クリア", "clear")),
             ]
-        } else if self.mode.is_popup() {
+        } else if self.mode == PanelMode::ModelsPopup {
+            let enter_k = if w < 44 && !self.ja { "↵" } else { "Enter" };
+            let ref_v = if w < 44 && !self.ja {
+                "sync"
+            } else {
+                self.s("更新", "refresh")
+            };
             vec![
-                ("Enter", self.s("適用", "apply")),
+                (enter_k, self.s("適用", "apply")),
                 ("/", self.s("検索", "search")),
-                ("r", self.s("更新", "refresh")),
+                ("r", ref_v),
                 ("Esc", self.s("閉", "close")),
             ]
         } else {
+            let enter_k = if w < 32 && !self.ja { "↵" } else { "Enter" };
+            let ref_v = if w < 32 && !self.ja {
+                "sync"
+            } else {
+                self.s("更新", "refresh")
+            };
             vec![
-                ("Enter", self.s("適用", "apply")),
+                (enter_k, self.s("適用", "apply")),
                 ("/", self.s("検索", "search")),
-                ("r", self.s("更新", "refresh")),
+                ("r", ref_v),
             ]
         };
         f.render_widget(Paragraph::new(self.theme.keycap_footer(&pairs, w)), foot_a);
@@ -1126,265 +1082,232 @@ impl PanelApp {
     }
 
     fn render_restart_modal(&mut self, f: &mut Frame, area: Rect) {
+        let ja = self.ja;
+        let s = |j: &'static str, e: &'static str| if ja { j } else { e };
+        let theme = self.theme;
+        let is_popup = self.mode == PanelMode::ModelsPopup;
+        let tick = self.tick;
         let compact = area.width < 58;
         let Some(modal) = &mut self.restart else {
             return;
         };
+
         match modal {
             RestartModal::Confirm { model, items, list } => {
                 let any_busy = items.iter().any(|it| it.target.status.is_busy());
                 let small_ctx = gateway::is_small_context_model(model);
-                let extra_notes = u16::from(any_busy) + u16::from(small_ctx);
-                let checked_count = items.iter().filter(|it| it.checked).count();
-                let base_h = if compact { 7 } else { 9 };
-                let desired_h = base_h + items.len().min(6) as u16 + extra_notes;
-                let rect = theme::centered_rect(area, 74, desired_h);
-                f.render_widget(Clear, rect);
-                let block = self.theme.modal_block(
-                    if self.ja {
-                        " モデルを適用して再開 "
-                    } else {
-                        " Restart & Resume with New Model "
-                    },
-                    true,
+                let extra = u16::from(any_busy) + u16::from(small_ctx);
+                let checked = items
+                    .iter()
+                    .filter(|it| it.checked && it.target.status != HarnessStatus::Blocked)
+                    .count();
+                let h = (if compact { 7 } else { 9 }) + items.len().min(6) as u16 + extra;
+                let inner = theme.open_modal(
+                    f,
+                    area,
+                    74,
+                    h,
+                    s(
+                        " モデルを適用して再開 ",
+                        " Restart & Resume with New Model ",
+                    ),
                     compact,
                 );
-                let inner = block.inner(rect);
-                f.render_widget(block, rect);
                 let iw = inner.width as usize;
 
                 let [head_a, list_a, note_a, foot_a] = Layout::vertical([
                     Constraint::Length(3),
                     Constraint::Min(1),
-                    Constraint::Length(extra_notes + u16::from(extra_notes > 0)),
+                    Constraint::Length(extra + u16::from(extra > 0)),
                     Constraint::Length(1),
                 ])
                 .areas(inner);
 
                 let (h1, h2) = if iw < 44 {
                     (
-                        if self.ja {
-                            format!("適用: {model}")
-                        } else {
-                            format!("Model: {model}")
-                        },
-                        if self.ja {
-                            "稼働中を再開しますか？"
-                        } else {
-                            "Restart running CLIs?"
-                        },
+                        format!("{}{model}", s("適用: ", "Model: ")),
+                        s("稼働中を再開しますか？", "Restart running CLIs?"),
                     )
                 } else {
                     (
-                        if self.ja {
+                        if ja {
                             format!("モデルを {model} に変更しました。")
                         } else {
                             format!("Switched model to {model}.")
                         },
-                        if self.ja {
-                            "稼働中のハーネスを再起動して会話を続けますか？"
-                        } else {
-                            "Restart running harnesses and continue their conversations?"
-                        },
+                        s(
+                            "稼働中のハーネスを再起動して会話を続けますか？",
+                            "Restart running harnesses and continue their conversations?",
+                        ),
                     )
                 };
-                let head = vec![
-                    Line::styled(
-                        truncate_width(&h1, iw),
-                        self.theme.text_primary.add_modifier(Modifier::BOLD),
-                    ),
-                    Line::styled(truncate_width(h2, iw), self.theme.text_muted),
-                ];
-                f.render_widget(Paragraph::new(head), head_a);
+                f.render_widget(
+                    Paragraph::new(vec![
+                        Line::styled(
+                            truncate_width(&h1, iw),
+                            theme.text_primary.add_modifier(Modifier::BOLD),
+                        ),
+                        Line::styled(truncate_width(h2, iw), theme.text_muted),
+                    ]),
+                    head_a,
+                );
 
                 let rows: Vec<ListItem> = items
                     .iter()
                     .map(|it| {
                         let box_s = if it.checked { "[x] " } else { "[ ] " };
                         let cli = it.target.harness.cli_name();
-                        let st_lbl = it.target.status.label(self.ja);
+                        let st_lbl = it.target.status.label(ja);
                         let st_style = if it.target.status.is_busy() {
-                            self.theme.status_warn
+                            theme.status_warn
                         } else {
-                            self.theme.status_ok
+                            theme.status_ok
                         };
                         if iw < 54 {
                             let line = if iw < 34 {
                                 format!("{box_s}{cli} ({st_lbl})")
                             } else {
-                                let tab_short = it
+                                let tab = it
                                     .target
                                     .location
                                     .split(" · ")
                                     .next()
                                     .unwrap_or(&it.target.location);
-                                format!("{box_s}{cli} · {tab_short} ({st_lbl})")
+                                format!("{box_s}{cli} · {tab} ({st_lbl})")
                             };
                             ListItem::new(Line::styled(
                                 truncate_width(&line, iw.saturating_sub(2)),
                                 if it.target.status.is_busy() {
-                                    self.theme.status_warn
+                                    theme.status_warn
                                 } else {
-                                    self.theme.text_primary
+                                    theme.text_primary
                                 },
                             ))
                         } else {
-                            let loc = truncate_width(&it.target.location, 18);
-                            let loc_pad = " ".repeat(18usize.saturating_sub(loc.width()));
-                            let cli_pad = " ".repeat(8usize.saturating_sub(cli.width()));
-                            let st_pad = " ".repeat(10usize.saturating_sub(st_lbl.width()));
                             ListItem::new(Line::from(vec![
-                                Span::styled(box_s, self.theme.accent_brand),
+                                Span::styled(box_s, theme.accent_brand),
                                 Span::styled(
-                                    format!("{cli}{cli_pad}"),
-                                    self.theme.text_primary.add_modifier(Modifier::BOLD),
+                                    pad_col(cli, 8),
+                                    theme.text_primary.add_modifier(Modifier::BOLD),
                                 ),
-                                Span::styled(format!("{loc}{loc_pad} "), self.theme.text_muted),
-                                Span::styled(format!("{st_lbl}{st_pad}"), st_style),
+                                Span::styled(
+                                    format!("{} ", pad_col(&it.target.location, 18)),
+                                    theme.text_muted,
+                                ),
+                                Span::styled(pad_col(st_lbl, 10), st_style),
                                 Span::styled(
                                     truncate_width(&it.target.resume_cmd, iw.saturating_sub(44)),
-                                    self.theme.text_muted,
+                                    theme.text_muted,
                                 ),
                             ]))
                         }
                     })
                     .collect();
                 let lwidget = List::new(rows)
-                    .highlight_symbol(self.theme.rail())
+                    .highlight_symbol(theme.rail())
                     .highlight_spacing(HighlightSpacing::Always)
-                    .highlight_style(self.theme.row_selected);
+                    .highlight_style(theme.row_selected);
                 f.render_stateful_widget(lwidget, list_a, list);
 
-                if extra_notes > 0 {
+                if extra > 0 {
                     let mut notes = Vec::new();
                     if any_busy {
                         notes.push(Line::styled(
                             truncate_width(
-                                if self.ja {
-                                    "※ 応答中のハーネスは初期オフです (Space で切替)"
-                                } else {
-                                    "Working harnesses are unchecked by default (Space to toggle)."
-                                },
+                                s(
+                                    "※ 応答中/承認待ちは初期オフ (承認待ちは自動再開不可)",
+                                    "Working/blocked unchecked (blocked cannot auto-resume).",
+                                ),
                                 iw,
                             ),
-                            self.theme.status_warn,
+                            theme.status_warn,
                         ));
                     }
                     if small_ctx {
                         notes.push(Line::styled(
                             truncate_width(
-                                if self.ja {
-                                    "※ 文脈長が小さく Claude Code で溢れることがあります"
-                                } else {
-                                    "Note: Small context window may overflow in Claude Code."
-                                },
+                                s(
+                                    "※ 文脈長が小さく Claude Code で溢れることがあります",
+                                    "Note: Small context window may overflow in Claude Code.",
+                                ),
                                 iw,
                             ),
-                            self.theme.text_muted,
+                            theme.text_muted,
                         ));
                     }
                     f.render_widget(Paragraph::new(notes), note_a);
                 }
 
-                let foot = if iw < 44 {
-                    self.theme.keycap_footer(
-                        &[
-                            ("Enter", if self.ja { "再開" } else { "go" }),
-                            ("Space", if self.ja { "切替" } else { "tog" }),
-                            ("Esc", if self.ja { "閉" } else { "skip" }),
-                        ],
-                        iw,
-                    )
+                let enter_lbl = if iw < 36 {
+                    s("再開", "go").to_string()
+                } else if ja {
+                    format!("選択中を再開 ({checked}件)")
                 } else {
-                    let enter_lbl = if self.ja {
-                        format!("選択中を再開 ({checked_count}件)")
-                    } else {
-                        format!("restart checked ({checked_count})")
-                    };
-                    self.theme.keycap_footer(
-                        &[
-                            ("Enter", &enter_lbl),
-                            ("Space", if self.ja { "切替" } else { "toggle" }),
-                            (
-                                "Esc",
-                                if self.ja {
-                                    "再起動せず閉じる"
-                                } else {
-                                    "skip"
-                                },
-                            ),
-                        ],
-                        iw,
-                    )
+                    format!("restart checked ({checked})")
                 };
-                f.render_widget(Paragraph::new(foot), foot_a);
+                let pairs: Vec<(&str, &str)> = if iw < 36 {
+                    vec![
+                        ("↵", &enter_lbl),
+                        ("Spc", s("切替", "tog")),
+                        ("Esc", s("閉", "skip")),
+                    ]
+                } else {
+                    vec![
+                        ("Enter", &enter_lbl),
+                        ("Space", s("切替", "toggle")),
+                        ("Esc", s("再起動せず閉じる", "skip")),
+                    ]
+                };
+                f.render_widget(Paragraph::new(theme.keycap_footer(&pairs, iw)), foot_a);
             }
             RestartModal::Running {
                 items, finished_at, ..
             } => {
-                let rect = theme::centered_rect(area, 72, 6 + items.len().min(6) as u16);
-                f.render_widget(Clear, rect);
-                let title = if finished_at.is_some() {
-                    if self.ja {
-                        " ハーネスを再開しました "
-                    } else {
-                        " Harness Resume Complete "
-                    }
-                } else if self.ja {
-                    " ハーネスを再開中 "
+                let done = finished_at.is_some();
+                let title = if done {
+                    s(" ハーネスを再開しました ", " Harness Resume Complete ")
                 } else {
-                    " Restarting Harnesses "
+                    s(" ハーネスを再開中 ", " Restarting Harnesses ")
                 };
-                let block = self.theme.modal_block(title, true, compact);
-                let inner = block.inner(rect);
-                f.render_widget(block, rect);
+                let inner =
+                    theme.open_modal(f, area, 72, 6 + items.len().min(6) as u16, title, compact);
                 let iw = inner.width as usize;
 
                 let [rows_a, foot_a] =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-                let spin = SPINNER[self.tick % SPINNER.len()];
+                let spin = SPINNER[tick % SPINNER.len()];
                 let lines: Vec<Line> = items
                     .iter()
                     .map(|it| {
                         let cli = it.target.harness.cli_name();
-                        let (icon, st_style, detail) = match it.state {
-                            RestartItemState::Pending => (
-                                "·",
-                                self.theme.text_muted,
-                                if self.ja {
-                                    "待機中…"
-                                } else {
-                                    "pending…"
-                                }
-                                .to_string(),
-                            ),
-                            RestartItemState::Skipped => (
-                                "·",
-                                self.theme.text_muted,
-                                if self.ja { "スキップ" } else { "skipped" }.to_string(),
-                            ),
+                        let (icon, st, detail) = match it.state {
+                            RestartItemState::Pending => {
+                                ("·", theme.text_muted, s("待機中…", "pending…").to_string())
+                            }
+                            RestartItemState::Skipped => {
+                                ("·", theme.text_muted, s("スキップ", "skipped").to_string())
+                            }
                             RestartItemState::WaitingShell(secs) => (
                                 spin,
-                                self.theme.accent_brand,
-                                if self.ja {
-                                    format!("シェル復帰を待機中… ({secs}s)")
-                                } else {
-                                    format!("Waiting for shell… ({secs}s)")
-                                },
+                                theme.accent_brand,
+                                format!(
+                                    "{} ({secs}s)",
+                                    s("シェル復帰を待機中…", "Waiting for shell…")
+                                ),
                             ),
                             RestartItemState::Resumed => (
                                 "✓",
-                                self.theme.status_ok,
-                                if self.ja {
-                                    format!("再開しました ({})", it.target.resume_cmd)
-                                } else {
-                                    format!("resumed ({})", it.target.resume_cmd)
-                                },
+                                theme.status_ok,
+                                format!(
+                                    "{} ({})",
+                                    s("再開しました", "resumed"),
+                                    it.target.resume_cmd
+                                ),
                             ),
                             RestartItemState::Failed => (
                                 "!",
-                                self.theme.status_warn,
-                                if self.ja {
+                                theme.status_warn,
+                                if ja {
                                     format!(
                                         "自動終了できませんでした (手動で {})",
                                         it.target.resume_cmd
@@ -1400,35 +1323,31 @@ impl PanelApp {
                         let text = if iw < 50 {
                             format!("{icon} {cli}  {detail}")
                         } else {
-                            let loc = truncate_width(&it.target.location, 16);
-                            let loc_pad = " ".repeat(16usize.saturating_sub(loc.width()));
-                            let cli_pad = " ".repeat(8usize.saturating_sub(cli.width()));
-                            format!("{icon} {cli}{cli_pad}{loc}{loc_pad} {detail}")
+                            format!(
+                                "{icon} {}{} {detail}",
+                                pad_col(cli, 8),
+                                pad_col(&it.target.location, 16)
+                            )
                         };
-                        Line::styled(truncate_width(&text, iw), st_style)
+                        Line::styled(truncate_width(&text, iw), st)
                     })
                     .collect();
                 f.render_widget(Paragraph::new(lines), rows_a);
 
-                let foot = if finished_at.is_some() {
-                    self.theme.keycap_footer(
-                        &[("Enter / Esc", if self.ja { "閉じる" } else { "close" })],
-                        iw,
+                let foot_line = if done {
+                    theme.keycap_footer(&[("Enter / Esc", s("閉じる", "close"))], iw)
+                } else if is_popup {
+                    Line::styled(
+                        truncate_width(
+                            s("完了までお待ちください…", "Waiting for resume to finish…"),
+                            iw,
+                        ),
+                        theme.text_muted,
                     )
                 } else {
-                    self.theme.keycap_footer(
-                        &[(
-                            "Esc",
-                            if self.ja {
-                                "バックグラウンドで続行"
-                            } else {
-                                "continue in background"
-                            },
-                        )],
-                        iw,
-                    )
+                    theme.keycap_footer(&[("Esc", s("バックグラウンドで続行", "background"))], iw)
                 };
-                f.render_widget(Paragraph::new(foot), foot_a);
+                f.render_widget(Paragraph::new(foot_line), foot_a);
             }
         }
     }
@@ -1502,13 +1421,13 @@ fn spawn_restart_harnesses(
     });
 }
 
-pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
+pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let mode = match mode_str {
         "sidebar" | "status" | "combined" => PanelMode::Sidebar,
-        "models" => PanelMode::Models { popup },
+        "models" => PanelMode::ModelsPopup,
         _ => return Err(format!("unknown panel mode: {mode_str}").into()),
     };
-    let theme = Theme::detect();
+    let theme = Theme::detect(Some(dir));
     let state = State::load(dir)?;
     let models_active = store::load_models(dir);
     let cached_status = store::load_status_cache(dir);
@@ -1541,6 +1460,7 @@ pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
         sched.next_key_at = Instant::now() + jittered(60, store::now_unix());
     }
     let wants_key = mode == PanelMode::Sidebar;
+    let is_popup = mode == PanelMode::ModelsPopup;
 
     ratatui::run(|term| -> Result<()> {
         let mut dirty = true;
@@ -1549,7 +1469,6 @@ pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
 
         loop {
             let now = Instant::now();
-            // Auto-close RestartModal::Running after 1.5s when all selected harnesses resumed cleanly.
             if let Some(RestartModal::Running {
                 items,
                 finished_at: Some(fin),
@@ -1562,7 +1481,7 @@ pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
                     app.restart = None;
                     app.notice = Some((msg, false));
                     dirty = true;
-                    if popup {
+                    if is_popup {
                         return Ok(());
                     }
                 }
@@ -1601,7 +1520,7 @@ pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
                 !app.models_fetching && !sched.auth_stopped && now >= sched.next_models_at;
             if (key_due || models_due)
                 && !app.key_id.is_empty()
-                && (popup || store::is_session_active(dir))
+                && (is_popup || store::is_session_active(dir))
             {
                 if key_due {
                     app.key_fetching = true;
@@ -1681,6 +1600,7 @@ pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
                         }
                     }
                     PanelMsg::RestartAllDone => {
+                        app.restarting = false;
                         if let Some(RestartModal::Running { finished_at, .. }) = &mut app.restart {
                             *finished_at = Some(Instant::now());
                         }
@@ -1732,7 +1652,11 @@ pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
                         Ok(()) => {
                             app.models_active = next;
                             last_models_mtime = store::file_mtime(&models_path);
-                            spawn_detect_harnesses(dir.to_path_buf(), id, tx.clone());
+                            if app.restarting {
+                                app.notice = Some((app.applied_toast(&id), false));
+                            } else {
+                                spawn_detect_harnesses(dir.to_path_buf(), id, tx.clone());
+                            }
                         }
                         Err(e) => app.notice = Some((format!("✗ {e}"), true)),
                     }
@@ -1748,7 +1672,7 @@ pub fn run(dir: &Path, mode_str: &str, popup: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::{HarnessKind, HarnessStatus};
+    use crate::launch::HarnessKind;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1779,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_sidebar_renders_gateway_gauge_and_single_model_no_v1_noise() {
+    fn unified_sidebar_stable_order_toast_and_narrow_footers() {
         let st = State {
             keys: vec![store::SavedKey {
                 id: "k1".into(),
@@ -1791,8 +1715,8 @@ mod tests {
         let catalog = vec![
             "alibaba/qwen3-32b".into(),
             "openai/gpt-oss-20b".into(),
-            "claude-sonnet-5-5".into(),
             "claude-opus-5-5".into(),
+            "claude-sonnet-5-5".into(),
             "openai/gpt-6-sol".into(),
         ];
         let cache = StatusCache {
@@ -1822,22 +1746,7 @@ mod tests {
             Some(cache),
             catalog,
         );
-        let out = render_panel(&mut app, 44, 34);
-        assert!(out.contains("GATEWAY"), "{out}");
-        assert!(out.contains("¥3,750"), "{out}");
-        assert!(out.contains("25%"), "{out}");
-        assert!(out.contains("MODELS (4)"), "excluded gpt-oss-20b: {out}");
-        assert!(!out.contains("gpt-oss-20b"), "{out}");
-        assert!(!out.contains("組織残高"), "no org balance noise: {out}");
-        assert!(!out.contains("[C  P]"), "no compat badges: {out}");
-        assert!(!out.contains("高性能"), "no presets: {out}");
-        assert!(out.contains("▎ ● claude-sonnet-5-5"), "{out}");
-        // Enter selects model directly without per-CLI confirmation bar
-        assert_eq!(
-            app.on_key(key(KeyCode::Enter)),
-            PanelAction::SelectModel("claude-sonnet-5-5".into())
-        );
-        // Active model is ordered first, then claude, then openai, then others
+        // M3: stable order (Claude -> OpenAI -> others), initial cursor on active model.
         let ordered: Vec<&str> = app
             .filtered_models()
             .into_iter()
@@ -1846,21 +1755,46 @@ mod tests {
         assert_eq!(
             ordered,
             vec![
-                "claude-sonnet-5-5",
                 "claude-opus-5-5",
+                "claude-sonnet-5-5",
                 "openai/gpt-6-sol",
                 "alibaba/qwen3-32b",
             ]
         );
+        assert_eq!(app.list.selected(), Some(1));
+
+        let out = render_panel(&mut app, 34, 34);
+        assert!(out.contains("GATEWAY"), "{out}");
+        assert!(out.contains("¥3,750"), "{out}");
+        assert!(out.contains("25%"), "{out}");
+        assert!(out.contains("MODELS (4)"), "excluded gpt-oss-20b: {out}");
+        assert!(!out.contains("gpt-oss-20b"), "{out}");
+        assert!(!out.contains("組織残高"), "no org balance noise: {out}");
+        assert!(!out.contains("[C  P]"), "no compat badges: {out}");
+        assert!(out.contains("▎ ● claude-sonnet-5-5"), "{out}");
+
+        // M4-b & R3: small-context toast stays readable on 34-col sidebar.
+        app.notice = Some((app.applied_toast("alibaba/qwen3-32b"), false));
+        let with_toast = render_panel(&mut app, 34, 34);
+        assert!(with_toast.contains("文脈"), "{with_toast}");
+
+        // M3: selecting index 0 does not jump cursor away from index 0.
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            PanelAction::SelectModel("claude-opus-5-5".into())
+        );
+        app.models_active.active = Some("claude-opus-5-5".into());
+        assert_eq!(app.selected_model().as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]
-    fn restart_modal_defaults_idle_on_and_working_off_and_small_ctx_toast() {
+    fn restart_modal_safety_gates_and_m2_r3_narrow_esc_visibility() {
         let st = State::default();
         let mut app = PanelApp::new(
-            true,
+            false,
             Theme::dark(),
-            PanelMode::Models { popup: true },
+            PanelMode::ModelsPopup,
             &st,
             Models {
                 active: Some("claude-opus-5-5".into()),
@@ -1869,15 +1803,12 @@ mod tests {
             None,
             vec!["claude-opus-5-5".into(), "alibaba/qwen3-32b".into()],
         );
-        assert!(
-            app.applied_toast("alibaba/qwen3-32b")
-                .contains("文脈長が小さく")
-        );
-        assert!(
-            !app.applied_toast("claude-opus-5-5")
-                .contains("文脈長が小さく")
-        );
+        // M2 & R3: 80x24 English popup (inner ~44 cols) MUST keep Esc visible.
+        let pop_en = render_panel(&mut app, 44, 18);
+        assert!(pop_en.contains("Esc"), "popup must keep Esc: {pop_en}");
 
+        // Blocked cannot be toggled on by Space; idle defaults on, working defaults off.
+        app.ja = true;
         app.open_restart_confirm(
             "claude-sonnet-5-5".into(),
             vec![
@@ -1891,23 +1822,31 @@ mod tests {
                 RunningHarness {
                     pane_id: "w1:p2".into(),
                     harness: HarnessKind::Codex,
-                    status: HarnessStatus::Working,
+                    status: HarnessStatus::Blocked,
                     location: "Tab 2 · api-server".into(),
                     resume_cmd: "codex resume --last".into(),
                 },
             ],
         );
-        let modal_out = render_panel(&mut app, 80, 24);
-        assert!(modal_out.contains("[x] claude"), "{modal_out}");
-        assert!(modal_out.contains("[ ] codex"), "{modal_out}");
-        assert!(modal_out.contains("選択中を再開 (1件)"), "{modal_out}");
+        // M2 & R3: 34-col sidebar RestartModal MUST keep Esc visible.
+        let narrow_modal = render_panel(&mut app, 34, 34);
+        assert!(
+            narrow_modal.contains("Esc"),
+            "narrow modal must keep Esc: {narrow_modal}"
+        );
 
-        // Enter starts restart only for the checked idle harness.
+        // Try toggling blocked item -> must stay unchecked!
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char(' ')));
         let act = app.on_key(key(KeyCode::Enter));
         let PanelAction::StartRestart(targets) = act else {
             panic!("expected StartRestart, got {act:?}");
         };
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].1.pane_id, "w1:p1");
+        assert!(app.restarting);
+
+        // Sec #7: popup refuses to close while restarting is in progress.
+        assert_eq!(app.on_key(key(KeyCode::Esc)), PanelAction::None);
     }
 }

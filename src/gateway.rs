@@ -231,10 +231,12 @@ pub fn sanitize_text(s: &str, max_chars: usize) -> String {
         .collect()
 }
 
-/// Validates a gateway model ID against the strict safe allowlist (`^[A-Za-z0-9._:/@-]{1,128}$`).
+/// Validates a gateway model ID against `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`
+/// (rejecting leading `-` to prevent CLI option injection, Sec #3).
 pub fn is_valid_model_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
         && id.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
         })
@@ -567,6 +569,9 @@ mod tests {
         assert!(is_excluded_model("openai/gpt-oss-20b"));
         assert!(is_small_context_model("alibaba/qwen3-32b"));
         assert!(!is_small_context_model("claude-sonnet-5-5"));
+        assert!(!is_valid_model_id("--dangerously-skip-permissions"));
+        assert!(!is_valid_model_id("-m"));
+        assert!(is_valid_model_id("openai/gpt-6-sol"));
     }
 
     #[test]

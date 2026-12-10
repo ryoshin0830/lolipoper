@@ -132,11 +132,14 @@ If listing models fails, the previous choice is kept.
 When the user picks a new model inside herdr, lolipoper writes `models-state.json` and
 `pi/settings.json`, then checks for running `claude` / `codex` / `pi` harnesses across
 non-panel panes using `herdr api snapshot` / `herdr agent list` and `herdr pane process-info`.
-If any harness is running, a confirmation modal lets the user restart checked panes
-(idle/done harnesses checked by default; working/blocked unchecked by default):
-it sends `/exit` + Enter, polls `herdr pane process-info` until the interactive shell is
-positively confirmed back in the foreground (never sending a resume command on timeout),
-and runs `claude --continue`, `codex resume --last`, or `pi --continue`.
+If any interactive harness is running (matched strictly by foreground binary name/`argv0`/`argv[0]`,
+never arbitrary command-line arguments), a confirmation modal lets the user restart checked panes
+(idle harnesses checked by default; working unchecked; blocked/approval-waiting locked unchecked).
+Before sending anything, lolipoper re-verifies the pane is not blocked and still runs the expected
+harness, then exits without sending `Enter` (`Esc` → `Ctrl+U` → `Ctrl+C`×2 / `Ctrl+D`), polls
+`herdr pane process-info` until every foreground process matches `shell_pid` (fail-closed; never
+running a resume command on timeout), and runs `claude --continue`, `codex resume --last`, or
+`pi --continue`.
 
 ## Key storage
 
