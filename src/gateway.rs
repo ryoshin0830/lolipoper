@@ -103,6 +103,7 @@ pub enum GatewayError {
     RateLimited(Option<u64>),
     Http(u16),
     Network(bool), // true = timeout
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     KeychainLocked,
 }
 
