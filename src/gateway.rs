@@ -35,6 +35,7 @@ struct Data<T> {
 #[derive(Deserialize)]
 struct Model {
     id: String,
+    output_modality: Option<String>,
 }
 
 fn get<T: serde::de::DeserializeOwned>(base: &str, path: &str, key: &str) -> Result<T> {
@@ -58,9 +59,11 @@ pub fn key_info(base: &str, key: &str) -> Result<KeyInfo> {
     get(base, "/v1/key", key)
 }
 
+/// IDs of text models only (`auto` has no `output_modality`, image models are dropped).
 pub fn models(base: &str, key: &str) -> Result<Vec<String>> {
     Ok(get::<Vec<Model>>(base, "/v1/models", key)?
         .into_iter()
+        .filter(|m| m.output_modality.as_deref() == Some("text"))
         .map(|m| m.id)
         .collect())
 }
@@ -152,13 +155,17 @@ mod tests {
     }
 
     #[test]
-    fn models_lists_ids_in_order() {
+    fn models_lists_text_models_in_order() {
         let (base, _rx) = mock::serve(
             1,
             200,
             r#"{"object":"list","data":[{"id":"auto","object":"model","created":0,"owned_by":"x",
-               "output_modality":"text","byokRequired":false,"zdr":false},{"id":"claude-a"}]}"#,
+               "byokRequired":false,"zdr":false},{"id":"claude-a","output_modality":"text"},
+               {"id":"x/image","output_modality":"image"},{"id":"openai/gpt-6-sol","output_modality":"text"}]}"#,
         );
-        assert_eq!(models(&base, "k").unwrap(), vec!["auto", "claude-a"]);
+        assert_eq!(
+            models(&base, "k").unwrap(),
+            vec!["claude-a", "openai/gpt-6-sol"]
+        );
     }
 }

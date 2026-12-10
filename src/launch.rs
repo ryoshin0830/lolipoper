@@ -53,7 +53,7 @@ fn is_ja() -> bool {
 }
 
 /// `default` if the gateway serves it, else the `prefix` model sharing the
-/// longest prefix with it (first in list order on ties).
+/// longest start with it, then the longest end, then first in list order.
 pub fn choose(default: &str, prefix: &str, ids: &[String]) -> Option<String> {
     if ids.iter().any(|i| i == default) {
         return Some(default.to_string());
@@ -64,18 +64,41 @@ pub fn choose(default: &str, prefix: &str, ids: &[String]) -> Option<String> {
             .take_while(|(a, b)| a == b)
             .count()
     };
+    let common_end = |i: &str| {
+        i.bytes()
+            .rev()
+            .zip(default.bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
     ids.iter()
         .enumerate()
         .filter(|(_, i)| i.starts_with(prefix))
-        .max_by_key(|(n, i)| (common(i), std::cmp::Reverse(*n)))
+        .max_by_key(|(n, i)| (common(i), common_end(i), std::cmp::Reverse(*n)))
         .map(|(_, i)| i.clone())
 }
 
+/// Codex's name for a gateway OpenAI model, as the gateway's Codex guide asks:
+/// `openai/gpt-5-6-sol` -> `gpt-5.6-sol` (drop `openai/`, a `-` between digits becomes `.`).
+fn codex_name(id: &str) -> Option<String> {
+    let b = id.strip_prefix("openai/")?.as_bytes();
+    let digit = |i: Option<&u8>| i.is_some_and(u8::is_ascii_digit);
+    Some(
+        (0..b.len())
+            .map(|i| {
+                let dot = b[i] == b'-' && i > 0 && digit(b.get(i - 1)) && digit(b.get(i + 1));
+                if dot { '.' } else { b[i] as char }
+            })
+            .collect(),
+    )
+}
+
 pub fn pick_models(ids: &[String]) -> Models {
+    let codex: Vec<_> = ids.iter().filter_map(|i| codex_name(i)).collect();
     Models {
         claude: choose(CLAUDE_DEFAULT, "claude-", ids),
         claude_haiku: choose(CLAUDE_HAIKU_DEFAULT, "claude-", ids),
-        codex: choose(CODEX_DEFAULT, "gpt-", ids),
+        codex: choose(CODEX_DEFAULT, "gpt-", &codex),
     }
 }
 
@@ -183,8 +206,9 @@ fn herdr_config(old: &str, shell: &str) -> Result<String> {
     Ok(doc.to_string())
 }
 
-/// pi gets its own agent dir: `models.json` from `/v1/models`, and a first-run default model.
-fn write_pi(dir: &Path, ids: &[String]) -> Result<()> {
+/// pi gets its own agent dir: `models.json` from `/v1/models`, and a default model
+/// (`default`, else the first listed) unless pi's saved choice is still served.
+fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
     let pi = dir.join("pi");
     fs::create_dir_all(&pi)?;
     let me = dir.join("bin").join("lolipoper");
@@ -198,17 +222,27 @@ fn write_pi(dir: &Path, ids: &[String]) -> Result<()> {
             "baseUrl": format!("{}/v1", gateway::base_url()),
             "api": "openai-completions",
             "apiKey": format!("!{} token", sq(&me.to_string_lossy())),
+            // pi sends `store: false`, which the gateway rejects with 400 invalid_request.
+            "compat": { "supportsStore": false },
             "models": models,
         }}
     });
     fs::write(pi.join("models.json"), serde_json::to_vec_pretty(&json)?)?;
-    let settings = pi.join("settings.json");
-    if !settings.exists() {
-        let first = ids.iter().find(|i| *i == "auto").or(ids.first());
-        if let Some(m) = first {
-            let s = serde_json::json!({ "defaultProvider": "lolipop", "defaultModel": m });
-            fs::write(settings, serde_json::to_vec_pretty(&s)?)?;
-        }
+    let path = pi.join("settings.json");
+    let mut s = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let keep = match (s["defaultProvider"].as_str(), s["defaultModel"].as_str()) {
+        (Some("lolipop"), Some(m)) => ids.iter().any(|i| i == m),
+        (Some(_), Some(_)) => true,
+        _ => false,
+    };
+    if let (false, Some(m)) = (keep, default.or(ids.first().map(String::as_str))) {
+        s["defaultProvider"] = "lolipop".into();
+        s["defaultModel"] = m.into();
+        fs::write(path, serde_json::to_vec_pretty(&s)?)?;
     }
     Ok(())
 }
@@ -221,7 +255,7 @@ pub fn start(dir: &Path, key_id: &str) -> Result<()> {
         Ok(ids) => {
             state.models = pick_models(&ids);
             state.save(dir)?;
-            write_pi(dir, &ids)?;
+            write_pi(dir, &ids, state.models.claude.as_deref())?;
         }
         Err(e) => eprintln!("lolipoper: could not list models ({e}); keeping the previous choice"),
     }
@@ -279,6 +313,14 @@ fn install_hint(cli: &str) -> String {
     }
 }
 
+fn no_codex_model() -> &'static str {
+    if is_ja() {
+        "lolipoper: ゲートウェイのモデル一覧に OpenAI のモデルが無いため、Codex を起動できません。\n  コンソールでこのキーが使えるモデルを確認してください。"
+    } else {
+        "lolipoper: the gateway lists no OpenAI model for this key, so Codex cannot start.\n  Check which models this key may use in the console."
+    }
+}
+
 /// The real CLI's command line with gateway settings. The key goes only to this process.
 fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Command {
     let mut cmd = Command::new(real);
@@ -293,6 +335,11 @@ fn shim_command(cli: &str, real: &Path, dir: &Path, key: &str, m: &Models) -> Co
             }
             if let Some(x) = &m.claude_haiku {
                 cmd.env("ANTHROPIC_DEFAULT_HAIKU_MODEL", x);
+            }
+            // The gateway reserves balance from max_tokens before each request, and
+            // Claude Code's large default fails with 402 on small balances.
+            if std::env::var_os("CLAUDE_CODE_MAX_OUTPUT_TOKENS").is_none() {
+                cmd.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "8192");
             }
         }
         "codex" => {
@@ -325,6 +372,10 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         std::process::exit(127);
     };
     let state = State::load(dir)?;
+    if cli == "codex" && state.models.codex.is_none() {
+        eprintln!("{}", no_codex_model());
+        std::process::exit(1);
+    }
     let id = state
         .last
         .as_deref()
@@ -448,6 +499,35 @@ mod tests {
         );
         assert_eq!(choose("gpt-6.2-sol", "gpt-", &l).as_deref(), Some("gpt-6"));
         assert_eq!(choose("gpt-6.2-sol", "gpt-", &ids(&["auto"])), None);
+        // Same start, so the matching end (`-sol`) wins over list order.
+        let l = ids(&["gpt-6-astra", "gpt-6-luna", "gpt-6-sol"]);
+        assert_eq!(
+            choose("gpt-6.2-sol", "gpt-", &l).as_deref(),
+            Some("gpt-6-sol")
+        );
+    }
+
+    #[test]
+    fn codex_names_and_pick() {
+        assert_eq!(
+            codex_name("openai/gpt-5-6-sol").as_deref(),
+            Some("gpt-5.6-sol")
+        );
+        assert_eq!(codex_name("openai/gpt-6-sol").as_deref(), Some("gpt-6-sol"));
+        assert_eq!(
+            codex_name("openai/gpt-oss-120b").as_deref(),
+            Some("gpt-oss-120b")
+        );
+        assert_eq!(codex_name("claude-opus-5-5"), None);
+        let m = pick_models(&ids(&[
+            "claude-opus-5-5",
+            "openai/gpt-5-6-sol",
+            "openai/gpt-6-astra",
+            "openai/gpt-6-sol",
+        ]));
+        assert_eq!(m.codex.as_deref(), Some("gpt-6-sol"));
+        assert_eq!(m.claude.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(pick_models(&ids(&["claude-opus-5-5"])).codex, None);
     }
 
     #[test]
@@ -516,6 +596,10 @@ mod tests {
             "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
             Some("claude-h".into())
         )));
+        let cap = ("CLAUDE_CODE_MAX_OUTPUT_TOKENS".into(), Some("8192".into()));
+        // A value the user already set is left alone.
+        let user_set = std::env::var_os("CLAUDE_CODE_MAX_OUTPUT_TOKENS").is_some();
+        assert_eq!(envs.contains(&cap), !user_set);
         assert_eq!(c.get_args().count(), 0);
     }
 
@@ -558,22 +642,31 @@ mod tests {
     fn pi_files() {
         let dir = std::env::temp_dir().join(format!("lolipoper-pi-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        write_pi(&dir, &ids(&["auto", "claude-a"])).unwrap();
-        let m: serde_json::Value =
-            serde_json::from_slice(&fs::read(dir.join("pi/models.json")).unwrap()).unwrap();
-        let p = &m["providers"]["lolipop"];
+        let read = |f: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(dir.join("pi").join(f)).unwrap()).unwrap()
+        };
+        let l = ids(&["a", "claude-a", "claude-b"]);
+        write_pi(&dir, &l, Some("claude-a")).unwrap();
+        let p = &read("models.json")["providers"]["lolipop"];
         assert_eq!(p["baseUrl"], "https://ai-gateway.lolipop.jp/v1");
         assert_eq!(p["models"][1]["id"], "claude-a");
+        assert_eq!(p["compat"]["supportsStore"], false);
         assert!(p["apiKey"].as_str().unwrap().starts_with("!'"));
-        let s: serde_json::Value =
-            serde_json::from_slice(&fs::read(dir.join("pi/settings.json")).unwrap()).unwrap();
-        assert_eq!(s["defaultModel"], "auto");
-        // A later choice made inside pi is kept.
-        fs::write(dir.join("pi/settings.json"), "{}").unwrap();
-        write_pi(&dir, &ids(&["auto"])).unwrap();
+        assert_eq!(read("settings.json")["defaultModel"], "claude-a");
+        // A served choice made inside pi is kept, with pi's other settings.
+        let mine = r#"{"defaultProvider":"lolipop","defaultModel":"claude-b","theme":"x"}"#;
+        fs::write(dir.join("pi/settings.json"), mine).unwrap();
+        write_pi(&dir, &l, Some("claude-a")).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("pi/settings.json")).unwrap(),
-            "{}"
+            mine
+        );
+        // A model the gateway no longer serves (e.g. the old `auto`) is replaced.
+        write_pi(&dir, &ids(&["a", "claude-a"]), None).unwrap();
+        let s = read("settings.json");
+        assert_eq!(
+            (s["defaultModel"].as_str(), s["theme"].as_str()),
+            (Some("a"), Some("x"))
         );
         fs::remove_dir_all(dir).unwrap();
     }

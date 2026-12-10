@@ -31,6 +31,8 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 - API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/` (mode 0600) on Linux.
 - The key is read only when `claude` / `codex` / `pi` starts. It is not exported to your shell.
 - No telemetry.
+- Claude Code's output limit is set to 8192 tokens (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`). The gateway reserves the cost of the output limit from your balance before each request, so Claude Code's large default can fail with `402 Insufficient balance` on a small balance. If you set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` yourself, lolipoper keeps your value.
+  Claude Code の出力上限を 8192 トークンにします。ゲートウェイはリクエストの前に出力上限ぶんの料金を残高から見積もるため、既定の大きな上限だと残高が少ないときに 402 になります。`CLAUDE_CODE_MAX_OUTPUT_TOKENS` を自分で設定していれば、その値を使います。
 
 See [docs/design.md](docs/design.md) for details.
 

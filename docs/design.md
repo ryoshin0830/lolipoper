@@ -59,6 +59,11 @@ working after an `npx` cache is cleaned.
 - `ANTHROPIC_API_KEY` is removed from the child environment. The gateway rejects requests
   that carry more than one auth header, so `apiKeyHelper` (which sends two) is not used.
 - Model: `ANTHROPIC_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL` (see Models).
+- `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`, unless the user already set it. Before each request
+  the gateway reserves "input × price + max_tokens × output price" from the balance and
+  returns 402 when that is short ([limits](https://ai-gateway.lolipop.jp/docs/api-reference/limits)).
+  Claude Code's large default output limit, times its parallel requests, fails on a
+  balance of a few hundred yen. To use another value, set the variable yourself.
 
 ### Codex CLI
 
@@ -71,7 +76,8 @@ Configured only with `-c` overrides on the command line; `~/.codex` is not writt
 
 `auth.command` prints the key on stdout when Codex asks for it, so the key is not in any
 environment variable.
-- Model: `-c model="<id>"` (see Models).
+- Model: `-c model="<id>"` (see Models). If the gateway lists no OpenAI model, the shim
+  says so and exits instead of starting Codex with a model the gateway would refuse.
 
 ### pi
 
@@ -80,9 +86,12 @@ pi reads its config from an agent directory, which can be moved with
 `models.json` generated from `GET /v1/models`. `~/.pi` is not read or written, so model
 changes made inside lolipoper (which pi saves to `settings.json`) stay inside lolipoper.
 The provider (`lolipop`, `openai-completions` API) uses pi's `!command` form for
-`apiKey` to call `lolipoper token`. pi has no default model of its own here, so on the
-first start lolipoper writes `settings.json` with `auto` (or the first listed model);
-after that, choices made with `/model` are kept.
+`apiKey` to call `lolipoper token`, and sets `compat.supportsStore = false`: pi sends
+`store: false` by default, which the gateway rejects with `400 invalid_request`.
+pi has no default model of its own here, so lolipoper writes `defaultModel` in
+`settings.json` when it is missing or no longer served: the model picked for Claude Code,
+else the first listed model. (`auto` is not used: it is not a text model in the list and
+may route a coding agent to a small model.) Other choices made with `/model` are kept.
 
 ## Gateway API
 
@@ -93,14 +102,23 @@ Base URL is fixed to `https://ai-gateway.lolipop.jp`. Only debug builds read
   `data` has `label`, `limit`, `limit_remaining`, `limit_reset`, `include_byok_in_limit`,
   `budgets`, `effective_budget`, `usage`, `expires_at`.
 - `GET /v1/models` — `{ object: "list", data: [{ id, object, created, owned_by,
-  output_modality, byokRequired, zdr }] }`. The first entry is `auto`.
+  output_modality, byokRequired, zdr }] }`. The first entry is `auto`. lolipoper keeps
+  only models with `output_modality == "text"` (this drops `auto`, image and other models).
 
 ## Models
 
 At launch lolipoper calls `GET /v1/models`. For each CLI, if the CLI's own default model
 is in the list it is used as is; otherwise the model with the same prefix (`claude-` for
-Claude Code, `gpt-` for Codex) that shares the longest start with the default is chosen.
+Claude Code, `gpt-` for Codex) that shares the longest start with the default is chosen,
+then the longest end, then the first in list order.
 Users switch models with each CLI's `/model`.
+
+The gateway lists OpenAI models as `openai/` plus hyphens (`openai/gpt-5-6-sol`), but its
+[Codex guide](https://ai-gateway.lolipop.jp/docs/guides/sdks/codex) asks for Codex's own
+names (`gpt-5.6-sol`). For Codex, lolipoper takes only `openai/` models, drops `openai/`
+and turns a `-` between two digits into `.` (`openai/gpt-6-sol` → `gpt-6-sol`), then picks
+as above. With Codex's default `gpt-6.2-sol` missing, `gpt-6-sol` is chosen over
+`gpt-6-astra` by its matching end.
 
 The defaults are pinned in the source and updated by pull request, like herdr:
 `claude-opus-5-5` / `claude-haiku-5-5` (Claude Code's documented default) and
