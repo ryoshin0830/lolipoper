@@ -257,11 +257,27 @@ impl PanelApp {
         if self.ja { ja } else { en }
     }
 
+    /// Lists matching models prioritized for daily use: active models (`◉`) first,
+    /// then Claude (`[C  P]`), then Codex (`[ X P]`), then other pi-only (`[   P]`),
+    /// preserving gateway order within each tier.
     pub fn filtered_models(&self) -> Vec<&String> {
-        self.catalog
+        let mut items: Vec<&String> = self
+            .catalog
             .iter()
             .filter(|id| self.filter.matches(id) && smart_case_contains(id, &self.search))
-            .collect()
+            .collect();
+        items.sort_by_key(|id| {
+            if self.is_model_active(id) {
+                0
+            } else {
+                match ModelCompat::of(id) {
+                    ModelCompat::ClaudePi => 1,
+                    ModelCompat::CodexPi => 2,
+                    ModelCompat::PiOnly => 3,
+                }
+            }
+        });
+        items
     }
 
     fn sync_selection(&mut self) {
@@ -1538,5 +1554,55 @@ mod tests {
         assert!(pop.contains("現在 C:"), "{pop}");
         assert!(pop.contains("Esc"), "{pop}");
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), PanelAction::Close);
+    }
+
+    #[test]
+    fn models_list_prioritizes_active_then_claude_codex_then_others() {
+        let st = State::default();
+        // Gateway returns alphabetical list starting with alibaba/..., burying active models.
+        let catalog = vec![
+            "alibaba/qwen-3".into(),
+            "amazon/nova-lite".into(),
+            "claude-haiku-5-5".into(),
+            "claude-opus-5-5".into(),
+            "google/gemini-2.5-pro".into(),
+            "openai/gpt-5-6-sol".into(),
+            "openai/gpt-6-sol".into(),
+        ];
+        let mut app = PanelApp::new(
+            true,
+            PanelMode::Models,
+            false,
+            &st,
+            launch::pick_models(&catalog),
+            None,
+            catalog,
+        );
+        let ordered: Vec<&str> = app
+            .filtered_models()
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "claude-opus-5-5",
+                "openai/gpt-6-sol",
+                "claude-haiku-5-5",
+                "openai/gpt-5-6-sol",
+                "alibaba/qwen-3",
+                "amazon/nova-lite",
+                "google/gemini-2.5-pro",
+            ]
+        );
+        // Rendered docked pane shows active models at the top instead of alibaba/...
+        let docked = render_panel(&mut app, 34, 10);
+        let opus_pos = docked.find("◉ claude-opus-5-5").expect(&docked);
+        let gpt_pos = docked.find("◉ openai/gpt-6-sol").expect(&docked);
+        assert!(opus_pos < gpt_pos, "{docked}");
+        // Same ordering applies in Ctrl+B m popup.
+        app.popup = true;
+        let pop = render_panel(&mut app, 60, 14);
+        assert!(pop.find("◉ claude-opus-5-5").unwrap() < pop.find("claude-haiku-5-5").unwrap());
     }
 }

@@ -644,7 +644,16 @@ pub fn prepare_session(dir: &Path) -> Result<()> {
     ensure_herdr(dir)?;
     let env_shell = std::env::var("SHELL").ok();
     let user_shell = resolve_user_shell(dir, env_shell.as_deref());
-    prepare(dir, &user_shell)
+    prepare(dir, &user_shell)?;
+    // If a lolipoper herdr server is already running (e.g. upgraded from 0.1.x), reload
+    // config.toml so new keybindings, tab-bar status, and default_shell take effect immediately.
+    let _ = herdr_cli(dir)
+        .args(["server", "reload-config"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
 }
 
 fn wrap_exec_error(err: std::io::Error, path: &Path) -> Box<dyn std::error::Error + Send + Sync> {
@@ -882,6 +891,9 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
             let Some(snap) = inspect_snapshot(dir) else {
                 return Ok(());
             };
+            if snap.area_w == 0 {
+                continue;
+            }
             if !snap.all_panels.is_empty() {
                 if snap
                     .all_panels
