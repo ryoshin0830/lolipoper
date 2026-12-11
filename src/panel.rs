@@ -4,13 +4,14 @@
 //! Security & SRE invariants (N-01..N-05, SRE 3.1/3.2):
 //! - Never keeps raw API keys in memory across polls; reads from key storage per request.
 //! - Read-only with respect to `state.json` (no key add/delete/secret input inside herdr).
-//! - Stops auto-polling on 401/403 or when idle/detached; backs off with jitter.
+//! - Pauses API-key polling when idle/detached and backs off on errors.
+//! - Reads management data from cache and delegates refreshes to a separate process.
 
 use crate::browser;
 use crate::gateway::{self, BudgetState, GatewayError, KeyInfo};
 use crate::launch::{self, HarnessStatus, RunningHarness, SessionSummary};
 use crate::mgmt;
-use crate::store::{self, MgmtCache, MgmtKeyMeta, Models, SavedKey, State, StatusCache};
+use crate::store::{self, MgmtCache, MgmtKeyMeta, MgmtMeta, Models, SavedKey, State, StatusCache};
 use crate::theme::{self, Theme};
 use crate::tui::{SPINNER, format_expiry, handle_list_nav, poll_tui_step, truncate_width, yen};
 use crate::{Result, is_ja};
@@ -25,6 +26,7 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 use unicode_width::UnicodeWidthStr;
@@ -168,7 +170,7 @@ pub struct PanelApp {
     pub key_id: String,
     pub key_label: String,
     pub active_saved_key: Option<SavedKey>,
-    pub mgmt_account_id: Option<String>,
+    pub mgmt: Option<MgmtMeta>,
     pub mgmt_cache: Option<MgmtCache>,
     pub key_info: Option<KeyInfo>,
     pub key_error: Option<GatewayError>,
@@ -209,7 +211,6 @@ impl PanelApp {
     ) -> Self {
         let key_id = state.last.clone().unwrap_or_default();
         let active_saved_key = state.keys.iter().find(|k| k.id == key_id).cloned();
-        let mgmt_account_id = state.mgmt.as_ref().map(|m| m.account_id.clone());
         let mut key_label = state.key_label(&key_id).unwrap_or(&key_id).to_string();
         let (key_info, key_updated_at) = match cached_status.filter(|c| c.key_id == key_id) {
             Some(c) => {
@@ -231,7 +232,7 @@ impl PanelApp {
             key_id,
             key_label,
             active_saved_key,
-            mgmt_account_id,
+            mgmt: state.mgmt.clone(),
             mgmt_cache: None,
             key_info,
             key_error: None,
@@ -272,8 +273,8 @@ impl PanelApp {
     }
 
     fn valid_mgmt_cache(&self) -> Option<&MgmtCache> {
-        let acc = self.mgmt_account_id.as_deref()?;
-        self.mgmt_cache.as_ref().filter(|c| c.account_id == acc)
+        let meta = self.mgmt.as_ref()?;
+        self.mgmt_cache.as_ref().filter(|c| c.belongs_to(meta))
     }
 
     fn matched_mgmt_key(&self) -> Option<&MgmtKeyMeta> {
@@ -718,7 +719,8 @@ impl PanelApp {
     fn render_sidebar(&mut self, f: &mut Frame, area: Rect) {
         let compact = area.height < 18 || area.width < 26;
         let show_inline_guide = area.height >= 26 && area.width >= 28;
-        let gw_h = self.gateway_height(compact);
+        let cost_rows = self.mgmt_cost_rows(area.width as usize);
+        let gw_h = self.gateway_height(compact, cost_rows.len() as u16);
         let [gw_a, gap_a, models_a] = Layout::vertical([
             Constraint::Length(gw_h),
             Constraint::Length(u16::from(!compact)),
@@ -726,7 +728,7 @@ impl PanelApp {
         ])
         .areas(area);
         let _ = gap_a;
-        self.render_gateway_section(f, gw_a, compact);
+        self.render_gateway_section(f, gw_a, compact, cost_rows);
         self.render_models_section(f, models_a, compact, true, show_inline_guide);
     }
 
@@ -759,7 +761,7 @@ impl PanelApp {
         self.render_models_section(f, body_a, compact, false, false);
     }
 
-    fn gateway_height(&self, compact: bool) -> u16 {
+    fn gateway_height(&self, compact: bool, cost_rows: u16) -> u16 {
         if compact {
             return 4;
         }
@@ -771,24 +773,26 @@ impl PanelApp {
         let Some(info) = &self.key_info else {
             return 4;
         };
-        let mgmt_row = u16::from(self.valid_mgmt_cache().is_some());
         let stale = u16::from(self.key_error.is_some());
         match info.budget_state() {
-            BudgetState::NoLimit => 5 + mgmt_row + stale,
-            _ => 7 + mgmt_row + stale,
+            BudgetState::NoLimit => 5 + cost_rows + stale,
+            _ => 7 + cost_rows + stale,
         }
     }
 
-    fn mgmt_cost_row(&self, stale: bool, val_w: usize) -> Option<Line<'static>> {
-        let cache = self.valid_mgmt_cache()?;
+    fn mgmt_cost_rows(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(cache) = self.valid_mgmt_cache() else {
+            return Vec::new();
+        };
+        let val_w = width.saturating_sub(10);
         if cache.auth_error.is_some() {
-            return Some(self.kv_row(
+            return vec![self.kv_row(
                 "管理連携",
                 "Mgmt",
                 self.s("トークン無効 (再起動後 t)", "Token invalid (t on launch)"),
                 self.theme.status_warn,
                 val_w,
-            ));
+            )];
         }
         let Some(org_cost) = &cache.org_cost else {
             let status = if cache.rate_limited {
@@ -796,50 +800,56 @@ impl PanelApp {
             } else {
                 self.s("取得できません", "Unavailable")
             };
-            return Some(self.kv_row("費用", "Cost", status, self.theme.status_warn, val_w));
+            return vec![self.kv_row("費用", "Cost", status, self.theme.status_warn, val_w)];
         };
-        let (ja_k, en_k, cost) = if let Some(key) = self.matched_mgmt_key() {
-            (
-                "PJ費用",
-                "Proj cost",
-                cache
-                    .project_costs
-                    .get(&key.project_id)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        } else {
-            ("組織費用", "Org cost", org_cost.clone())
+        let project_cost = self.matched_mgmt_key().map(|key| {
+            cache
+                .project_costs
+                .get(&key.project_id)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let (ja_k, en_k, cost) = match &project_cost {
+            Some(cost) => ("PJ費用", "Proj cost", cost),
+            None => ("組織費用", "Org cost", org_cost),
         };
         let (today, month) = (yen(cost.today_jpy), yen(cost.month_jpy));
-        let val = if self.ja {
-            format!("今日{today} / 月{month}")
+        let today = if self.ja {
+            format!("今日{today}")
         } else {
-            format!("{today} / Mo {month}")
+            today
         };
-        let suffix = if cache.rate_limited {
-            self.s(" (制限中)", " (rate limited)")
-        } else if cache
+        let month = format!("{}{month}", self.s("月", "Mo "));
+        let mut value = format!("{today} / {month}");
+        if cache.rate_limited {
+            let mut rows = vec![self.kv_row(
+                ja_k,
+                en_k,
+                self.s("レート制限中", "Rate limited"),
+                self.theme.status_warn,
+                val_w,
+            )];
+            if value.width() > width {
+                rows.extend([today, month].map(|text| Line::styled(text, self.theme.text_muted)));
+            } else {
+                rows.push(Line::styled(value, self.theme.text_muted));
+            }
+            return rows;
+        }
+        let cached = self.s(" (キャッシュ)", " (cached)");
+        if cache
             .cost_updated_at
-            .is_some_and(|at| store::now_unix().saturating_sub(at) >= 300)
-            && val.width() + self.s(" (キャッシュ)", " (cached)").width() <= val_w
+            .is_some_and(|at| store::now_unix().saturating_sub(at) >= mgmt::REFRESH_SECS)
+            && value.width() + cached.width() <= val_w
         {
-            self.s(" (キャッシュ)", " (cached)")
-        } else {
-            ""
-        };
-        let budget = val_w.saturating_sub(suffix.width());
-        let val = if cache.rate_limited && budget < 10 {
-            suffix.trim().to_owned()
-        } else {
-            format!("{}{suffix}", truncate_width(&val, budget))
-        };
-        let style = if stale || cache.rate_limited {
+            value.push_str(cached);
+        }
+        let style = if self.key_error.is_some() {
             self.theme.text_muted
         } else {
             self.theme.text_primary
         };
-        Some(self.kv_row(ja_k, en_k, &val, style, val_w))
+        vec![self.kv_row(ja_k, en_k, &value, style, val_w)]
     }
 
     fn kv_row(&self, ja: &str, en: &str, val: &str, style: Style, val_w: usize) -> Line<'static> {
@@ -847,7 +857,13 @@ impl PanelApp {
             .kv_line(self.s(ja, en), 10, val, style, val_w + 10)
     }
 
-    fn render_gateway_section(&self, f: &mut Frame, area: Rect, compact: bool) {
+    fn render_gateway_section(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        compact: bool,
+        cost_rows: Vec<Line<'static>>,
+    ) {
         let w = area.width as usize;
         let val_w = w.saturating_sub(10).max(8);
         let spin = SPINNER[self.tick % SPINNER.len()];
@@ -1018,7 +1034,6 @@ impl PanelApp {
             Line::styled(truncate_width(&msg, w), self.theme.status_warn)
         });
 
-        let cost_row = self.mgmt_cost_row(stale, val_w);
         if info.budget_state() == BudgetState::NoLimit {
             let u_val = if self.ja {
                 format!("{} (上限なし)", yen(usage))
@@ -1037,7 +1052,7 @@ impl PanelApp {
                 ),
                 exp_row,
             ];
-            lines.extend(cost_row);
+            lines.extend(cost_rows);
             lines.push(model_row);
             lines.extend(offline_row);
             f.render_widget(Paragraph::new(lines), area);
@@ -1082,7 +1097,7 @@ impl PanelApp {
             self.kv_row("利用", "Used", &used_val, self.theme.text_muted, val_w),
             exp_row,
         ];
-        bot.extend(cost_row);
+        bot.extend(cost_rows);
         bot.push(model_row);
         bot.extend(offline_row);
 
@@ -2223,6 +2238,19 @@ fn spawn_restart_harnesses(
     });
 }
 
+fn spawn_mgmt_refresh(dir: &Path, manual: bool) -> Result<Child> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("--dir").arg(dir).arg("mgmt-refresh");
+    if manual {
+        command.arg("--manual");
+    }
+    Ok(command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
 pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let mode = match mode_str {
         "sidebar" | "status" | "combined" => PanelMode::Sidebar,
@@ -2274,6 +2302,8 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
         let mut dirty = true;
         let mut last_tick = Instant::now();
         let mut last_mtime_check = Instant::now();
+        let mut next_mgmt_at = last_mtime_check + Duration::from_secs(mgmt::REFRESH_SECS);
+        let mut mgmt_refresh: Option<Child> = None;
 
         loop {
             let now = Instant::now();
@@ -2305,7 +2335,6 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 if sm != last_state_mtime {
                     last_state_mtime = sm;
                     if let Ok(st) = State::load(dir) {
-                        app.mgmt_account_id = st.mgmt.as_ref().map(|m| m.account_id.clone());
                         if let Some(new_id) = st.last.as_deref() {
                             app.active_saved_key = st.keys.iter().find(|k| k.id == new_id).cloned();
                             if new_id != app.key_id {
@@ -2318,6 +2347,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                                 sched.next_models_at = now;
                             }
                         }
+                        app.mgmt = st.mgmt;
                         dirty = true;
                     }
                 }
@@ -2332,6 +2362,21 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     last_mgmt_mtime = mgm;
                     app.mgmt_cache = store::load_mgmt_cache(dir);
                     dirty = true;
+                }
+            }
+
+            if let Some(child) = &mut mgmt_refresh
+                && !matches!(child.try_wait(), Ok(None))
+            {
+                mgmt_refresh = None;
+            }
+            if wants_key && app.mgmt.is_some() && mgmt_refresh.is_none() && now >= next_mgmt_at {
+                next_mgmt_at = now + Duration::from_secs(mgmt::REFRESH_SECS);
+                if app
+                    .valid_mgmt_cache()
+                    .is_none_or(|cache| cache.can_auto_refresh(store::now_unix()))
+                {
+                    mgmt_refresh = spawn_mgmt_refresh(dir, false).ok();
                 }
             }
 
@@ -2459,6 +2504,10 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     if sched.can_manual_refresh(now) {
                         sched.last_manual_refresh = Some(now);
                         sched.auth_stopped = false;
+                        if wants_key && app.mgmt.is_some() && mgmt_refresh.is_none() {
+                            next_mgmt_at = now + Duration::from_secs(mgmt::REFRESH_SECS);
+                            mgmt_refresh = spawn_mgmt_refresh(dir, true).ok();
+                        }
                         if wants_key && !app.key_fetching && !app.key_id.is_empty() {
                             app.key_fetching = true;
                             spawn_fetch_key(dir.to_path_buf(), app.key_id.clone(), tx.clone());
@@ -2506,8 +2555,11 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     return Ok(());
                 }
                 PanelAction::OpenConsole => {
-                    let notice =
-                        browser::open_console_toast(app.mgmt_account_id.as_deref(), false, ja);
+                    let notice = browser::open_console_toast(
+                        app.mgmt.as_ref().map(|m| m.account_id.as_str()),
+                        false,
+                        ja,
+                    );
                     if !notice.1 && app.mode == PanelMode::GuidePopup {
                         return Ok(());
                     }
@@ -2958,6 +3010,7 @@ mod tests {
             }],
             last: Some("k1".into()),
             mgmt: Some(store::MgmtMeta {
+                revision: String::new(),
                 account_id: acc.into(),
                 display_name: "Example Org".into(),
             }),
@@ -2999,6 +3052,7 @@ mod tests {
             },
         );
         app.mgmt_cache = Some(MgmtCache {
+            keys_complete: true,
             account_id: acc.into(),
             display_name: "Example Org".into(),
             keys: vec![store::MgmtKeyMeta {
@@ -3028,6 +3082,23 @@ mod tests {
         assert!(en_out.contains("Proj cost"), "{en_out}");
         assert!(en_out.contains("¥85 / Mo ¥1,240"), "{en_out}");
         assert!(en_out.contains("o console"), "{en_out}");
+
+        let cache = app.mgmt_cache.as_mut().unwrap();
+        cache.rate_limited = true;
+        cache.project_costs.insert(
+            pj.into(),
+            store::CostTotals {
+                today_jpy: 125.50,
+                month_jpy: 1_245.75,
+            },
+        );
+        for (ja, status) in [(true, "レート制限中"), (false, "Rate limited")] {
+            app.ja = ja;
+            let limited = render_panel(&mut app, 42, 34);
+            for expected in [status, "¥125.50", "¥1,245.75"] {
+                assert!(limited.contains(expected), "{limited}");
+            }
+        }
 
         // `o` triggers OpenConsole from Sidebar and from inline guide.
         assert_eq!(

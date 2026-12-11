@@ -96,6 +96,17 @@ pub fn harden_dir_tree(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens a stable lock file. Keep the returned handle alive for the duration of the lock.
+pub fn open_lock(dir: &Path, name: &str) -> Result<fs::File> {
+    ensure_private_dir(dir)?;
+    Ok(fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(name))?)
+}
+
 /// Atomically writes to `path` via a unique sibling temp file (`create_new`, `mode`).
 pub fn atomic_write_with<T>(
     path: &Path,
@@ -166,6 +177,8 @@ pub struct SavedKey {
 pub struct MgmtMeta {
     pub account_id: String,
     #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
     pub display_name: String,
 }
 
@@ -202,6 +215,12 @@ pub struct CostTotals {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MgmtCache {
     #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub keys_complete: bool,
+    #[serde(default)]
+    pub retry_at: u64,
+    #[serde(default)]
     pub account_id: String,
     #[serde(default)]
     pub display_name: String,
@@ -220,6 +239,14 @@ pub struct MgmtCache {
 }
 
 impl MgmtCache {
+    pub fn belongs_to(&self, meta: &MgmtMeta) -> bool {
+        self.account_id == meta.account_id && self.revision == meta.revision
+    }
+
+    pub fn can_auto_refresh(&self, now: u64) -> bool {
+        self.auth_error.is_none() && self.retry_at <= now
+    }
+
     /// Matches a saved API key to management API key metadata:
     /// 1. Exact `remote_key_id` match (for keys issued via lolipoper).
     /// 2. Unique `key_alias == saved.label` match across all projects (avoids ambiguous binding
@@ -234,7 +261,7 @@ impl MgmtCache {
                         .is_none_or(|pid| k.project_id == pid)
             });
         }
-        if saved.label.is_empty() {
+        if !self.keys_complete || saved.label.is_empty() {
             return None;
         }
         let mut iter = self.keys.iter().filter(|k| k.key_alias == saved.label);
@@ -379,8 +406,20 @@ impl State {
         Ok(st)
     }
 
-    pub fn save_mgmt_token(&mut self, dir: &Path, token: &str, meta: MgmtMeta) -> Result<()> {
-        let previous = self.mgmt.replace(meta);
+    pub fn save_mgmt_token(
+        &mut self,
+        dir: &Path,
+        token: &str,
+        account_id: &str,
+        display_name: &str,
+    ) -> Result<()> {
+        let lock = open_lock(dir, "mgmt.lock")?;
+        lock.lock()?;
+        let previous = self.mgmt.replace(MgmtMeta {
+            account_id: account_id.into(),
+            display_name: display_name.into(),
+            revision: new_id()?,
+        });
         if let Err(e) = self.save(dir) {
             self.mgmt = previous;
             return Err(e);
@@ -390,18 +429,25 @@ impl State {
             self.save(dir)?;
             return Err(e);
         }
+        // The previous cache's revision is invalid even if cleanup fails.
+        let _ = remove_mgmt_cache(dir);
         Ok(())
     }
 
     pub fn delete_mgmt_token(&mut self, dir: &Path) -> Result<()> {
-        secret::delete(dir, MGMT_TOKEN_SLOT)?;
-        remove_mgmt_cache(dir)?;
+        let lock = open_lock(dir, "mgmt.lock")?;
+        lock.lock()?;
         let previous = self.mgmt.take();
         if let Err(e) = self.save(dir) {
             self.mgmt = previous;
             return Err(e);
         }
-        Ok(())
+        if let Err(e) = secret::delete(dir, MGMT_TOKEN_SLOT) {
+            self.mgmt = previous;
+            self.save(dir)?;
+            return Err(e);
+        }
+        remove_mgmt_cache(dir)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -572,9 +618,11 @@ pub fn load_mgmt_cache(dir: &Path) -> Option<MgmtCache> {
         return None;
     }
     c.display_name = crate::gateway::sanitize_text(&c.display_name, 128);
+    let key_count = c.keys.len();
     c.keys.retain(|k| {
         crate::browser::is_valid_id(&k.key_id) && crate::browser::is_valid_id(&k.project_id)
     });
+    c.keys_complete &= c.keys.len() == key_count;
     for k in &mut c.keys {
         k.key_alias = crate::gateway::sanitize_text(&k.key_alias, 128);
         k.next_budget_reset_at = k
@@ -617,7 +665,7 @@ pub fn remove_mgmt_cache(dir: &Path) -> Result<()> {
     }
 }
 
-/// Reads the optional management token (used strictly by the outer launcher, never panels/shims).
+/// Reads the optional management token for the launcher and the refresh command.
 pub fn get_mgmt_token(dir: &Path) -> std::result::Result<SecretString, GatewayError> {
     secret::get_typed(dir, MGMT_TOKEN_SLOT)
 }
@@ -649,7 +697,16 @@ mod secret {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    const SERVICE: &str = "lolipoper";
+    pub(super) fn service(dir: &Path, id: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        if id == super::MGMT_TOKEN_SLOT {
+            let dir = dir.canonicalize()?;
+            let hash = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+            Ok(format!("lolipoper-mgmt-{}", crate::hex_encode(&hash)))
+        } else {
+            Ok("lolipoper".into())
+        }
+    }
 
     #[cfg(debug_assertions)]
     fn use_file_backend() -> bool {
@@ -662,11 +719,12 @@ mod secret {
             return super::file_secret::set(dir, id, value, allow_update);
         }
         validate_slot(id)?;
+        let service = service(dir, id)?;
         let hex = SecretString::new(crate::hex_encode(value.as_bytes()));
         // `-U` is only permitted for the fixed singleton `mgmt-token` slot; API keys omit `-U` (S-06).
         let u_flag = if allow_update { "-U " } else { "" };
         let cmd_line = SecretString::new(format!(
-            "add-generic-password {u_flag}-s {SERVICE} -a {id} -X {}\n",
+            "add-generic-password {u_flag}-s {service} -a {id} -X {}\n",
             &*hex
         ));
         drop(hex);
@@ -698,10 +756,10 @@ mod secret {
         if use_file_backend() {
             return super::file_secret::get_typed(dir, id);
         }
-        let _ = dir;
         validate_slot(id).map_err(|_| GatewayError::InvalidKey)?;
+        let service = service(dir, id).map_err(|_| GatewayError::Network(false))?;
         let out = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", SERVICE, "-a", id, "-w"])
+            .args(["find-generic-password", "-s", &service, "-a", id, "-w"])
             .stderr(Stdio::piped())
             .output()
             .map_err(|_| GatewayError::Network(false))?;
@@ -735,10 +793,10 @@ mod secret {
         if use_file_backend() {
             return super::file_secret::delete(dir, id);
         }
-        let _ = dir;
         validate_slot(id)?;
+        let service = service(dir, id)?;
         let out = Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-s", SERVICE, "-a", id])
+            .args(["delete-generic-password", "-s", &service, "-a", id])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()?;
@@ -1037,9 +1095,34 @@ pub mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn management_keychain_service_is_scoped_to_config_directory() {
+        let root = tmpdir("keychain-scope");
+        let first = root.join("first");
+        let second = root.join("second");
+        let alias = root.join("alias");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let first_service = secret::service(&first, MGMT_TOKEN_SLOT).unwrap();
+        assert_ne!(
+            first_service,
+            secret::service(&second, MGMT_TOKEN_SLOT).unwrap()
+        );
+        assert_eq!(
+            first_service,
+            secret::service(&alias, MGMT_TOKEN_SLOT).unwrap()
+        );
+        assert_ne!(first_service, secret::service(&first, "k1").unwrap());
+        assert!(validate_id(MGMT_TOKEN_SLOT).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn mgmt_cache_match_key_and_state_mgmt_validation() {
-        let cache = MgmtCache {
+        let mut cache = MgmtCache {
+            keys_complete: true,
             account_id: "acc_01".into(),
             display_name: "Example Org".into(),
             keys: vec![
@@ -1101,11 +1184,15 @@ pub mod tests {
             project_id: None,
         };
         assert!(cache.match_key(&ambiguous).is_none());
+        cache.keys_complete = false;
+        assert!(cache.match_key(&by_alias).is_none());
+        assert!(cache.match_key(&by_id).is_some());
 
         // State::load rejects tampered mgmt.account_id and preserves valid mgmt metadata.
         let dir = tmpdir("mgmt-meta");
         let st = State {
             mgmt: Some(MgmtMeta {
+                revision: String::new(),
                 account_id: "acc_01JXYZ".into(),
                 display_name: "Example Org".into(),
             }),

@@ -13,13 +13,15 @@
 
 use crate::browser;
 use crate::gateway::{self, GatewayError};
-use crate::store::{CostTotals, MgmtCache, MgmtKeyMeta, MgmtProject};
+use crate::store::{self, CostTotals, MgmtCache, MgmtKeyMeta, MgmtProject, State};
 use crate::{Result, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 
 const MAX_PROJECTS: usize = 50;
+pub const REFRESH_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenParseError {
@@ -199,7 +201,6 @@ pub struct AccountInfo {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectsResp {
-    #[serde(default)]
     projects: Vec<ProjectItem>,
 }
 
@@ -225,7 +226,6 @@ struct ProjectItemMeta {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KeysResp {
-    #[serde(default)]
     keys: Vec<RemoteKeyItem>,
 }
 
@@ -334,6 +334,14 @@ pub fn list_projects(
     token: &str,
     account_id: &str,
 ) -> std::result::Result<Vec<MgmtProject>, GatewayError> {
+    projects_for_snapshot(base, token, account_id).map(|(projects, _)| projects)
+}
+
+fn projects_for_snapshot(
+    base: &str,
+    token: &str,
+    account_id: &str,
+) -> std::result::Result<(Vec<MgmtProject>, bool), GatewayError> {
     if !browser::is_valid_id(account_id) {
         return Err(GatewayError::InvalidKey);
     }
@@ -342,7 +350,8 @@ pub fn list_projects(
         &format!("/console/v1/accounts/{account_id}/projects"),
         token,
     )?;
-    Ok(resp
+    let count = resp.projects.len();
+    let projects: Vec<_> = resp
         .projects
         .into_iter()
         .filter(|p| {
@@ -362,15 +371,17 @@ pub fn list_projects(
                 key_count: p.metadata.and_then(|m| m.key_count),
             }
         })
-        .collect())
+        .collect();
+    let complete = projects.len() == count;
+    Ok((projects, complete))
 }
 
-pub fn list_project_keys(
+fn list_project_keys(
     base: &str,
     token: &str,
     account_id: &str,
     project_id: &str,
-) -> std::result::Result<Vec<MgmtKeyMeta>, GatewayError> {
+) -> std::result::Result<(Vec<MgmtKeyMeta>, bool), GatewayError> {
     if !browser::is_valid_id(account_id) || !browser::is_valid_id(project_id) {
         return Err(GatewayError::InvalidKey);
     }
@@ -379,7 +390,8 @@ pub fn list_project_keys(
         &format!("/console/v1/accounts/{account_id}/projects/{project_id}/keys"),
         token,
     )?;
-    Ok(resp
+    let count = resp.keys.len();
+    let keys: Vec<_> = resp
         .keys
         .into_iter()
         .filter(|k| browser::is_valid_id(&k.key_id))
@@ -396,7 +408,9 @@ pub fn list_project_keys(
                 .map(|s| gateway::sanitize_text(&s, 64)),
             expires_at: k.expires_at.map(|s| gateway::sanitize_text(&s, 64)),
         })
-        .collect())
+        .collect();
+    let complete = keys.len() == count;
+    Ok((keys, complete))
 }
 
 fn aggregate_activity(
@@ -455,7 +469,7 @@ pub fn get_activity_costs(
 
 /// Fetches account, projects, per-project keys, and JST month/today activity costs into a
 /// non-secret `MgmtCache` snapshot (preserving previous costs on activity 429).
-pub fn fetch_snapshot(
+fn fetch_snapshot(
     base: &str,
     token: &str,
     account_id: &str,
@@ -463,24 +477,32 @@ pub fn fetch_snapshot(
     now_unix: u64,
 ) -> std::result::Result<MgmtCache, GatewayError> {
     let acct = get_account(base, token, account_id)?;
-    let projects = list_projects(base, token, &acct.account_id)?;
+    let (projects, mut keys_complete) = projects_for_snapshot(base, token, &acct.account_id)?;
     let mut keys = Vec::new();
+    let mut project_retry_at = 0;
     for p in &projects {
         match list_project_keys(base, token, &acct.account_id, &p.project_id) {
-            Ok(mut pkeys) => keys.append(&mut pkeys),
+            Ok((mut pkeys, complete)) => {
+                keys_complete &=
+                    complete && p.key_count.is_none_or(|count| pkeys.len() as u64 >= count);
+                keys.append(&mut pkeys);
+            }
             Err(e @ GatewayError::Auth(_)) => return Err(e),
-            Err(_) => {}
+            Err(error) => {
+                keys_complete = false;
+                project_retry_at = project_retry_at.max(retry_at(&error, now_unix));
+            }
         }
     }
-    let (org_cost, project_costs, cost_updated_at, rate_limited) =
+    let (org_cost, project_costs, cost_updated_at, retry_at) =
         match get_activity_costs(base, token, &acct.account_id, now_unix) {
-            Ok((org, by_proj)) => (Some(org), by_proj, Some(now_unix), false),
+            Ok((org, by_proj)) => (Some(org), by_proj, Some(now_unix), 0),
             Err(e @ GatewayError::Auth(_)) => return Err(e),
             Err(e) => (
                 prev.and_then(|c| c.org_cost.clone()),
                 prev.map(|c| c.project_costs.clone()).unwrap_or_default(),
                 prev.and_then(|c| c.cost_updated_at),
-                matches!(e, GatewayError::RateLimited(_)),
+                retry_at(&e, now_unix),
             ),
         };
     Ok(MgmtCache {
@@ -491,8 +513,72 @@ pub fn fetch_snapshot(
         cost_updated_at,
         project_costs,
         auth_error: None,
-        rate_limited,
+        rate_limited: retry_at != 0,
+        retry_at: retry_at.max(project_retry_at),
+        keys_complete,
+        ..MgmtCache::default()
     })
+}
+
+fn retry_at(error: &GatewayError, now: u64) -> u64 {
+    match error {
+        GatewayError::RateLimited(delay) => {
+            now.saturating_add(delay.unwrap_or_default().max(REFRESH_SECS))
+        }
+        _ => 0,
+    }
+}
+
+/// Shared by the launcher and the sidebar's short-lived refresh command.
+pub fn refresh_cache(dir: &Path, manual: bool) -> Result<Option<MgmtCache>> {
+    let lock = store::open_lock(dir, "mgmt.lock")?;
+    lock.lock()?;
+    let Some(meta) = State::load(dir)?.mgmt else {
+        return Ok(None);
+    };
+    let prior = store::load_mgmt_cache(dir).filter(|cache| cache.belongs_to(&meta));
+    if !manual
+        && prior
+            .as_ref()
+            .is_some_and(|cache| !cache.can_auto_refresh(store::now_unix()))
+    {
+        return Ok(prior);
+    }
+    let token = store::get_mgmt_token(dir);
+    lock.unlock()?;
+
+    let result = token.and_then(|token| {
+        fetch_snapshot(
+            &gateway::base_url(),
+            &token,
+            &meta.account_id,
+            prior.as_ref(),
+            store::now_unix(),
+        )
+    });
+    lock.lock()?;
+    if State::load(dir)?.mgmt.as_ref() != Some(&meta) {
+        return Ok(None);
+    }
+    let mut cache = match result {
+        Ok(cache) => cache,
+        Err(error @ (GatewayError::Auth(_) | GatewayError::RateLimited(_))) => {
+            let mut cache = prior.unwrap_or_default();
+            cache.account_id = meta.account_id;
+            cache.display_name = meta.display_name;
+            cache.auth_error = match error {
+                GatewayError::Auth(code) => Some(code),
+                _ => None,
+            };
+            cache.retry_at = retry_at(&error, store::now_unix());
+            cache.rate_limited = cache.retry_at != 0;
+            cache
+        }
+        Err(error) => return Err(error.into()),
+    };
+    cache.revision = meta.revision;
+    store::save_mgmt_cache(dir, &cache)?;
+    Ok(Some(cache))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -717,6 +803,35 @@ mod tests {
         assert_eq!(reqs.len(), 5);
         assert!(reqs[4].line.contains("start=2026-12-01&end=2026-12-11"));
         assert!(reqs.iter().all(|r| r.auth == format!("Bearer {tok}")));
+    }
+
+    #[test]
+    fn partial_project_keys_allow_only_exact_id_matches() {
+        let (base, _) = serve_json(vec![
+            (200, r#"{"accountId":"test-org"}"#.into()),
+            (
+                200,
+                r#"{"projects":[{"projectId":"first"},{"projectId":"second"}]}"#.into(),
+            ),
+            (429, "{}".into()),
+            (
+                200,
+                r#"{"keys":[{"keyId":"key-second","keyAlias":"dev","blocked":true}]}"#.into(),
+            ),
+            (200, r#"{"data":[]}"#.into()),
+        ]);
+        let cache = fetch_snapshot(&base, "mgmt_test-org_g1_dummy", "test-org", None, 100).unwrap();
+        let mut key = store::SavedKey {
+            id: "k1".into(),
+            label: "dev".into(),
+            remote_key_id: None,
+            project_id: None,
+        };
+        assert!(!cache.keys_complete);
+        assert_eq!(cache.retry_at, 400);
+        assert!(cache.match_key(&key).is_none());
+        key.remote_key_id = Some("key-second".into());
+        assert!(cache.match_key(&key).unwrap().blocked);
     }
 
     #[test]

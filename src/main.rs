@@ -181,12 +181,30 @@ fn run(args: &[String]) -> Result<()> {
     match rest {
         [] => {
             launch::check_not_nested()?;
-            if tui::run(&dir)? {
+            let lock = store::open_lock(&dir, "launcher.lock")?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(t(
+                        "この設定ディレクトリでは別のランチャーが起動しています。",
+                        "Another launcher is using this configuration directory.",
+                    )
+                    .into());
+                }
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            }
+            let should_launch = tui::run(&dir)?;
+            drop(lock);
+            if should_launch {
                 launch::exec_herdr(&dir, cwd_override.as_deref())?;
             }
             Ok(())
         }
         [cmd] if cmd == "stop" || cmd == "quit" => launch::stop_command(&dir),
+        [cmd] if cmd == "mgmt-refresh" => mgmt::refresh_cache(&dir, false).map(|_| ()),
+        [cmd, flag] if cmd == "mgmt-refresh" && flag == "--manual" => {
+            mgmt::refresh_cache(&dir, true).map(|_| ())
+        }
         [cmd] if cmd == "token" => launch::token(&dir),
         [cmd, cli, cli_args @ ..] if cmd == "shim" && launch::CLIS.contains(&cli.as_str()) => {
             launch::shim(&dir, cli, cli_args)

@@ -4,7 +4,7 @@ use crate::browser;
 use crate::gateway::{self, BudgetState, ExpiryState, GatewayError, KeyInfo};
 use crate::launch;
 use crate::mgmt::{self, AccountInfo, CreateKeyReq, IssuedKey};
-use crate::store::{self, MgmtCache, MgmtKeyMeta, MgmtMeta, MgmtProject, SavedKey, State};
+use crate::store::{self, MgmtCache, MgmtKeyMeta, MgmtProject, SavedKey, State};
 use crate::theme::{self, Theme};
 use crate::{Result, SecretString, is_ja, t};
 use ratatui::Frame;
@@ -213,6 +213,13 @@ pub enum IssueFormFocus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueStep {
+    Create,
+    Confirm,
+    Save,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueRetry {
     Recover,
     Confirm,
@@ -249,6 +256,7 @@ pub enum IssueWizard {
         project_name: String,
         issued: Option<IssuedKey>,
         failure: Option<IssueFailure>,
+        step: IssueStep,
         started: Instant,
     },
 }
@@ -869,6 +877,7 @@ impl App {
                 req,
                 issued,
                 failure,
+                step,
                 started,
                 ..
             } => {
@@ -881,6 +890,11 @@ impl App {
                         Some(IssueRetry::Save) => return Action::RetryIssueSave,
                         Some(retry) => {
                             req.recovery = retry == IssueRetry::Recover;
+                            *step = if req.recovery {
+                                IssueStep::Create
+                            } else {
+                                IssueStep::Confirm
+                            };
                             *failure = None;
                             *started = Instant::now();
                             return Action::Provision(req.clone(), issued.take());
@@ -932,6 +946,7 @@ impl App {
             project_name: proj.display_name.clone(),
             issued: None,
             failure: None,
+            step: IssueStep::Create,
             started: Instant::now(),
         });
         Action::Provision(req, None)
@@ -2386,6 +2401,7 @@ impl App {
                 project_name,
                 issued,
                 failure,
+                step,
                 started,
             } => {
                 let (title, message, hint) = match failure {
@@ -2394,16 +2410,18 @@ impl App {
                         format!(
                             "{} {} ({}s)",
                             SPINNER[tick % SPINNER.len()],
-                            if req.recovery {
-                                s(
-                                    "同じ操作 ID で発行結果を再確認中…",
-                                    "Recovering key issuance…",
-                                )
-                            } else {
-                                s(
-                                    "キーの発行 → 有効化 → 保存",
-                                    "Creating → activating → saving key",
-                                )
+                            match step {
+                                IssueStep::Create if req.recovery => s(
+                                    "1/3 同じ操作 ID で発行結果を再確認中…",
+                                    "1/3 Recovering key issuance…",
+                                ),
+                                IssueStep::Create => s("1/3 キーを発行中…", "1/3 Creating key…"),
+                                IssueStep::Confirm => s(
+                                    "2/3 発行済み · キーを有効化中…",
+                                    "2/3 Key issued · activating…",
+                                ),
+                                IssueStep::Save =>
+                                    s("3/3 有効化済み · キーを保存中…", "3/3 Key active · saving…",),
                             },
                             started.elapsed().as_secs()
                         ),
@@ -2598,7 +2616,8 @@ enum BgMsg {
         token: SecretString,
         res: std::result::Result<AccountInfo, GatewayError>,
     },
-    MgmtSnapshot(u64, std::result::Result<MgmtCache, GatewayError>),
+    MgmtSnapshot(u64, Result<Option<MgmtCache>>),
+    IssueActivating(String),
     ProjectsLoaded(Instant, std::result::Result<Vec<MgmtProject>, GatewayError>),
     IssueProvisioned {
         operation_id: String,
@@ -2620,22 +2639,19 @@ where
     });
 }
 
-fn refresh_mgmt(app: &mut App, dir: &Path, tx: &mpsc::Sender<BgMsg>) {
-    let Some(meta) = &app.state.mgmt else {
+fn refresh_mgmt(app: &mut App, dir: &Path, tx: &mpsc::Sender<BgMsg>, manual: bool) {
+    if app.state.mgmt.is_none() {
         return;
-    };
-    let account_id = meta.account_id.clone();
-    let prev = app.mgmt_cache.clone();
+    }
     app.mgmt_loading = true;
     app.mgmt_gen += 1;
     let generation = app.mgmt_gen;
-    spawn_mgmt(dir, tx.clone(), move |base, tok| {
-        BgMsg::MgmtSnapshot(
+    let (dir, tx) = (dir.to_path_buf(), tx.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(BgMsg::MgmtSnapshot(
             generation,
-            tok.and_then(|t| {
-                mgmt::fetch_snapshot(base, &t, &account_id, prev.as_ref(), store::now_unix())
-            }),
-        )
+            mgmt::refresh_cache(&dir, manual),
+        ));
     });
 }
 
@@ -2669,7 +2685,7 @@ fn finish_issue_save(app: &mut App, dir: &Path, tx: &mpsc::Sender<BgMsg>) {
             app.mode = Mode::Picker;
             app.set_toast(toast, false, false);
             spawn_key_fetches(dir, vec![id], tx.clone());
-            refresh_mgmt(app, dir, tx);
+            refresh_mgmt(app, dir, tx, true);
         }
         Err(e) => {
             *failure = Some(IssueFailure {
@@ -2687,6 +2703,7 @@ fn provision_key(
     req: CreateKeyReq,
     mut issued: Option<IssuedKey>,
     ja: bool,
+    progress: &mpsc::Sender<BgMsg>,
 ) -> BgMsg {
     let failure = (|| {
         let token = token.map_err(|e| (e, None))?;
@@ -2702,6 +2719,7 @@ fn provision_key(
                 })?,
             );
         }
+        let _ = progress.send(BgMsg::IssueActivating(req.operation_id.clone()));
         mgmt::confirm_api_key(
             base,
             &token,
@@ -2833,10 +2851,10 @@ pub fn run(dir: &Path) -> Result<bool> {
     let cached_mgmt = state
         .mgmt
         .as_ref()
-        .and_then(|m| store::load_mgmt_cache(dir).filter(|c| c.account_id == m.account_id));
+        .and_then(|m| store::load_mgmt_cache(dir).filter(|c| c.belongs_to(m)));
     let mut app = App::new(ja, theme, state);
     app.mgmt_cache = cached_mgmt;
-    refresh_mgmt(&mut app, dir, &tx);
+    refresh_mgmt(&mut app, dir, &tx, false);
 
     ratatui::run(|term| -> Result<bool> {
         let _paste = PasteGuard::enable()?;
@@ -2895,10 +2913,8 @@ pub fn run(dir: &Path) -> Result<bool> {
                                         .save_mgmt_token(
                                             dir,
                                             &token,
-                                            MgmtMeta {
-                                                account_id: acct.account_id.clone(),
-                                                display_name: acct.display_name.clone(),
-                                            },
+                                            &acct.account_id,
+                                            &acct.display_name,
                                         )
                                         .map_err(|e| e.to_string())?;
                                     Ok(acct)
@@ -2907,8 +2923,7 @@ pub fn run(dir: &Path) -> Result<bool> {
                         app.on_mgmt_checked(check_id, out);
                         if saved {
                             app.mgmt_cache = None;
-                            let _ = store::remove_mgmt_cache(dir);
-                            refresh_mgmt(&mut app, dir, &tx);
+                            refresh_mgmt(&mut app, dir, &tx, true);
                         }
                     }
                     BgMsg::MgmtSnapshot(generation, res) => {
@@ -2917,39 +2932,25 @@ pub fn run(dir: &Path) -> Result<bool> {
                         }
                         app.mgmt_loading = false;
                         match res {
-                            Ok(cache) => {
-                                if app
-                                    .state
-                                    .mgmt
-                                    .as_ref()
-                                    .is_none_or(|m| m.account_id != cache.account_id)
-                                {
-                                    continue;
-                                }
-                                if let Some(m) = &mut app.state.mgmt
-                                    && m.account_id == cache.account_id
-                                    && m.display_name != cache.display_name
-                                {
-                                    m.display_name = cache.display_name.clone();
-                                    let _ = app.state.save(dir);
-                                }
-                                let _ = store::save_mgmt_cache(dir, &cache);
+                            Ok(Some(cache)) => {
                                 app.mgmt_cache = Some(cache);
                                 app.mgmt_error = None;
                             }
+                            Ok(None) => {}
                             Err(e) => {
-                                if let GatewayError::Auth(code) = e
-                                    && let Some(m) = &app.state.mgmt
-                                {
-                                    let mut cache = app.mgmt_cache.clone().unwrap_or_default();
-                                    cache.account_id = m.account_id.clone();
-                                    cache.display_name = m.display_name.clone();
-                                    cache.auth_error = Some(code);
-                                    let _ = store::save_mgmt_cache(dir, &cache);
-                                    app.mgmt_cache = Some(cache);
-                                }
-                                app.mgmt_error = Some(e);
+                                app.mgmt_error = Some(
+                                    e.downcast::<GatewayError>()
+                                        .map_or(GatewayError::Network(false), |e| *e),
+                                );
                             }
+                        }
+                    }
+                    BgMsg::IssueActivating(operation_id) => {
+                        if let Mode::IssueKey(IssueWizard::Provisioning { req, step, .. }) =
+                            &mut app.mode
+                            && req.operation_id == operation_id
+                        {
+                            *step = IssueStep::Confirm;
                         }
                     }
                     BgMsg::ProjectsLoaded(started, res) => {
@@ -2967,6 +2968,7 @@ pub fn run(dir: &Path) -> Result<bool> {
                             req,
                             issued: key,
                             failure: error,
+                            step,
                             ..
                         }) = &mut app.mode
                             && req.operation_id == operation_id
@@ -2974,6 +2976,9 @@ pub fn run(dir: &Path) -> Result<bool> {
                             *key = issued;
                             *error = failure;
                             if error.is_none() {
+                                *step = IssueStep::Save;
+                                // Try to show the stage before storage without risking the activated key.
+                                let _ = term.draw(|f| app.render(f));
                                 finish_issue_save(&mut app, dir, &tx);
                             }
                         }
@@ -3042,7 +3047,7 @@ pub fn run(dir: &Path) -> Result<bool> {
                 Action::RefreshAll => {
                     let ids: Vec<String> = app.state.keys.iter().map(|k| k.id.clone()).collect();
                     spawn_key_fetches(dir, ids, tx.clone());
-                    refresh_mgmt(&mut app, dir, &tx);
+                    refresh_mgmt(&mut app, dir, &tx, true);
                 }
                 Action::StartCheck { check_id, secret } => {
                     let tx = tx.clone();
@@ -3075,14 +3080,18 @@ pub fn run(dir: &Path) -> Result<bool> {
                     app.mgmt_gen += 1;
                     app.mgmt_loading = false;
                     if let Err(e) = app.state.delete_mgmt_token(dir) {
-                        app.set_toast(
-                            format!(
-                                "{} {e}",
-                                app.s("削除できませんでした。", "Could not remove token.")
-                            ),
-                            true,
-                            false,
-                        );
+                        let message = if app.state.mgmt.is_some() {
+                            app.s("削除できませんでした。", "Could not remove token.")
+                        } else {
+                            app.mgmt_cache = None;
+                            app.mgmt_error = None;
+                            app.mode = Mode::Picker;
+                            app.s(
+                                "トークンを削除しましたが、キャッシュを消去できませんでした。",
+                                "Token removed. Could not clear its cache.",
+                            )
+                        };
+                        app.set_toast(format!("{message} {e}"), true, false);
                         continue;
                     }
                     app.mgmt_cache = None;
@@ -3114,12 +3123,21 @@ pub fn run(dir: &Path) -> Result<bool> {
                 Action::Provision(req, issued) => {
                     if let Some(m) = &app.state.mgmt {
                         let acc = m.account_id.clone();
+                        let progress = tx.clone();
                         spawn_mgmt(dir, tx.clone(), move |base, tok| {
-                            provision_key(base, tok, &acc, req, issued, ja)
+                            provision_key(base, tok, &acc, req, issued, ja, &progress)
                         });
                     }
                 }
                 Action::RetryIssueSave => {
+                    if let Mode::IssueKey(IssueWizard::Provisioning {
+                        failure, started, ..
+                    }) = &mut app.mode
+                    {
+                        *failure = None;
+                        *started = Instant::now();
+                    }
+                    let _ = term.draw(|f| app.render(f));
                     finish_issue_save(&mut app, dir, &tx);
                 }
                 Action::Delete(id) => {
@@ -3158,6 +3176,7 @@ pub fn run(dir: &Path) -> Result<bool> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::store::MgmtMeta;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -3373,6 +3392,7 @@ pub mod tests {
         // With mgmt token & 0 keys: connected card + org summary line.
         let st_empty = State {
             mgmt: Some(MgmtMeta {
+                revision: String::new(),
                 account_id: "00000000-0000-4000-8000-000000000001".into(),
                 display_name: "Example Org".into(),
             }),
@@ -3380,6 +3400,7 @@ pub mod tests {
         };
         let mut with_tok = App::new(true, Theme::light(), st_empty);
         with_tok.mgmt_cache = Some(MgmtCache {
+            keys_complete: true,
             account_id: "00000000-0000-4000-8000-000000000001".into(),
             display_name: "Example Org".into(),
             org_cost: Some(store::CostTotals {
@@ -3418,6 +3439,7 @@ pub mod tests {
             ],
             last: Some("k1".into()),
             mgmt: Some(MgmtMeta {
+                revision: String::new(),
                 account_id: "00000000-0000-4000-8000-000000000001".into(),
                 display_name: "Example Org".into(),
             }),
@@ -3466,6 +3488,7 @@ pub mod tests {
             },
         );
         app.mgmt_cache = Some(MgmtCache {
+            keys_complete: true,
             account_id: "00000000-0000-4000-8000-000000000001".into(),
             display_name: "Example Org".into(),
             keys: vec![
@@ -3596,6 +3619,7 @@ pub mod tests {
         assert!(!app.check_pending(cancelled));
         assert_eq!(account_id, "00000000-0000-4000-8000-000000000001");
         app.state.mgmt = Some(MgmtMeta {
+            revision: String::new(),
             account_id: account_id.clone(),
             display_name: "Example Org".into(),
         });
