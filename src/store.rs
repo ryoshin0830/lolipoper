@@ -96,6 +96,17 @@ pub fn harden_dir_tree(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens a stable lock file. Keep the returned handle alive for the duration of the lock.
+pub fn open_lock(dir: &Path, name: &str) -> Result<fs::File> {
+    ensure_private_dir(dir)?;
+    Ok(fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(name))?)
+}
+
 /// Atomically writes to `path` via a unique sibling temp file (`create_new`, `mode`).
 pub fn atomic_write_with<T>(
     path: &Path,
@@ -143,10 +154,125 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?, 0o600)
 }
 
+const MGMT_TOKEN_SLOT: &str = "mgmt-token";
+
+fn validate_slot(slot: &str) -> Result<()> {
+    if slot == MGMT_TOKEN_SLOT {
+        return Ok(());
+    }
+    validate_id(slot)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedKey {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MgmtMeta {
+    pub account_id: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MgmtProject {
+    pub project_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MgmtKeyMeta {
+    pub key_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub key_alias: String,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_budget_reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostTotals {
+    #[serde(default)]
+    pub today_jpy: f64,
+    #[serde(default)]
+    pub month_jpy: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MgmtCache {
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub keys_complete: bool,
+    #[serde(default)]
+    pub retry_at: u64,
+    #[serde(default)]
+    pub rate_limit_streak: u32,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub keys: Vec<MgmtKeyMeta>,
+    #[serde(default)]
+    pub org_cost: Option<CostTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_updated_at: Option<u64>,
+    #[serde(default)]
+    pub project_costs: std::collections::HashMap<String, CostTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_error: Option<u16>,
+    #[serde(default)]
+    pub rate_limited: bool,
+}
+
+impl MgmtCache {
+    pub fn belongs_to(&self, meta: &MgmtMeta) -> bool {
+        self.account_id == meta.account_id && self.revision == meta.revision
+    }
+
+    pub fn can_auto_refresh(&self, now: u64) -> bool {
+        self.auth_error.is_none() && self.retry_at <= now
+    }
+
+    /// Matches a saved API key to management API key metadata:
+    /// 1. Exact `remote_key_id` match (for keys issued via lolipoper).
+    /// 2. Unique `key_alias == saved.label` match across all projects (avoids ambiguous binding
+    ///    when multiple projects share an identical key alias).
+    pub fn match_key(&self, saved: &SavedKey) -> Option<&MgmtKeyMeta> {
+        if let Some(rkid) = saved.remote_key_id.as_deref() {
+            return self.keys.iter().find(|k| {
+                k.key_id == rkid
+                    && saved
+                        .project_id
+                        .as_deref()
+                        .is_none_or(|pid| k.project_id == pid)
+            });
+        }
+        if !self.keys_complete || saved.label.is_empty() {
+            return None;
+        }
+        let mut iter = self.keys.iter().filter(|k| k.key_alias == saved.label);
+        let first = iter.next()?;
+        if iter.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -159,6 +285,9 @@ pub struct State {
     /// Legacy fallback for model choices (new writes go to `models-state.json`).
     #[serde(default)]
     pub models: Models,
+    /// Optional non-secret metadata for the configured management token (secret lives in key store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mgmt: Option<MgmtMeta>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,11 +387,66 @@ impl State {
         for k in &mut st.keys {
             validate_id(&k.id)?;
             k.label = crate::gateway::sanitize_text(&k.label, 128);
+            k.remote_key_id = k
+                .remote_key_id
+                .take()
+                .filter(|id| crate::browser::is_valid_id(id));
+            k.project_id = k
+                .project_id
+                .take()
+                .filter(|id| crate::browser::is_valid_id(id));
         }
         if let Some(last) = st.last.as_deref() {
             validate_id(last)?;
         }
+        if let Some(m) = &mut st.mgmt {
+            if !crate::browser::is_valid_id(&m.account_id) {
+                return Err("invalid management account id".into());
+            }
+            m.display_name = crate::gateway::sanitize_text(&m.display_name, 128);
+        }
         Ok(st)
+    }
+
+    pub fn save_mgmt_token(
+        &mut self,
+        dir: &Path,
+        token: &str,
+        account_id: &str,
+        display_name: &str,
+    ) -> Result<()> {
+        let lock = open_lock(dir, "mgmt.lock")?;
+        lock.lock()?;
+        let previous = self.mgmt.replace(MgmtMeta {
+            account_id: account_id.into(),
+            display_name: display_name.into(),
+            revision: new_id()?,
+        });
+        if let Err(e) = self.save(dir) {
+            self.mgmt = previous;
+            return Err(e);
+        }
+        if let Err(e) = secret::set(dir, MGMT_TOKEN_SLOT, token, true) {
+            self.mgmt = previous;
+            self.save(dir)?;
+            return Err(e);
+        }
+        // The previous cache's revision is invalid even if cleanup fails.
+        let _ = remove_mgmt_cache(dir);
+        Ok(())
+    }
+
+    pub fn delete_mgmt_token(&mut self, dir: &Path) -> Result<()> {
+        let lock = open_lock(dir, "mgmt.lock")?;
+        lock.lock()?;
+        // Keep the registration available for retry until the secret is gone.
+        secret::delete(dir, MGMT_TOKEN_SLOT)?;
+        let previous = self.mgmt.take();
+        if let Err(e) = self.save(dir) {
+            self.mgmt = previous;
+            return Err(e);
+        }
+        remove_mgmt_cache(dir)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -273,6 +457,19 @@ impl State {
     /// Stores the secret first, then the label, so a failed secret write leaves no entry.
     /// Rejects duplicate keys already stored in the key backend (P2-4).
     pub fn add(&mut self, dir: &Path, label: &str, secret: &str) -> Result<String> {
+        self.add_with_meta(dir, label, secret, None, None)
+    }
+
+    /// Stores a new key along with optional management-API remote identifiers (used by the
+    /// built-in key issuance wizard).
+    pub fn add_with_meta(
+        &mut self,
+        dir: &Path,
+        label: &str,
+        secret: &str,
+        remote_key_id: Option<String>,
+        project_id: Option<String>,
+    ) -> Result<String> {
         for existing in &self.keys {
             if let Ok(stored) = get_secret(dir, &existing.id)
                 && &*stored == secret
@@ -289,7 +486,7 @@ impl State {
         while self.keys.iter().any(|k| k.id == id) {
             id = new_id()?;
         }
-        secret::set(dir, &id, secret)?;
+        secret::set(dir, &id, secret, false)?;
         let clean_label = crate::gateway::sanitize_text(label, 128);
         let label = if clean_label.trim().is_empty() {
             id.clone()
@@ -299,8 +496,14 @@ impl State {
         self.keys.push(SavedKey {
             id: id.clone(),
             label,
+            remote_key_id: remote_key_id.filter(|s| crate::browser::is_valid_id(s)),
+            project_id: project_id.filter(|s| crate::browser::is_valid_id(s)),
         });
-        self.save(dir)?;
+        if let Err(e) = self.save(dir) {
+            self.keys.pop();
+            secret::delete(dir, &id)?;
+            return Err(e);
+        }
         Ok(id)
     }
 
@@ -398,6 +601,74 @@ pub fn is_session_active(dir: &Path) -> bool {
         .is_ok_and(|ts| now_unix().saturating_sub(ts) < 1800)
 }
 
+fn clean_cost(c: &mut CostTotals) {
+    if !c.today_jpy.is_finite() || c.today_jpy < 0.0 {
+        c.today_jpy = 0.0;
+    }
+    if !c.month_jpy.is_finite() || c.month_jpy < 0.0 {
+        c.month_jpy = 0.0;
+    }
+}
+
+/// Loads `mgmt-cache.json` and validates/sanitizes all fields consistently with `State::load` (Sec 推奨-3).
+pub fn load_mgmt_cache(dir: &Path) -> Option<MgmtCache> {
+    let mut c: MgmtCache = read_json(&dir.join("mgmt-cache.json"))?;
+    if !crate::browser::is_valid_id(&c.account_id) {
+        return None;
+    }
+    c.display_name = crate::gateway::sanitize_text(&c.display_name, 128);
+    let key_count = c.keys.len();
+    c.keys.retain(|k| {
+        crate::browser::is_valid_id(&k.key_id) && crate::browser::is_valid_id(&k.project_id)
+    });
+    c.keys_complete &= c.keys.len() == key_count;
+    for k in &mut c.keys {
+        k.key_alias = crate::gateway::sanitize_text(&k.key_alias, 128);
+        k.next_budget_reset_at = k
+            .next_budget_reset_at
+            .take()
+            .map(|s| crate::gateway::sanitize_text(&s, 64));
+        k.expires_at = k
+            .expires_at
+            .take()
+            .map(|s| crate::gateway::sanitize_text(&s, 64));
+    }
+    if let Some(cost) = &mut c.org_cost {
+        clean_cost(cost);
+        // Older rate-limited snapshots used an all-zero placeholder.
+        if c.rate_limited
+            && c.cost_updated_at.is_none()
+            && c.project_costs.is_empty()
+            && *cost == CostTotals::default()
+        {
+            c.org_cost = None;
+        }
+    }
+    c.project_costs
+        .retain(|pid, _| crate::browser::is_valid_id(pid));
+    for cost in c.project_costs.values_mut() {
+        clean_cost(cost);
+    }
+    Some(c)
+}
+
+pub fn save_mgmt_cache(dir: &Path, cache: &MgmtCache) -> Result<()> {
+    write_json(&dir.join("mgmt-cache.json"), cache)
+}
+
+pub fn remove_mgmt_cache(dir: &Path) -> Result<()> {
+    match fs::remove_file(dir.join("mgmt-cache.json")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Reads the optional management token for the launcher and the refresh command.
+pub fn get_mgmt_token(dir: &Path) -> std::result::Result<SecretString, GatewayError> {
+    secret::get_typed(dir, MGMT_TOKEN_SLOT)
+}
+
 pub fn get_secret(dir: &Path, id: &str) -> Result<SecretString> {
     validate_id(id)?;
     secret::get(dir, id)
@@ -418,21 +689,41 @@ fn new_id() -> Result<String> {
 
 #[cfg(target_os = "macos")]
 mod secret {
-    use super::validate_id;
+    use super::validate_slot;
     use crate::gateway::GatewayError;
     use crate::{Result, SecretString};
     use std::io::Write;
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    const SERVICE: &str = "lolipoper";
+    pub(super) fn service(dir: &Path, id: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        if id == super::MGMT_TOKEN_SLOT {
+            let dir = dir.canonicalize()?;
+            let hash = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+            Ok(format!("lolipoper-mgmt-{}", crate::hex_encode(&hash)))
+        } else {
+            Ok("lolipoper".into())
+        }
+    }
 
-    pub fn set(dir: &Path, id: &str, value: &str) -> Result<()> {
-        validate_id(id)?;
+    #[cfg(debug_assertions)]
+    fn use_file_backend() -> bool {
+        std::env::var_os("LOLIPOPER_DEBUG_FILE_SECRET").is_some_and(|v| v == "1")
+    }
+
+    pub fn set(dir: &Path, id: &str, value: &str, allow_update: bool) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if use_file_backend() {
+            return super::file_secret::set(dir, id, value, allow_update);
+        }
+        validate_slot(id)?;
+        let service = service(dir, id)?;
         let hex = SecretString::new(crate::hex_encode(value.as_bytes()));
-        // No `-U`: never silently overwrite an existing Keychain entry on collision (S-06).
+        // `-U` is only permitted for the fixed singleton `mgmt-token` slot; API keys omit `-U` (S-06).
+        let u_flag = if allow_update { "-U " } else { "" };
         let cmd_line = SecretString::new(format!(
-            "add-generic-password -s {SERVICE} -a {id} -X {}\n",
+            "add-generic-password {u_flag}-s {service} -a {id} -X {}\n",
             &*hex
         ));
         drop(hex);
@@ -459,10 +750,15 @@ mod secret {
         Ok(())
     }
 
-    pub fn get_typed(_dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
-        validate_id(id).map_err(|_| GatewayError::InvalidKey)?;
+    pub fn get_typed(dir: &Path, id: &str) -> std::result::Result<SecretString, GatewayError> {
+        #[cfg(debug_assertions)]
+        if use_file_backend() {
+            return super::file_secret::get_typed(dir, id);
+        }
+        validate_slot(id).map_err(|_| GatewayError::InvalidKey)?;
+        let service = service(dir, id).map_err(|_| GatewayError::Network(false))?;
         let out = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", SERVICE, "-a", id, "-w"])
+            .args(["find-generic-password", "-s", &service, "-a", id, "-w"])
             .stderr(Stdio::piped())
             .output()
             .map_err(|_| GatewayError::Network(false))?;
@@ -491,14 +787,33 @@ mod secret {
         })
     }
 
-    pub fn delete(_dir: &Path, id: &str) -> Result<()> {
-        validate_id(id)?;
-        Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-s", SERVICE, "-a", id])
+    pub fn delete(dir: &Path, id: &str) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if use_file_backend() {
+            return super::file_secret::delete(dir, id);
+        }
+        validate_slot(id)?;
+        let service = service(dir, id)?;
+        let out = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", &service, "-a", id])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        Ok(())
+            .stderr(Stdio::piped())
+            .output()?;
+        if out.status.success() || out.status.code() == Some(44) {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("could not be found") {
+            return Ok(());
+        }
+        if err.contains("User interaction is not allowed") || err.contains("locked") {
+            return Err(GatewayError::KeychainLocked.to_string().into());
+        }
+        Err(crate::t(
+            "キーチェーンから削除できませんでした。",
+            "could not delete item from Keychain.",
+        )
+        .into())
     }
 }
 
@@ -507,7 +822,7 @@ use file_secret as secret;
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod file_secret {
-    use super::{ensure_private_dir, validate_id};
+    use super::{atomic_write_with, ensure_private_dir, validate_slot};
     use crate::gateway::GatewayError;
     use crate::{Result, SecretString};
     use std::fs;
@@ -516,22 +831,34 @@ mod file_secret {
     use std::path::{Path, PathBuf};
 
     fn path(dir: &Path, id: &str) -> Result<PathBuf> {
-        validate_id(id)?;
+        validate_slot(id)?;
         Ok(dir.join("keys").join(id))
     }
 
-    pub fn set(dir: &Path, id: &str, value: &str) -> Result<()> {
+    pub fn set(dir: &Path, id: &str, value: &str, allow_update: bool) -> Result<()> {
         let keys = dir.join("keys");
         ensure_private_dir(&keys)?;
         let p = path(dir, id)?;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p)?;
-        f.write_all(value.as_bytes())?;
-        f.sync_all().ok();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        if allow_update {
+            return atomic_write_with(&p, 0o600, |file| {
+                if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                    return Err(crate::t(
+                        "権限を 0600 にできないため保存を中止しました。Linux 側に XDG_CONFIG_HOME を設定してください。",
+                        "Storage could not enforce mode 0600. Point XDG_CONFIG_HOME to a Linux filesystem.",
+                    ).into());
+                }
+                Ok(file.write_all(value.as_bytes())?)
+            });
+        } else {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)?;
+            f.write_all(value.as_bytes())?;
+            f.sync_all().ok();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+        }
         if let Ok(meta) = fs::metadata(&p)
             && meta.permissions().mode() & 0o077 != 0
         {
@@ -651,7 +978,7 @@ pub mod tests {
         fs::create_dir_all(dir.join("keys")).unwrap();
         fs::set_permissions(dir.join("keys"), fs::Permissions::from_mode(0o755)).unwrap();
 
-        file_secret::set(&dir, "k1", "dummy-secret").unwrap();
+        file_secret::set(&dir, "k1", "dummy-secret", false).unwrap();
         let p = dir.join("keys/k1");
         assert_eq!(
             fs::metadata(&p).unwrap().permissions().mode() & 0o777,
@@ -667,9 +994,25 @@ pub mod tests {
         assert!(file_secret::get(&dir, "k1").is_err());
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
 
+        // Management token fixed slot supports atomic replace and 0600 enforcement, while
+        // `validate_id` still rejects `mgmt-token` so API key APIs never touch it.
+        assert!(validate_id(MGMT_TOKEN_SLOT).is_err());
+        file_secret::set(&dir, MGMT_TOKEN_SLOT, "mgmt_acc1_g1_first", true).unwrap();
+        assert_eq!(
+            &*file_secret::get(&dir, MGMT_TOKEN_SLOT).unwrap(),
+            "mgmt_acc1_g1_first"
+        );
+        file_secret::set(&dir, MGMT_TOKEN_SLOT, "mgmt_acc1_g2_second", true).unwrap();
+        assert_eq!(
+            &*file_secret::get(&dir, MGMT_TOKEN_SLOT).unwrap(),
+            "mgmt_acc1_g2_second"
+        );
+        file_secret::delete(&dir, MGMT_TOKEN_SLOT).unwrap();
+        assert!(file_secret::get(&dir, MGMT_TOKEN_SLOT).is_err());
+
         // Reject path traversal IDs (S-01).
         assert!(file_secret::get(&dir, "../state.json").is_err());
-        assert!(file_secret::set(&dir, "/tmp/evil", "x").is_err());
+        assert!(file_secret::set(&dir, "/tmp/evil", "x", false).is_err());
         assert!(file_secret::delete(&dir, "../state.json").is_err());
 
         file_secret::delete(&dir, "k1").unwrap();
@@ -686,6 +1029,8 @@ pub mod tests {
             keys: vec![SavedKey {
                 id: "k1".into(),
                 label: "dev".into(),
+                remote_key_id: None,
+                project_id: None,
             }],
             last: Some("k1".into()),
             ..State::default()
@@ -746,6 +1091,122 @@ pub mod tests {
                 fetched: true,
             }
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn management_keychain_service_is_scoped_to_config_directory() {
+        let root = tmpdir("keychain-scope");
+        let first = root.join("first");
+        let second = root.join("second");
+        let alias = root.join("alias");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let first_service = secret::service(&first, MGMT_TOKEN_SLOT).unwrap();
+        assert_ne!(
+            first_service,
+            secret::service(&second, MGMT_TOKEN_SLOT).unwrap()
+        );
+        assert_eq!(
+            first_service,
+            secret::service(&alias, MGMT_TOKEN_SLOT).unwrap()
+        );
+        assert_ne!(first_service, secret::service(&first, "k1").unwrap());
+        assert!(validate_id(MGMT_TOKEN_SLOT).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mgmt_cache_match_key_and_state_mgmt_validation() {
+        let mut cache = MgmtCache {
+            keys_complete: true,
+            account_id: "acc_01".into(),
+            display_name: "Example Org".into(),
+            keys: vec![
+                MgmtKeyMeta {
+                    key_id: "rk-1".into(),
+                    project_id: "pj-1".into(),
+                    key_alias: "unique-dev".into(),
+                    blocked: false,
+                    next_budget_reset_at: Some("2026-12-31T15:00:00.000Z".into()),
+                    ..MgmtKeyMeta::default()
+                },
+                MgmtKeyMeta {
+                    key_id: "rk-2".into(),
+                    project_id: "pj-1".into(),
+                    key_alias: "dup-alias".into(),
+                    blocked: true,
+                    ..MgmtKeyMeta::default()
+                },
+                MgmtKeyMeta {
+                    key_id: "rk-3".into(),
+                    project_id: "pj-2".into(),
+                    key_alias: "dup-alias".into(),
+                    blocked: false,
+                    ..MgmtKeyMeta::default()
+                },
+            ],
+            ..MgmtCache::default()
+        };
+        // 1. Exact remote_key_id match wins even when alias is duplicated.
+        let by_id = SavedKey {
+            id: "k1".into(),
+            label: "dup-alias".into(),
+            remote_key_id: Some("rk-2".into()),
+            project_id: Some("pj-1".into()),
+        };
+        assert_eq!(
+            cache.match_key(&by_id).map(|k| k.key_id.as_str()),
+            Some("rk-2")
+        );
+        assert!(cache.match_key(&by_id).unwrap().blocked);
+
+        // 2. Manual key matches when key_alias is unique across projects.
+        let by_alias = SavedKey {
+            id: "k2".into(),
+            label: "unique-dev".into(),
+            remote_key_id: None,
+            project_id: None,
+        };
+        assert_eq!(
+            cache.match_key(&by_alias).map(|k| k.key_id.as_str()),
+            Some("rk-1")
+        );
+
+        // 3. Duplicate alias across multiple projects refuses ambiguous match.
+        let ambiguous = SavedKey {
+            id: "k3".into(),
+            label: "dup-alias".into(),
+            remote_key_id: None,
+            project_id: None,
+        };
+        assert!(cache.match_key(&ambiguous).is_none());
+        cache.keys_complete = false;
+        assert!(cache.match_key(&by_alias).is_none());
+        assert!(cache.match_key(&by_id).is_some());
+
+        // State::load rejects tampered mgmt.account_id and preserves valid mgmt metadata.
+        let dir = tmpdir("mgmt-meta");
+        let st = State {
+            mgmt: Some(MgmtMeta {
+                revision: String::new(),
+                account_id: "acc_01JXYZ".into(),
+                display_name: "Example Org".into(),
+            }),
+            ..State::default()
+        };
+        st.save(&dir).unwrap();
+        let loaded = State::load(&dir).unwrap();
+        assert_eq!(loaded.mgmt, st.mgmt);
+
+        fs::write(
+            dir.join("state.json"),
+            r#"{"keys":[],"mgmt":{"account_id":"../evil","display_name":"x"}}"#,
+        )
+        .unwrap();
+        assert!(State::load(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

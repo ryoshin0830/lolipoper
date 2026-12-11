@@ -3,11 +3,13 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use time::format_description::well_known::{Iso8601, Rfc3339};
+use time::{Date, OffsetDateTime, UtcOffset};
 use ureq::tls::{RootCerts, TlsConfig};
 
 pub const BASE_URL: &str = "https://ai-gateway.lolipop.jp";
-const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 128;
 
 /// Returns true only for loopback URLs (`http(s)://127.0.0.1`, `localhost`, `[::1]`) (S-12).
@@ -257,7 +259,7 @@ struct Model {
     output_modality: Option<String>,
 }
 
-fn shared_agent() -> &'static ureq::Agent {
+pub(crate) fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let b = ureq::Agent::config_builder()
@@ -272,24 +274,46 @@ fn shared_agent() -> &'static ureq::Agent {
     })
 }
 
-fn retry_after(res: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+pub(crate) fn retry_after(res: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     res.headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn get<T: serde::de::DeserializeOwned>(
+fn read_response_bytes(
+    res: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> std::result::Result<Vec<u8>, (GatewayError, Option<u64>)> {
+    let mut res = match res {
+        Ok(r) => r,
+        Err(ureq::Error::Timeout(_)) => return Err((GatewayError::Network(true), None)),
+        Err(_) => return Err((GatewayError::Network(false), None)),
+    };
+    let ra = retry_after(&res);
+    match res.status().as_u16() {
+        200..=299 => res
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|_| (GatewayError::Http(0), None)),
+        c @ (401 | 403) => Err((GatewayError::Auth(c), None)),
+        429 => Err((GatewayError::RateLimited(ra), ra)),
+        c => Err((GatewayError::Http(c), ra)),
+    }
+}
+
+/// Authenticated `GET` returning raw response bytes with one brief retry on 502-504 (P2-1).
+pub(crate) fn get_bytes(
     base: &str,
     path: &str,
     key: &str,
-) -> std::result::Result<T, GatewayError> {
+) -> std::result::Result<Vec<u8>, GatewayError> {
     if !is_valid_api_key(key) {
         return Err(GatewayError::InvalidKey);
     }
     let auth = crate::SecretString::new(format!("Bearer {key}"));
     let mut last_err = GatewayError::Network(false);
-    // One brief retry on transient 502/503/504 gateway errors (P2-1).
     for attempt in 0..2 {
         let res = shared_agent()
             .get(format!("{base}{path}"))
@@ -299,36 +323,52 @@ fn get<T: serde::de::DeserializeOwned>(
                 concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
             )
             .call();
-        let mut res = match res {
-            Ok(r) => r,
-            Err(ureq::Error::Timeout(_)) => return Err(GatewayError::Network(true)),
-            Err(_) => return Err(GatewayError::Network(false)),
-        };
-        match res.status().as_u16() {
-            200..=299 => {
-                let bytes = res
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_BODY_BYTES)
-                    .read_to_vec()
-                    .map_err(|_| GatewayError::Http(0))?;
-                return Ok(serde_json::from_slice::<Data<T>>(&bytes)
-                    .map_err(|_| GatewayError::Http(0))?
-                    .data);
-            }
-            c @ (401 | 403) => return Err(GatewayError::Auth(c)),
-            429 => return Err(GatewayError::RateLimited(retry_after(&res))),
-            c @ 502..=504 if attempt == 0 => {
+        match read_response_bytes(res) {
+            Ok(bytes) => return Ok(bytes),
+            Err((GatewayError::Http(c @ 502..=504), ra)) if attempt == 0 => {
                 last_err = GatewayError::Http(c);
-                let delay = retry_after(&res)
+                let delay = ra
                     .map(|s| Duration::from_secs(s.min(2)))
                     .unwrap_or(Duration::from_millis(400));
                 std::thread::sleep(delay);
             }
-            c => return Err(GatewayError::Http(c)),
+            Err((e, _)) => return Err(e),
         }
     }
     Err(last_err)
+}
+
+/// Authenticated single-shot `POST` with JSON body, returning raw response bytes.
+pub(crate) fn post_bytes<B: Serialize>(
+    base: &str,
+    path: &str,
+    key: &str,
+    body: &B,
+) -> std::result::Result<Vec<u8>, GatewayError> {
+    if !is_valid_api_key(key) {
+        return Err(GatewayError::InvalidKey);
+    }
+    let auth = crate::SecretString::new(format!("Bearer {key}"));
+    let res = shared_agent()
+        .post(format!("{base}{path}"))
+        .header("Authorization", &*auth)
+        .header(
+            "User-Agent",
+            concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
+        )
+        .send_json(body);
+    read_response_bytes(res).map_err(|(e, _)| e)
+}
+
+fn get<T: serde::de::DeserializeOwned>(
+    base: &str,
+    path: &str,
+    key: &str,
+) -> std::result::Result<T, GatewayError> {
+    let bytes = get_bytes(base, path, key)?;
+    Ok(serde_json::from_slice::<Data<T>>(&bytes)
+        .map_err(|_| GatewayError::Http(0))?
+        .data)
 }
 
 pub fn key_info(base: &str, key: &str) -> std::result::Result<KeyInfo, GatewayError> {
@@ -356,58 +396,58 @@ pub fn models(base: &str, key: &str) -> std::result::Result<Vec<String>, Gateway
         .collect())
 }
 
-/// Compares `YYYY-MM-DD...` against today's UTC date.
-pub fn expiry_status(expires_at: Option<&str>) -> ExpiryState {
-    let today = (SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 86_400) as i64;
-    expiry_status_at(expires_at, today)
+const JST: UtcOffset = match UtcOffset::from_hms(9, 0, 0) {
+    Ok(offset) => offset,
+    Err(_) => unreachable!(),
+};
+
+/// Converts a gateway timestamp to its JST date. Date-only values are already calendar dates.
+pub(crate) fn jst_date(value: &str) -> Option<Date> {
+    if value.len() == 10 {
+        return Date::parse(value, &Iso8601::DATE).ok();
+    }
+    Some(
+        OffsetDateTime::parse(value, &Rfc3339)
+            .ok()?
+            .checked_to_offset(JST)?
+            .date(),
+    )
 }
 
-fn expiry_status_at(expires_at: Option<&str>, today_days: i64) -> ExpiryState {
+/// Compares the expiry calendar date against today's JST date.
+pub fn expiry_status(expires_at: Option<&str>) -> ExpiryState {
+    expiry_status_at(expires_at, OffsetDateTime::now_utc().to_offset(JST).date())
+}
+
+fn expiry_status_at(expires_at: Option<&str>, today: Date) -> ExpiryState {
     let Some(s) = expires_at else {
         return ExpiryState::None;
     };
-    let Some(exp_days) = s.get(..10).and_then(parse_ymd_days) else {
+    let Some(date) = jst_date(s) else {
         return ExpiryState::Ok;
     };
-    match exp_days - today_days {
+    match date.to_julian_day() - today.to_julian_day() {
         ..0 => ExpiryState::Expired,
         0..=7 => ExpiryState::Soon,
         _ => ExpiryState::Ok,
     }
 }
 
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn parse_ymd_days(ymd: &str) -> Option<i64> {
-    let mut parts = ymd.split('-');
-    let (y, m, d): (i64, i64, i64) = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
 #[cfg(test)]
 pub mod mock {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    fn serve_responses(
-        responses: Vec<(u16, &'static str, &'static str)>,
-    ) -> (String, mpsc::Receiver<String>) {
+    pub struct RecordedReq {
+        pub line: String,
+        pub auth: String,
+        pub body: String,
+    }
+
+    pub fn serve_detailed(
+        responses: Vec<(u16, String, String)>,
+    ) -> (String, mpsc::Receiver<RecordedReq>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
@@ -415,26 +455,59 @@ pub mod mock {
             for (s, (status, extra_headers, body)) in l.incoming().zip(responses) {
                 let mut s = s.unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                r.read_line(&mut req_line).unwrap();
                 let mut auth = Vec::new();
+                let mut content_len = 0usize;
                 loop {
                     let mut line = String::new();
                     r.read_line(&mut line).unwrap();
                     if line.trim().is_empty() {
                         break;
                     }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("authorization")
-                    {
-                        auth.push(v.trim().to_string());
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth.push(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
                     }
                 }
-                let _ = tx.send(auth.join(","));
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    r.read_exact(&mut req_body).unwrap();
+                }
+                let _ = tx.send(RecordedReq {
+                    line: req_line.trim().to_string(),
+                    auth: auth.join(","),
+                    body: String::from_utf8_lossy(&req_body).into_owned(),
+                });
                 write!(
                     s,
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra_headers}connection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
+            }
+        });
+        (base, rx)
+    }
+
+    fn serve_responses(
+        responses: Vec<(u16, &'static str, &'static str)>,
+    ) -> (String, mpsc::Receiver<String>) {
+        let (base, det_rx) = serve_detailed(
+            responses
+                .into_iter()
+                .map(|(s, h, b)| (s, h.to_string(), b.to_string()))
+                .collect(),
+        );
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(req) = det_rx.recv() {
+                if tx.send(req.auth).is_err() {
+                    break;
+                }
             }
         });
         (base, rx)
@@ -576,18 +649,18 @@ mod tests {
 
     #[test]
     fn expiry_classification() {
-        let today = parse_ymd_days("2026-12-10").unwrap();
+        let today = jst_date("2026-12-10").unwrap();
         assert_eq!(expiry_status_at(None, today), ExpiryState::None);
         assert_eq!(
-            expiry_status_at(Some("2026-12-09T00:00:00Z"), today),
+            expiry_status_at(Some("2026-12-08T15:00:00.000Z"), today),
             ExpiryState::Expired
         );
         assert_eq!(
-            expiry_status_at(Some("2026-12-17T00:00:00Z"), today),
+            expiry_status_at(Some("2026-12-16T15:00:00.000Z"), today),
             ExpiryState::Soon
         );
         assert_eq!(
-            expiry_status_at(Some("2026-12-18T00:00:00Z"), today),
+            expiry_status_at(Some("2026-12-17T15:00:00.000Z"), today),
             ExpiryState::Ok
         );
     }

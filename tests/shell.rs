@@ -5,8 +5,13 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+unsafe extern "C" {
+    fn setsid() -> std::ffi::c_int;
+}
 
 fn exe(p: &Path) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -48,7 +53,17 @@ fn check(name: &str, tag: &str, rc_files: &[&str], script: &str) -> Option<Strin
     let shim = xdg.join("lolipoper/shims/claude");
     exe(&shim);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lolipoper"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lolipoper"));
+    // Interactive login shells must use the test pipes even when cargo runs in a PTY.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .args(["shell", &sh])
         .env_clear()
         .env("HOME", &home)

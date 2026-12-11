@@ -1,5 +1,7 @@
+mod browser;
 mod gateway;
 mod launch;
+mod mgmt;
 mod panel;
 mod store;
 mod theme;
@@ -10,16 +12,23 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Overwrites a byte slice with zeros using volatile writes.
+pub(crate) fn zeroize_slice(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Overwrites a `String`'s heap buffer with zeros using volatile writes before clearing.
 fn zeroize_string(s: &mut String) {
     // SAFETY: writing zero bytes to valid UTF-8 storage keeps valid UTF-8 (all NULs),
     // and we immediately clear the string afterward.
     unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
+        zeroize_slice(s.as_bytes_mut());
     }
-    compiler_fence(Ordering::SeqCst);
     s.clear();
 }
 
@@ -172,12 +181,30 @@ fn run(args: &[String]) -> Result<()> {
     match rest {
         [] => {
             launch::check_not_nested()?;
-            if tui::run(&dir)? {
+            let lock = store::open_lock(&dir, "launcher.lock")?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(t(
+                        "この設定ディレクトリでは別のランチャーが起動しています。",
+                        "Another launcher is using this configuration directory.",
+                    )
+                    .into());
+                }
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            }
+            let should_launch = tui::run(&dir)?;
+            drop(lock);
+            if should_launch {
                 launch::exec_herdr(&dir, cwd_override.as_deref())?;
             }
             Ok(())
         }
         [cmd] if cmd == "stop" || cmd == "quit" => launch::stop_command(&dir),
+        [cmd] if cmd == "mgmt-refresh" => mgmt::refresh_cache(&dir, false).map(|_| ()),
+        [cmd, flag] if cmd == "mgmt-refresh" && flag == "--manual" => {
+            mgmt::refresh_cache(&dir, true).map(|_| ())
+        }
         [cmd] if cmd == "token" => launch::token(&dir),
         [cmd, cli, cli_args @ ..] if cmd == "shim" && launch::CLIS.contains(&cli.as_str()) => {
             launch::shim(&dir, cli, cli_args)

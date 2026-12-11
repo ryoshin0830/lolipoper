@@ -4,11 +4,14 @@
 //! Security & SRE invariants (N-01..N-05, SRE 3.1/3.2):
 //! - Never keeps raw API keys in memory across polls; reads from key storage per request.
 //! - Read-only with respect to `state.json` (no key add/delete/secret input inside herdr).
-//! - Stops auto-polling on 401/403 or when idle/detached; backs off with jitter.
+//! - Pauses API-key polling when idle/detached and backs off on errors.
+//! - Reads management data from cache and delegates refreshes to a separate process.
 
+use crate::browser;
 use crate::gateway::{self, BudgetState, GatewayError, KeyInfo};
 use crate::launch::{self, HarnessStatus, RunningHarness, SessionSummary};
-use crate::store::{self, Models, State, StatusCache};
+use crate::mgmt;
+use crate::store::{self, MgmtCache, MgmtKeyMeta, MgmtMeta, Models, SavedKey, State, StatusCache};
 use crate::theme::{self, Theme};
 use crate::tui::{SPINNER, format_expiry, handle_list_nav, poll_tui_step, truncate_width, yen};
 use crate::{Result, is_ja};
@@ -23,6 +26,7 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 use unicode_width::UnicodeWidthStr;
@@ -121,7 +125,7 @@ impl PollSchedule {
 }
 
 /// Applies ±20% jitter (0.80..=1.20x).
-fn jittered(base_secs: u64, seed: u64) -> Duration {
+pub(crate) fn jittered(base_secs: u64, seed: u64) -> Duration {
     let h = seed
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
@@ -156,6 +160,7 @@ pub enum PanelAction {
     ConfirmQuit,
     TogglePanelAndClose,
     RestoreShellAndClose,
+    OpenConsole,
 }
 
 pub struct PanelApp {
@@ -164,6 +169,9 @@ pub struct PanelApp {
     pub mode: PanelMode,
     pub key_id: String,
     pub key_label: String,
+    pub active_saved_key: Option<SavedKey>,
+    pub mgmt: Option<MgmtMeta>,
+    pub mgmt_cache: Option<MgmtCache>,
     pub key_info: Option<KeyInfo>,
     pub key_error: Option<GatewayError>,
     pub key_updated_at: u64,
@@ -185,6 +193,12 @@ pub struct PanelApp {
     pub tick: usize,
 }
 
+fn notice_rows(text: &str, width: usize) -> u16 {
+    text.lines()
+        .map(|line| line.width().div_ceil(width.max(1)).max(1))
+        .sum::<usize>() as u16
+}
+
 impl PanelApp {
     pub fn new(
         ja: bool,
@@ -196,6 +210,7 @@ impl PanelApp {
         cached_models: Vec<String>,
     ) -> Self {
         let key_id = state.last.clone().unwrap_or_default();
+        let active_saved_key = state.keys.iter().find(|k| k.id == key_id).cloned();
         let mut key_label = state.key_label(&key_id).unwrap_or(&key_id).to_string();
         let (key_info, key_updated_at) = match cached_status.filter(|c| c.key_id == key_id) {
             Some(c) => {
@@ -216,6 +231,9 @@ impl PanelApp {
             mode,
             key_id,
             key_label,
+            active_saved_key,
+            mgmt: state.mgmt.clone(),
+            mgmt_cache: None,
             key_info,
             key_error: None,
             key_updated_at,
@@ -252,6 +270,17 @@ impl PanelApp {
 
     fn s<'a>(&self, ja: &'a str, en: &'a str) -> &'a str {
         if self.ja { ja } else { en }
+    }
+
+    fn valid_mgmt_cache(&self) -> Option<&MgmtCache> {
+        let meta = self.mgmt.as_ref()?;
+        self.mgmt_cache.as_ref().filter(|c| c.belongs_to(meta))
+    }
+
+    fn matched_mgmt_key(&self) -> Option<&MgmtKeyMeta> {
+        let cache = self.valid_mgmt_cache()?;
+        let saved = self.active_saved_key.as_ref()?;
+        cache.match_key(saved)
     }
 
     /// Stable provider ordering (Claude -> OpenAI -> others, preserving gateway order within
@@ -392,6 +421,7 @@ impl PanelApp {
             if self.scroll_guide(k.code) {
                 return PanelAction::None;
             }
+            self.notice = None;
             return match k.code {
                 KeyCode::Char('i') => PanelAction::TogglePanelAndClose,
                 KeyCode::Char('n') => PanelAction::RestoreShellAndClose,
@@ -399,6 +429,7 @@ impl PanelApp {
                     self.mode = PanelMode::ModelsPopup;
                     PanelAction::None
                 }
+                KeyCode::Char('o') => PanelAction::OpenConsole,
                 KeyCode::Char('q') => {
                     self.mode = PanelMode::QuitPopup;
                     self.session_summary = None;
@@ -433,7 +464,11 @@ impl PanelApp {
             if matches!(k.code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.sidebar_guide = false;
                 self.guide_scroll = 0;
+                self.notice = None;
                 return PanelAction::None;
+            }
+            if k.code == KeyCode::Char('o') {
+                return PanelAction::OpenConsole;
             }
             if k.code == KeyCode::Char('q') {
                 self.quit_confirm = true;
@@ -578,6 +613,10 @@ impl PanelApp {
                 }
             }
             KeyCode::Char('r') => return PanelAction::Refresh,
+            KeyCode::Char('o') if self.mode == PanelMode::Sidebar => {
+                self.notice = None;
+                return PanelAction::OpenConsole;
+            }
             KeyCode::Esc => {
                 if !self.search.is_empty() {
                     self.search.clear();
@@ -680,7 +719,8 @@ impl PanelApp {
     fn render_sidebar(&mut self, f: &mut Frame, area: Rect) {
         let compact = area.height < 18 || area.width < 26;
         let show_inline_guide = area.height >= 26 && area.width >= 28;
-        let gw_h = self.gateway_height(compact);
+        let cost_rows = self.mgmt_cost_rows(area.width as usize);
+        let gw_h = self.gateway_height(compact, cost_rows.len() as u16);
         let [gw_a, gap_a, models_a] = Layout::vertical([
             Constraint::Length(gw_h),
             Constraint::Length(u16::from(!compact)),
@@ -688,7 +728,7 @@ impl PanelApp {
         ])
         .areas(area);
         let _ = gap_a;
-        self.render_gateway_section(f, gw_a, compact);
+        self.render_gateway_section(f, gw_a, compact, cost_rows);
         self.render_models_section(f, models_a, compact, true, show_inline_guide);
     }
 
@@ -721,11 +761,13 @@ impl PanelApp {
         self.render_models_section(f, body_a, compact, false, false);
     }
 
-    fn gateway_height(&self, compact: bool) -> u16 {
+    fn gateway_height(&self, compact: bool, cost_rows: u16) -> u16 {
         if compact {
             return 4;
         }
-        if self.key_error.as_ref().is_some_and(GatewayError::is_auth) {
+        if self.matched_mgmt_key().is_some_and(|m| m.blocked)
+            || self.key_error.as_ref().is_some_and(GatewayError::is_auth)
+        {
             return 5;
         }
         let Some(info) = &self.key_info else {
@@ -733,21 +775,95 @@ impl PanelApp {
         };
         let stale = u16::from(self.key_error.is_some());
         match info.budget_state() {
-            BudgetState::NoLimit => 5 + stale,
-            _ => 7 + stale,
+            BudgetState::NoLimit => 5 + cost_rows + stale,
+            _ => 7 + cost_rows + stale,
         }
     }
 
-    fn kv_row(&self, ja: &str, en: &str, val: &str, style: Style, val_w: usize) -> Line<'static> {
-        let k = self.s(ja, en);
-        let label = format!("{k}{}", " ".repeat(10usize.saturating_sub(k.width())));
-        Line::from(vec![
-            Span::styled(label, self.theme.text_muted),
-            Span::styled(truncate_width(val, val_w), style),
-        ])
+    fn mgmt_cost_rows(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(cache) = self.valid_mgmt_cache() else {
+            return Vec::new();
+        };
+        let val_w = width.saturating_sub(10);
+        if cache.auth_error.is_some() {
+            return vec![self.kv_row(
+                "管理連携",
+                "Mgmt",
+                self.s("トークン無効 (再起動後 t)", "Token invalid (t on launch)"),
+                self.theme.status_warn,
+                val_w,
+            )];
+        }
+        let Some(org_cost) = &cache.org_cost else {
+            let status = if cache.rate_limited {
+                self.s("レート制限中", "Rate limited")
+            } else {
+                self.s("取得できません", "Unavailable")
+            };
+            return vec![self.kv_row("費用", "Cost", status, self.theme.status_warn, val_w)];
+        };
+        let project_cost = self.matched_mgmt_key().map(|key| {
+            cache
+                .project_costs
+                .get(&key.project_id)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let (ja_k, en_k, cost) = match &project_cost {
+            Some(cost) => ("PJ費用", "Proj cost", cost),
+            None => ("組織費用", "Org cost", org_cost),
+        };
+        let (today, month) = (yen(cost.today_jpy), yen(cost.month_jpy));
+        let today = if self.ja {
+            format!("今日{today}")
+        } else {
+            today
+        };
+        let month = format!("{}{month}", self.s("月", "Mo "));
+        let mut value = format!("{today} / {month}");
+        if cache.rate_limited {
+            let mut rows = vec![self.kv_row(
+                ja_k,
+                en_k,
+                self.s("レート制限中", "Rate limited"),
+                self.theme.status_warn,
+                val_w,
+            )];
+            if value.width() > width {
+                rows.extend([today, month].map(|text| Line::styled(text, self.theme.text_muted)));
+            } else {
+                rows.push(Line::styled(value, self.theme.text_muted));
+            }
+            return rows;
+        }
+        let cached = self.s(" (キャッシュ)", " (cached)");
+        if cache
+            .cost_updated_at
+            .is_some_and(|at| store::now_unix().saturating_sub(at) >= mgmt::REFRESH_SECS)
+            && value.width() + cached.width() <= val_w
+        {
+            value.push_str(cached);
+        }
+        let style = if self.key_error.is_some() {
+            self.theme.text_muted
+        } else {
+            self.theme.text_primary
+        };
+        vec![self.kv_row(ja_k, en_k, &value, style, val_w)]
     }
 
-    fn render_gateway_section(&self, f: &mut Frame, area: Rect, compact: bool) {
+    fn kv_row(&self, ja: &str, en: &str, val: &str, style: Style, val_w: usize) -> Line<'static> {
+        self.theme
+            .kv_line(self.s(ja, en), 10, val, style, val_w + 10)
+    }
+
+    fn render_gateway_section(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        compact: bool,
+        cost_rows: Vec<Line<'static>>,
+    ) {
         let w = area.width as usize;
         let val_w = w.saturating_sub(10).max(8);
         let spin = SPINNER[self.tick % SPINNER.len()];
@@ -777,36 +893,48 @@ impl PanelApp {
         );
         let model_row = self.kv_row("モデル", "Model", active, self.theme.accent_brand, val_w);
 
+        let is_blocked = self.matched_mgmt_key().is_some_and(|m| m.blocked);
+
         if compact {
-            let summary = match &self.key_info {
-                Some(info) => match info.budget_state() {
-                    BudgetState::NoLimit => format!(
-                        "{} · {} {}",
-                        self.key_label,
-                        self.s("利用", "Used"),
-                        yen(info.usage.unwrap_or(0.0))
-                    ),
-                    BudgetState::Exhausted => format!(
-                        "{} · {}",
-                        self.key_label,
-                        self.s("上限到達", "Limit reached")
-                    ),
-                    _ => {
-                        let lim = info.limit.unwrap_or(0.0);
-                        let pct = if lim > 0.0 {
-                            ((info.usage.unwrap_or(0.0) / lim) * 100.0).clamp(0.0, 100.0)
-                        } else {
-                            100.0
-                        };
-                        let rem = yen(info.remaining().unwrap_or(0.0));
-                        if self.ja {
-                            format!("{} · 残 {rem} ({pct:.0}%)", self.key_label)
-                        } else {
-                            format!("{} · {rem} left ({pct:.0}%)", self.key_label)
+            let (summary, sum_st) = if is_blocked {
+                let suf = format!(" · {}", self.s("停止中", "blocked"));
+                let k_w = w.saturating_sub(suf.width()).max(4);
+                (
+                    format!("{}{suf}", truncate_width(&self.key_label, k_w)),
+                    self.theme.status_error.add_modifier(Modifier::BOLD),
+                )
+            } else {
+                let txt = match &self.key_info {
+                    Some(info) => match info.budget_state() {
+                        BudgetState::NoLimit => format!(
+                            "{} · {} {}",
+                            self.key_label,
+                            self.s("利用", "Used"),
+                            yen(info.usage.unwrap_or(0.0))
+                        ),
+                        BudgetState::Exhausted => format!(
+                            "{} · {}",
+                            self.key_label,
+                            self.s("上限到達", "Limit reached")
+                        ),
+                        _ => {
+                            let lim = info.limit.unwrap_or(0.0);
+                            let pct = if lim > 0.0 {
+                                ((info.usage.unwrap_or(0.0) / lim) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                100.0
+                            };
+                            let rem = yen(info.remaining().unwrap_or(0.0));
+                            if self.ja {
+                                format!("{} · 残 {rem} ({pct:.0}%)", self.key_label)
+                            } else {
+                                format!("{} · {rem} left ({pct:.0}%)", self.key_label)
+                            }
                         }
-                    }
-                },
-                None => self.key_label.clone(),
+                    },
+                    None => self.key_label.clone(),
+                };
+                (txt, self.theme.text_primary)
             };
             let exp_line = match &self.key_info {
                 Some(info) => {
@@ -823,7 +951,7 @@ impl PanelApp {
             };
             let lines = vec![
                 header,
-                Line::styled(truncate_width(&summary, w), self.theme.text_primary),
+                Line::styled(truncate_width(&summary, w), sum_st),
                 exp_line,
                 Line::styled(truncate_width(active, w), self.theme.accent_brand),
             ];
@@ -831,30 +959,42 @@ impl PanelApp {
             return;
         }
 
-        if self.key_error.as_ref().is_some_and(GatewayError::is_auth) {
-            let lines = vec![
-                header,
-                key_row,
-                Line::styled(
-                    truncate_width(
-                        self.s("✗ API キー無効/失効", "✗ API key invalid/revoked"),
-                        w,
-                    ),
-                    self.theme.status_error.add_modifier(Modifier::BOLD),
+        let warning = if is_blocked {
+            Some((
+                self.s(
+                    "✗ このキーはコンソールで停止中です",
+                    "✗ This key is blocked in the console",
                 ),
-                Line::styled(
-                    truncate_width(
-                        self.s(
-                            "再起動してキー切替 (r 再確認)",
-                            "Restart to switch key (r retry)",
-                        ),
-                        w,
-                    ),
-                    self.theme.text_muted,
+                self.s(
+                    "o でコンソールを確認 · r で再確認",
+                    "o open console · r refresh",
                 ),
-                model_row,
-            ];
-            f.render_widget(Paragraph::new(lines), area);
+            ))
+        } else if self.key_error.as_ref().is_some_and(GatewayError::is_auth) {
+            Some((
+                self.s("✗ API キー無効/失効", "✗ API key invalid/revoked"),
+                self.s(
+                    "再起動してキー切替 (r 再確認)",
+                    "Restart to switch key (r retry)",
+                ),
+            ))
+        } else {
+            None
+        };
+        if let Some((warning, hint)) = warning {
+            f.render_widget(
+                Paragraph::new(vec![
+                    header,
+                    key_row,
+                    Line::styled(
+                        truncate_width(warning, w),
+                        self.theme.status_error.add_modifier(Modifier::BOLD),
+                    ),
+                    Line::styled(truncate_width(hint, w), self.theme.text_muted),
+                    model_row,
+                ]),
+                area,
+            );
             return;
         }
 
@@ -911,8 +1051,9 @@ impl PanelApp {
                     val_w,
                 ),
                 exp_row,
-                model_row,
             ];
+            lines.extend(cost_rows);
+            lines.push(model_row);
             lines.extend(offline_row);
             f.render_widget(Paragraph::new(lines), area);
             return;
@@ -940,7 +1081,13 @@ impl PanelApp {
             val_w,
         );
         let mut used_val = format!("{} / {}", yen(usage), yen(lim));
-        if let Some(reset) = info.reset_label(self.ja) {
+        let mgmt_reset = self
+            .matched_mgmt_key()
+            .and_then(|m| m.next_budget_reset_at.as_deref())
+            .and_then(mgmt::format_reset_short)
+            .map(|r| format!("{r}↻"));
+        let reset_tag = mgmt_reset.as_deref().or_else(|| info.reset_label(self.ja));
+        if let Some(reset) = reset_tag {
             let with_r = format!("{used_val} ({reset})");
             if with_r.width() <= val_w {
                 used_val = with_r;
@@ -949,8 +1096,9 @@ impl PanelApp {
         let mut bot = vec![
             self.kv_row("利用", "Used", &used_val, self.theme.text_muted, val_w),
             exp_row,
-            model_row,
         ];
+        bot.extend(cost_rows);
+        bot.push(model_row);
         bot.extend(offline_row);
 
         let [top_a, gauge_a, bot_a] = Layout::vertical([
@@ -992,11 +1140,7 @@ impl PanelApp {
         let w = area.width as usize;
         let filtered: Vec<String> = self.filtered_models().into_iter().cloned().collect();
         let notice = self.current_notice();
-        let notice_h: u16 = match &notice {
-            None => 0,
-            Some((txt, _)) if txt.width() > w && area.height >= 12 => 2,
-            Some(_) => 1,
-        };
+        let notice_h = notice.as_ref().map_or(0, |(txt, _)| notice_rows(txt, w));
         let guide_h: u16 = if show_inline_guide { 5 } else { 0 };
 
         let [
@@ -1166,7 +1310,7 @@ impl PanelApp {
 
         if let Some((txt, st)) = notice {
             f.render_widget(
-                Paragraph::new(Line::styled(txt, st)).wrap(Wrap { trim: true }),
+                Paragraph::new(txt).style(st).wrap(Wrap { trim: true }),
                 notice_a,
             );
         }
@@ -1239,42 +1383,21 @@ impl PanelApp {
 
     fn render_inline_guide(&self, f: &mut Frame, area: Rect) {
         let w = area.width as usize;
-        let col1 = if w >= 35 { 18 } else { (w / 2).max(14) };
-        let col2 = w.saturating_sub(col1);
-        let two_col = |k1: &str, v1: &str, k2: &str, v2: &str| {
-            Line::from(vec![
-                Span::styled(pad_col(&format!("{k1} {v1}"), col1), self.theme.text_muted),
-                Span::styled(
-                    truncate_width(&format!("{k2} {v2}"), col2),
-                    self.theme.text_muted,
-                ),
-            ])
-        };
+        let row1 = self.s(
+            "左で claude / codex / pi を実行",
+            "Run claude / codex / pi left",
+        );
+        let row2 = self.s(
+            "o 開く  ^B i パネル  ^B m モデル",
+            "o console  ^B i panel  ^B m models",
+        );
+        let row3 = self.s("^B q 完全終了  ^B ? 使い方", "^B q quit  ^B ? guide");
         let lines = vec![
             Line::from(""),
             self.section_rule(self.s("使い方", "GUIDE"), w),
-            Line::styled(
-                truncate_width(
-                    self.s(
-                        "左で claude / codex / pi を実行",
-                        "Run claude / codex / pi left",
-                    ),
-                    w,
-                ),
-                self.theme.text_primary,
-            ),
-            two_col(
-                "^B i",
-                self.s("パネル", "panel"),
-                "^B m",
-                self.s("モデル", "models"),
-            ),
-            two_col(
-                "^B q",
-                self.s("完全終了", "quit"),
-                "^B ?",
-                self.s("使い方", "full guide"),
-            ),
+            Line::styled(truncate_width(row1, w), self.theme.text_primary),
+            Line::styled(truncate_width(row2, w), self.theme.text_muted),
+            Line::styled(truncate_width(row3, w), self.theme.text_muted),
         ];
         f.render_widget(Paragraph::new(lines), area);
     }
@@ -1287,10 +1410,13 @@ impl PanelApp {
         footer: &[(&str, &str)],
     ) -> Rect {
         let w = area.width as usize;
-        let [head_a, sep1_a, body_a, sep2_a, foot_a] = Layout::vertical([
+        let notice = self.notice.as_ref();
+        let notice_h = notice.map_or(0, |(txt, _)| notice_rows(txt, w));
+        let [head_a, sep1_a, body_a, notice_a, sep2_a, foot_a] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(3),
+            Constraint::Length(notice_h),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -1298,6 +1424,19 @@ impl PanelApp {
         f.render_widget(Paragraph::new(title), head_a);
         let rule = Line::styled("─".repeat(w), self.theme.border_subtle);
         f.render_widget(Paragraph::new(rule.clone()), sep1_a);
+        if let Some((txt, is_err)) = notice {
+            let st = if *is_err {
+                self.theme.status_warn
+            } else {
+                self.theme.status_ok
+            };
+            f.render_widget(
+                Paragraph::new(txt.as_str())
+                    .style(st)
+                    .wrap(Wrap { trim: true }),
+                notice_a,
+            );
+        }
         f.render_widget(Paragraph::new(rule), sep2_a);
         f.render_widget(Paragraph::new(self.theme.keycap_footer(footer, w)), foot_a);
         body_a
@@ -1392,7 +1531,7 @@ impl PanelApp {
         let (indent, prefix, kw) = if narrow {
             ("", "^B ", 8)
         } else {
-            ("  ", "  Ctrl+B ", 16)
+            ("  ", "  Ctrl+B ", 18)
         };
         let mut lines = Vec::new();
         if !narrow {
@@ -1440,6 +1579,21 @@ impl PanelApp {
             }
             lines.push(self.guide_kv(&format!("{prefix}{k}"), kw, self.s(ja, en)));
         }
+        let (o_key, o_desc) = if narrow {
+            (
+                "o",
+                self.s("コンソールをブラウザーで開く", "Open console in browser"),
+            )
+        } else {
+            (
+                self.s("  o (サイドバー)", "  o (sidebar)"),
+                self.s(
+                    "コンソールをブラウザーで開く (この画面からも o で実行可)",
+                    "Open console in browser (also works here)",
+                ),
+            )
+        };
+        lines.push(self.guide_kv(o_key, kw, o_desc));
         lines.push(Line::from(""));
         lines.push(sec("ペインを閉じたとき", "Closed a pane?"));
         let recovery = if is_popup {
@@ -1471,28 +1625,22 @@ impl PanelApp {
     fn render_guide_popup(&mut self, f: &mut Frame, area: Rect) {
         let w = area.width as usize;
         let narrow = area.height < 21 || area.width < 66;
-        let pairs: Vec<(&str, &str)> = if w < 50 {
+        let pairs: Vec<(&str, &str)> = if w < 52 {
             vec![
-                ("i", self.s("欄", "pan")),
-                ("n", self.s("新", "new")),
-                ("m", self.s("選", "mod")),
-                ("q", self.s("終", "quit")),
-                ("Esc", self.s("閉", "esc")),
+                ("i", self.s("欄", "ui")),
+                ("n", self.s("新", "sh")),
+                ("m", self.s("選", "md")),
+                ("o", self.s("開", "go")),
+                ("q", self.s("終", "qt")),
+                ("Esc", self.s("閉", "x")),
             ]
-        } else if w < 64 {
+        } else {
             vec![
                 ("i", self.s("パネル", "panel")),
                 ("n", self.s("新端末", "shell")),
                 ("m", self.s("モデル", "models")),
+                ("o", self.s("コンソール", "console")),
                 ("q", self.s("終了", "quit")),
-                ("Esc", self.s("閉じる", "close")),
-            ]
-        } else {
-            vec![
-                ("i", self.s("パネル復元", "restore panel")),
-                ("n", self.s("新規端末", "new shell")),
-                ("m", self.s("モデル選択", "models")),
-                ("q", self.s("完全終了", "quit")),
                 ("Esc", self.s("閉じる", "close")),
             ]
         };
@@ -1511,6 +1659,7 @@ impl PanelApp {
         let title =
             self.title_with_hint(self.s("使い方", "Guide"), self.s("Esc 戻る", "Esc back"), w);
         let pairs = [
+            ("o", self.s("開く", "web")),
             ("q", self.s("完全終了", "quit")),
             ("Esc", self.s("戻る", "back")),
         ];
@@ -2089,6 +2238,19 @@ fn spawn_restart_harnesses(
     });
 }
 
+fn spawn_mgmt_refresh(dir: &Path, manual: bool) -> Result<Child> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("--dir").arg(dir).arg("mgmt-refresh");
+    if manual {
+        command.arg("--manual");
+    }
+    Ok(command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
 pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let mode = match mode_str {
         "sidebar" | "status" | "combined" => PanelMode::Sidebar,
@@ -2118,11 +2280,14 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
         cached_status,
         cached_models,
     );
+    app.mgmt_cache = store::load_mgmt_cache(dir);
 
     let state_path = dir.join("state.json");
     let models_path = dir.join("models-state.json");
+    let mgmt_cache_path = dir.join("mgmt-cache.json");
     let mut last_state_mtime: Option<SystemTime> = store::file_mtime(&state_path);
     let mut last_models_mtime: Option<SystemTime> = store::file_mtime(&models_path);
+    let mut last_mgmt_mtime: Option<SystemTime> = store::file_mtime(&mgmt_cache_path);
 
     let (tx, rx) = mpsc::channel::<PanelMsg>();
     let mut sched = PollSchedule::new(Instant::now(), has_cached_models);
@@ -2137,6 +2302,8 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
         let mut dirty = true;
         let mut last_tick = Instant::now();
         let mut last_mtime_check = Instant::now();
+        let mut next_mgmt_at = last_mtime_check + jittered(mgmt::REFRESH_SECS, store::now_unix());
+        let mut mgmt_refresh: Option<Child> = None;
 
         loop {
             let now = Instant::now();
@@ -2167,17 +2334,20 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 let sm = store::file_mtime(&state_path);
                 if sm != last_state_mtime {
                     last_state_mtime = sm;
-                    if let Ok(st) = State::load(dir)
-                        && let Some(new_id) = st.last.as_deref()
-                        && new_id != app.key_id
-                    {
-                        app.key_id = new_id.to_string();
-                        app.key_label = st.key_label(new_id).unwrap_or(new_id).to_string();
-                        app.key_error = None;
-                        sched.auth_stopped = false;
-                        sched.key_failures = 0;
-                        sched.next_key_at = now;
-                        sched.next_models_at = now;
+                    if let Ok(st) = State::load(dir) {
+                        if let Some(new_id) = st.last.as_deref() {
+                            app.active_saved_key = st.keys.iter().find(|k| k.id == new_id).cloned();
+                            if new_id != app.key_id {
+                                app.key_id = new_id.to_string();
+                                app.key_label = st.key_label(new_id).unwrap_or(new_id).to_string();
+                                app.key_error = None;
+                                sched.auth_stopped = false;
+                                sched.key_failures = 0;
+                                sched.next_key_at = now;
+                                sched.next_models_at = now;
+                            }
+                        }
+                        app.mgmt = st.mgmt;
                         dirty = true;
                     }
                 }
@@ -2186,6 +2356,27 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     last_models_mtime = mm;
                     app.models_active = store::load_models(dir);
                     dirty = true;
+                }
+                let mgm = store::file_mtime(&mgmt_cache_path);
+                if mgm != last_mgmt_mtime {
+                    last_mgmt_mtime = mgm;
+                    app.mgmt_cache = store::load_mgmt_cache(dir);
+                    dirty = true;
+                }
+            }
+
+            if let Some(child) = &mut mgmt_refresh
+                && !matches!(child.try_wait(), Ok(None))
+            {
+                mgmt_refresh = None;
+            }
+            if wants_key && app.mgmt.is_some() && mgmt_refresh.is_none() && now >= next_mgmt_at {
+                next_mgmt_at = now + jittered(mgmt::REFRESH_SECS, store::now_unix());
+                if app
+                    .valid_mgmt_cache()
+                    .is_none_or(|cache| cache.can_auto_refresh(store::now_unix()))
+                {
+                    mgmt_refresh = spawn_mgmt_refresh(dir, false).ok();
                 }
             }
 
@@ -2313,6 +2504,10 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     if sched.can_manual_refresh(now) {
                         sched.last_manual_refresh = Some(now);
                         sched.auth_stopped = false;
+                        if wants_key && app.mgmt.is_some() && mgmt_refresh.is_none() {
+                            next_mgmt_at = now + jittered(mgmt::REFRESH_SECS, store::now_unix());
+                            mgmt_refresh = spawn_mgmt_refresh(dir, true).ok();
+                        }
                         if wants_key && !app.key_fetching && !app.key_id.is_empty() {
                             app.key_fetching = true;
                             spawn_fetch_key(dir.to_path_buf(), app.key_id.clone(), tx.clone());
@@ -2359,6 +2554,17 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     launch::restore_shell_pane(dir);
                     return Ok(());
                 }
+                PanelAction::OpenConsole => {
+                    let notice = browser::open_console_toast(
+                        app.mgmt.as_ref().map(|m| m.account_id.as_str()),
+                        false,
+                        ja,
+                    );
+                    if !notice.1 && app.mode == PanelMode::GuidePopup {
+                        return Ok(());
+                    }
+                    app.notice = Some(notice);
+                }
             }
         }
     })
@@ -2403,6 +2609,8 @@ mod tests {
             keys: vec![store::SavedKey {
                 id: "k1".into(),
                 label: "dev-project-key".into(),
+                remote_key_id: None,
+                project_id: None,
             }],
             last: Some("k1".into()),
             ..State::default()
@@ -2569,11 +2777,12 @@ mod tests {
         assert!(wide_ja.contains("Ctrl+B i"), "{wide_ja}");
         assert!(wide_ja.contains("Ctrl+B q"), "{wide_ja}");
         assert!(wide_ja.contains("Ctrl+B d"), "{wide_ja}");
-        assert!(wide_ja.contains("パネル復元"), "{wide_ja}");
+        assert!(wide_ja.contains("o  コンソール"), "{wide_ja}");
+        assert!(wide_ja.contains("i  パネル"), "{wide_ja}");
 
         let compact_ja = render_panel(&mut ja, 47, 17);
         assert!(compact_ja.contains("lolipoper の使い方"), "{compact_ja}");
-        for k in ["i  欄", "n  新", "m  選", "q  終", "Esc  閉"] {
+        for k in ["i  欄", "n  新", "m  選", "o  開", "q  終", "Esc  閉"] {
             assert!(
                 compact_ja.contains(k),
                 "80x24 JA guide missing {k}: {compact_ja}"
@@ -2583,10 +2792,11 @@ mod tests {
         let mut en = mk(false);
         let wide_en = render_panel(&mut en, 110, 28);
         assert!(wide_en.contains("lolipoper Guide"), "{wide_en}");
-        assert!(wide_en.contains("restore panel"), "{wide_en}");
+        assert!(wide_en.contains("o  console"), "{wide_en}");
+        assert!(wide_en.contains("i  panel"), "{wide_en}");
         let compact_en = render_panel(&mut en, 47, 17);
         assert!(compact_en.contains("^B q"), "{compact_en}");
-        for k in ["i  pan", "n  new", "m  mod", "q  quit", "Esc  esc"] {
+        for k in ["i  ui", "n  sh", "m  md", "o  go", "q  qt", "Esc  x"] {
             assert!(
                 compact_en.contains(k),
                 "80x24 EN guide missing {k}: {compact_en}"
@@ -2707,6 +2917,8 @@ mod tests {
             keys: vec![store::SavedKey {
                 id: "k1".into(),
                 label: "dev-key".into(),
+                remote_key_id: None,
+                project_id: None,
             }],
             last: Some("k1".into()),
             ..State::default()
@@ -2783,5 +2995,151 @@ mod tests {
         );
         assert_eq!(app.on_key(key(KeyCode::Esc)), PanelAction::None);
         assert!(!app.quit_confirm);
+    }
+
+    #[test]
+    fn sidebar_mgmt_cache_blocked_costs_and_open_console() {
+        let pj = "00000000-0000-4000-8000-000000000011";
+        let acc = "00000000-0000-4000-8000-000000000001";
+        let st = State {
+            keys: vec![store::SavedKey {
+                id: "k1".into(),
+                label: "dev-project-key".into(),
+                remote_key_id: Some("rk-1".into()),
+                project_id: Some(pj.into()),
+            }],
+            last: Some("k1".into()),
+            mgmt: Some(store::MgmtMeta {
+                revision: String::new(),
+                account_id: acc.into(),
+                display_name: "Example Org".into(),
+            }),
+            ..State::default()
+        };
+        let status_cache = StatusCache {
+            key_id: "k1".into(),
+            label: "dev-project-key".into(),
+            info: Some(KeyInfo {
+                label: "dev-project-key".into(),
+                limit: Some(5000.0),
+                limit_remaining: Some(3750.0),
+                limit_reset: Some("monthly".into()),
+                usage: Some(1250.0),
+                expires_at: Some("2027-03-31T00:00:00Z".into()),
+            }),
+            error_short: None,
+            auth_failed: false,
+            updated_at: store::now_unix(),
+        };
+        let mut app = PanelApp::new(
+            true,
+            Theme::light(),
+            PanelMode::Sidebar,
+            &st,
+            Models {
+                active: Some("claude-sonnet-5-5".into()),
+                fetched: true,
+            },
+            Some(status_cache),
+            vec!["claude-sonnet-5-5".into()],
+        );
+        let mut pj_costs = std::collections::HashMap::new();
+        pj_costs.insert(
+            pj.to_string(),
+            store::CostTotals {
+                today_jpy: 85.0,
+                month_jpy: 1240.0,
+            },
+        );
+        app.mgmt_cache = Some(MgmtCache {
+            keys_complete: true,
+            account_id: acc.into(),
+            display_name: "Example Org".into(),
+            keys: vec![store::MgmtKeyMeta {
+                key_id: "rk-1".into(),
+                project_id: pj.into(),
+                key_alias: "dev-project-key".into(),
+                blocked: false,
+                next_budget_reset_at: Some("2026-12-31T15:00:00.000Z".into()),
+                ..store::MgmtKeyMeta::default()
+            }],
+            org_cost: Some(store::CostTotals {
+                today_jpy: 120.0,
+                month_jpy: 3450.0,
+            }),
+            project_costs: pj_costs,
+            ..MgmtCache::default()
+        });
+
+        let ja_out = render_panel(&mut app, 42, 34);
+        assert!(ja_out.contains("PJ費用"), "{ja_out}");
+        assert!(ja_out.contains("今日¥85 / 月¥1,240"), "{ja_out}");
+        assert!(ja_out.contains("(1/1↻)"), "{ja_out}");
+        assert!(ja_out.contains("o 開く"), "{ja_out}");
+
+        app.ja = false;
+        let en_out = render_panel(&mut app, 42, 34);
+        assert!(en_out.contains("Proj cost"), "{en_out}");
+        assert!(en_out.contains("¥85 / Mo ¥1,240"), "{en_out}");
+        assert!(en_out.contains("o console"), "{en_out}");
+
+        let cache = app.mgmt_cache.as_mut().unwrap();
+        cache.rate_limited = true;
+        cache.project_costs.insert(
+            pj.into(),
+            store::CostTotals {
+                today_jpy: 125.50,
+                month_jpy: 1_245.75,
+            },
+        );
+        for (ja, status) in [(true, "レート制限中"), (false, "Rate limited")] {
+            app.ja = ja;
+            let limited = render_panel(&mut app, 42, 34);
+            for expected in [status, "¥125.50", "¥1,245.75"] {
+                assert!(limited.contains(expected), "{limited}");
+            }
+        }
+
+        // `o` triggers OpenConsole from Sidebar and from inline guide.
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('o'))),
+            PanelAction::OpenConsole
+        );
+        app.on_key(key(KeyCode::Char('?')));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('o'))),
+            PanelAction::OpenConsole
+        );
+        app.on_key(key(KeyCode::Esc));
+
+        // Blocked key replaces budget gauge with blocked error notice in both normal & compact.
+        app.ja = true;
+        app.mgmt_cache.as_mut().unwrap().keys[0].blocked = true;
+        let blk_ja = render_panel(&mut app, 42, 34);
+        assert!(blk_ja.contains("コンソールで停止中"), "{blk_ja}");
+        let blk_compact = render_panel(&mut app, 25, 22);
+        assert!(blk_compact.contains("停止中"), "{blk_compact}");
+        assert!(!blk_compact.contains("PJ費用"), "{blk_compact}");
+
+        // Auth error in mgmt cache displays warning while /v1/key & models keep rendering.
+        app.mgmt_cache.as_mut().unwrap().keys[0].blocked = false;
+        app.mgmt_cache.as_mut().unwrap().auth_error = Some(401);
+        let auth_err = render_panel(&mut app, 42, 34);
+        assert!(auth_err.contains("トークン無効"), "{auth_err}");
+        assert!(auth_err.contains("¥3,750"), "{auth_err}");
+
+        // GuidePopup `o` emits OpenConsole and displays copyable URL notice on failure.
+        app.mode = PanelMode::GuidePopup;
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('o'))),
+            PanelAction::OpenConsole
+        );
+        app.notice = Some((
+            format!("開けませんでした:\nhttps://ai-gateway.lolipop.jp/accounts/{acc}"),
+            true,
+        ));
+        let g_err = render_panel(&mut app, 72, 20);
+        let flat: String = g_err.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(flat.contains(acc), "{g_err}");
     }
 }

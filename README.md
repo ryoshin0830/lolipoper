@@ -29,14 +29,17 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, or your usual herdr config and sessions.
 - herdr runs as its own session (`lolipoper`) with its own config file, and keeps that session and its state in `~/.config/lolipoper/`, not in `~/.config/herdr/`.
 - Inside herdr, a single unified right-side panel (`lolipoper`) shows the active API key status, searchable model list, and a compact quick guide. Choosing a model applies it to all harnesses (`claude` / `codex` / `pi`) strictly inside lolipoper and offers to safely restart and resume any running harnesses.
-  - `Ctrl+B ?`: open the lolipoper guide & pane recovery hub (`i` restore panel, `n` new shell, `m` models, `q` quit)
+  - `Ctrl+B ?`: open the lolipoper guide & pane recovery hub (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit)
   - `Ctrl+B m`: open the model selector popup anywhere
   - `Ctrl+B i`: toggle or restore the right-side `lolipoper` panel (restores a shell pane if the panel is alone)
   - `Ctrl+B q`: quit lolipoper completely with confirmation (stops the background herdr server)
   - `Ctrl+B d`: detach and keep running in the background (reattach with `lolipoper`, or stop with `lolipoper stop`)
   - `Ctrl+B H`: show all built-in herdr keybindings
 - By default, herdr starts in your home directory (`~`). Pass `--cwd <path>` (e.g. `lolipoper --cwd .`) to start in a specific directory instead.
-- API keys are stored in the macOS Keychain, or in `~/.config/lolipoper/keys/` (mode 0600, directory mode 0700) on Linux.
+- Press `o` from the launcher, right-side panel, or `Ctrl+B ?` guide to open the gateway console in your browser (opens your organization page if a management token is set, otherwise the top page; prints the URL if a browser cannot be opened).
+- Optional management token (`t` in the launcher): completely optional — every existing feature works without it. Adding one enables today/this-month cost summaries (org & project level), blocked-key & next-reset warnings, and direct API key issuance with `n`. Press `a` to paste an existing key. Because management tokens have full owner permissions, a short expiry (e.g. 30 days) is recommended. lolipoper only reads status/activity and issues/confirms new API keys (no delete/revoke/mutation operations), stores the token in the same Keychain / `0600` backend, and never exposes it to herdr panels or CLI shims (panels read non-secret cached summaries only).
+- Processes running as your OS user can access unlocked credentials. Leave the management token unset when running agents in untrusted repositories.
+- API keys (and the optional management token) are stored in the macOS Keychain, or in `~/.config/lolipoper/keys/` (mode 0600, directory mode 0700) on Linux.
 - The key is read only when `claude` / `codex` / `pi` starts and is never exported to your pane shell. Note that Claude Code receives `ANTHROPIC_AUTH_TOKEN` as a process environment variable (due to the gateway's single-auth-header constraint) and may pass it to child processes it spawns, and any process running as your user can run `lolipoper token` over a pipe; set a spending limit and expiry on keys used with untrusted repositories.
 - No telemetry.
 - Claude Code's output limit (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`) and pi's model `maxTokens` are set to 8192 tokens. The gateway reserves the cost of the output limit from your balance before each request, so large defaults can fail with `402 Insufficient balance` on a small balance. If you set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` yourself, lolipoper keeps your value.

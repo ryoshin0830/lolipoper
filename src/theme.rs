@@ -184,6 +184,25 @@ impl Theme {
         Line::from(Span::styled("▎ ", self.border_focus))
     }
 
+    /// Key-value row (`label` padded to `label_w` in muted style + truncated `val`).
+    pub fn kv_line(
+        &self,
+        label: &str,
+        label_w: usize,
+        val: &str,
+        val_st: Style,
+        max_w: usize,
+    ) -> Line<'static> {
+        let pad = " ".repeat(label_w.saturating_sub(label.width()));
+        Line::from(vec![
+            Span::styled(format!("{label}{pad}"), self.text_muted),
+            Span::styled(
+                crate::tui::truncate_width(val, max_w.saturating_sub(label_w).max(8)),
+                val_st,
+            ),
+        ])
+    }
+
     /// Rounded card/modal block with generous padding.
     pub fn modal_block<'a>(&self, title: &'a str, focused: bool, compact: bool) -> Block<'a> {
         let pad = if compact {
