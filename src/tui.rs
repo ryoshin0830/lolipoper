@@ -101,26 +101,28 @@ pub(crate) fn format_expiry(
     theme: &Theme,
     with_expired_label: bool,
 ) -> (String, Style) {
-    match (&info.expires_at, info.expiry_state()) {
-        (None, _) => (
+    let Some(expiry) = &info.expires_at else {
+        return (
             if ja { "無期限" } else { "no expiry" }.into(),
             theme.text_muted,
-        ),
-        (Some(e), ExpiryState::Expired) => {
-            let d = e.get(..10).unwrap_or(e);
-            let txt = if with_expired_label {
-                if ja {
-                    format!("期限切れ ({d})")
-                } else {
-                    format!("expired ({d})")
-                }
+        );
+    };
+    let date = gateway::jst_date(expiry).map_or_else(
+        || expiry.get(..10).unwrap_or(expiry).into(),
+        |date| date.to_string(),
+    );
+    match info.expiry_state() {
+        ExpiryState::Expired => {
+            let label = if with_expired_label {
+                let status = if ja { "期限切れ" } else { "expired" };
+                format!("{status} ({date})")
             } else {
-                d.into()
+                date
             };
-            (txt, theme.status_error.add_modifier(Modifier::BOLD))
+            (label, theme.status_error.add_modifier(Modifier::BOLD))
         }
-        (Some(e), ExpiryState::Soon) => (e.get(..10).unwrap_or(e).into(), theme.status_warn),
-        (Some(e), _) => (e.get(..10).unwrap_or(e).into(), theme.text_muted),
+        ExpiryState::Soon => (date, theme.status_warn),
+        _ => (date, theme.text_muted),
     }
 }
 
@@ -204,7 +206,7 @@ fn mask_mgmt(s: &str) -> String {
     }
 }
 
-const EXPIRY_PRESETS: [u32; 5] = [7, 30, 90, 180, 365];
+const EXPIRY_PRESETS: [u32; 6] = [1, 7, 30, 90, 180, 365];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueFormFocus {
@@ -477,7 +479,7 @@ impl App {
             projects,
             project_idx,
             alias: format!("lolipoper-{}", mgmt::jst_today_compact(store::now_unix())),
-            expiry_idx: 1, // 30 days
+            expiry_idx: 2, // 30 days
             confirming: false,
             focus: IssueFormFocus::Alias,
             error: None,
@@ -1813,9 +1815,9 @@ impl App {
                 IssueWizard::Form {
                     confirming: false, ..
                 } => vec![
+                    ("Enter", self.s("次へ", "next")),
                     ("Tab", self.s("項目移動", "next field")),
                     ("←→", self.s("期限選択", "expiry")),
-                    ("Enter", self.s("確認へ", "review")),
                     ("Ctrl+U", self.s("消去", "clear")),
                     ("Esc", self.s("戻る", "back")),
                 ],
@@ -1959,12 +1961,19 @@ impl App {
                 ),
                 Line::styled(
                     self.s(
-                        "lolipoper は読み取りとキー発行にのみ使用します。",
-                        "lolipoper uses it to read account data and issue keys.",
+                        "用途は読み取りとキー発行のみです。",
+                        "Used to read account data and issue keys.",
                     ),
                     muted,
                 ),
-                Line::styled(self.mgmt_storage_label(), muted),
+                Line::styled(
+                    format!(
+                        "{}: {}",
+                        self.s("保存先", "Storage"),
+                        self.mgmt_storage_label()
+                    ),
+                    muted,
+                ),
             ]
         } else {
             vec![
@@ -2792,6 +2801,10 @@ fn spawn_launch_prep(
     tx: mpsc::Sender<BgMsg>,
 ) {
     std::thread::spawn(move || {
+        if let Err(e) = launch::check_socket_path(&dir) {
+            let _ = tx.send(BgMsg::LaunchErr(launch_id, e.to_string(), false));
+            return;
+        }
         if let Err(e) = launch::prepare_models(&dir, &key_id)
             && !allow_no_models
             && !dir.join("pi").join("models.json").exists()
@@ -3365,10 +3378,11 @@ pub mod tests {
         assert_eq!(yen(1250.5), "¥1,250.50");
         assert_eq!(truncate_width("日本語テスト", 7), "日本語⋯");
         let soon = KeyInfo {
-            expires_at: Some("2026-12-12T00:00:00Z".into()),
+            expires_at: Some("2026-12-11T15:00:00.000Z".into()),
             ..KeyInfo::default()
         };
         let (s, _) = format_expiry(&soon, true, &Theme::light(), true);
+        assert!(s.contains("2026-12-12"), "{s}");
         assert!(!s.contains('!'), "expiry must never contain !: {s}");
         assert_eq!(
             mask_mgmt("mgmt_acc_01JXYZ_g1_secretvaluea9f2"),
@@ -3497,7 +3511,7 @@ pub mod tests {
                     project_id: pj.into(),
                     key_alias: "dev-key".into(),
                     blocked: false,
-                    next_budget_reset_at: Some("2027-01-01T00:00:00Z".into()),
+                    next_budget_reset_at: Some("2026-12-31T15:00:00.000Z".into()),
                     ..MgmtKeyMeta::default()
                 },
                 MgmtKeyMeta {
@@ -3512,7 +3526,7 @@ pub mod tests {
                     project_id: pj.into(),
                     key_alias: "exhausted-key".into(),
                     blocked: false,
-                    next_budget_reset_at: Some("2027-01-01T00:00:00Z".into()),
+                    next_budget_reset_at: Some("2026-12-31T15:00:00.000Z".into()),
                     ..MgmtKeyMeta::default()
                 },
             ],

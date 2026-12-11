@@ -3060,7 +3060,7 @@ mod tests {
                 project_id: pj.into(),
                 key_alias: "dev-project-key".into(),
                 blocked: false,
-                next_budget_reset_at: Some("2027-01-01T00:00:00Z".into()),
+                next_budget_reset_at: Some("2026-12-31T15:00:00.000Z".into()),
                 ..store::MgmtKeyMeta::default()
             }],
             org_cost: Some(store::CostTotals {

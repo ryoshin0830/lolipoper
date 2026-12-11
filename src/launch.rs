@@ -667,6 +667,21 @@ fn session_dir(dir: &Path) -> PathBuf {
     dir.join("herdr").join("sessions").join("lolipoper")
 }
 
+pub(crate) fn check_socket_path(dir: &Path) -> Result<()> {
+    let socket = session_dir(dir).join("herdr-client.sock");
+    // The longest session socket name must fit in sun_path, including the terminating NUL.
+    let max = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let bytes = socket.as_os_str().as_encoded_bytes().len();
+    if bytes > max {
+        return Err(if is_ja() {
+            format!("herdr のソケットパスが長すぎます ({bytes} バイト、上限 {max})。短い設定ディレクトリを --dir で指定してください。")
+        } else {
+            format!("The herdr socket path is too long ({bytes} bytes, maximum {max}). Use --dir with a shorter configuration path.")
+        }.into());
+    }
+    Ok(())
+}
+
 /// Checks whether the isolated `herdr --session lolipoper` server is currently running.
 /// Refuses to execute an unverified `herdr` binary (Sec Rec #1).
 pub fn is_session_running(dir: &Path) -> bool {
@@ -2229,6 +2244,22 @@ pub fn shell(dir: &Path, user_shell: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::gateway::KeyInfo;
+
+    #[test]
+    fn herdr_socket_path_checks_bytes_at_platform_limit() {
+        let max = if cfg!(target_os = "macos") { 103 } else { 107 };
+        let suffix = session_dir(Path::new("/")).join("herdr-client.sock");
+        let room = max - suffix.as_os_str().as_encoded_bytes().len() - 1;
+        let fits = format!("/{}", "a".repeat(room));
+        let too_long = format!("/{}日", "a".repeat(room - 1));
+        assert!(check_socket_path(Path::new(&fits)).is_ok());
+        assert!(
+            check_socket_path(Path::new(&too_long))
+                .unwrap_err()
+                .to_string()
+                .contains("--dir")
+        );
+    }
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

@@ -134,23 +134,15 @@ pub fn jst_date_plus_days(now_unix: u64, days: u32) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Formats `YYYY-MM-DD...` as compact `M/D` (e.g. `2027-01-01T00:00:00Z` -> `1/1`).
+/// Formats the JST reset date as compact `M/D`.
 pub fn format_reset_short(iso: &str) -> Option<String> {
-    let ymd = iso.get(..10)?;
-    let mut parts = ymd.split('-');
-    let _y: u32 = parts.next()?.parse().ok()?;
-    let m: u32 = parts.next()?.parse().ok()?;
-    let d: u32 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    Some(format!("{m}/{d}"))
+    let date = gateway::jst_date(iso)?;
+    Some(format!("{}/{}", u8::from(date.month()), date.day()))
 }
 
-/// Formats `YYYY-MM-DD...` as `YYYY-MM-DD`.
-pub fn format_reset_ymd(iso: &str) -> Option<&str> {
-    let ymd = iso.get(..10)?;
-    (format_reset_short(ymd).is_some()).then_some(ymd)
+/// Formats the JST reset date as `YYYY-MM-DD`.
+pub fn format_reset_ymd(iso: &str) -> Option<String> {
+    gateway::jst_date(iso).map(|date| date.to_string())
 }
 
 /// Localized management-API error message (never echoes token values).
@@ -739,14 +731,17 @@ mod tests {
         assert_eq!(jst_today_compact(ts), "20261211");
         assert_eq!(jst_date_plus_days(ts, 30), "2027-01-10");
         assert_eq!(
-            format_reset_short("2027-01-01T00:00:00Z"),
+            format_reset_short("2026-12-31T15:00:00.000Z"),
             Some("1/1".into())
         );
         assert_eq!(
             format_reset_short("2026-12-15T15:00:00Z"),
-            Some("12/15".into())
+            Some("12/16".into())
         );
-        assert_eq!(format_reset_ymd("2027-01-01T00:00:00Z"), Some("2027-01-01"));
+        assert_eq!(
+            format_reset_ymd("2026-12-31T15:00:00.000Z"),
+            Some("2027-01-01".into())
+        );
     }
 
     #[test]
@@ -767,7 +762,7 @@ mod tests {
             ),
             (
                 200,
-                r#"{"keys":[{"keyId":"key-001","keyAlias":"dev-key","blocked":false,"nextBudgetResetAt":"2027-01-01T00:00:00Z"},{"keyId":"key-002","keyAlias":"paused-key","blocked":true}]}"#.into(),
+                r#"{"keys":[{"keyId":"key-001","keyAlias":"dev-key","blocked":false,"nextBudgetResetAt":"2026-12-31T15:00:00.000Z"},{"keyId":"key-002","keyAlias":"paused-key","blocked":true}]}"#.into(),
             ),
             (
                 200,

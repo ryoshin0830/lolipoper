@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use time::format_description::well_known::{Iso8601, Rfc3339};
+use time::{Date, OffsetDateTime, UtcOffset};
 use ureq::tls::{RootCerts, TlsConfig};
 
 pub const BASE_URL: &str = "https://ai-gateway.lolipop.jp";
@@ -394,47 +396,41 @@ pub fn models(base: &str, key: &str) -> std::result::Result<Vec<String>, Gateway
         .collect())
 }
 
-/// Compares `YYYY-MM-DD...` against today's UTC date.
-pub fn expiry_status(expires_at: Option<&str>) -> ExpiryState {
-    let today = (SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 86_400) as i64;
-    expiry_status_at(expires_at, today)
+const JST: UtcOffset = match UtcOffset::from_hms(9, 0, 0) {
+    Ok(offset) => offset,
+    Err(_) => unreachable!(),
+};
+
+/// Converts a gateway timestamp to its JST date. Date-only values are already calendar dates.
+pub(crate) fn jst_date(value: &str) -> Option<Date> {
+    if value.len() == 10 {
+        return Date::parse(value, &Iso8601::DATE).ok();
+    }
+    Some(
+        OffsetDateTime::parse(value, &Rfc3339)
+            .ok()?
+            .checked_to_offset(JST)?
+            .date(),
+    )
 }
 
-fn expiry_status_at(expires_at: Option<&str>, today_days: i64) -> ExpiryState {
+/// Compares the expiry calendar date against today's JST date.
+pub fn expiry_status(expires_at: Option<&str>) -> ExpiryState {
+    expiry_status_at(expires_at, OffsetDateTime::now_utc().to_offset(JST).date())
+}
+
+fn expiry_status_at(expires_at: Option<&str>, today: Date) -> ExpiryState {
     let Some(s) = expires_at else {
         return ExpiryState::None;
     };
-    let Some(exp_days) = s.get(..10).and_then(parse_ymd_days) else {
+    let Some(date) = jst_date(s) else {
         return ExpiryState::Ok;
     };
-    match exp_days - today_days {
+    match date.to_julian_day() - today.to_julian_day() {
         ..0 => ExpiryState::Expired,
         0..=7 => ExpiryState::Soon,
         _ => ExpiryState::Ok,
     }
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn parse_ymd_days(ymd: &str) -> Option<i64> {
-    let mut parts = ymd.split('-');
-    let (y, m, d): (i64, i64, i64) = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
 }
 
 #[cfg(test)]
@@ -653,18 +649,18 @@ mod tests {
 
     #[test]
     fn expiry_classification() {
-        let today = parse_ymd_days("2026-12-10").unwrap();
+        let today = jst_date("2026-12-10").unwrap();
         assert_eq!(expiry_status_at(None, today), ExpiryState::None);
         assert_eq!(
-            expiry_status_at(Some("2026-12-09T00:00:00Z"), today),
+            expiry_status_at(Some("2026-12-08T15:00:00.000Z"), today),
             ExpiryState::Expired
         );
         assert_eq!(
-            expiry_status_at(Some("2026-12-17T00:00:00Z"), today),
+            expiry_status_at(Some("2026-12-16T15:00:00.000Z"), today),
             ExpiryState::Soon
         );
         assert_eq!(
-            expiry_status_at(Some("2026-12-18T00:00:00Z"), today),
+            expiry_status_at(Some("2026-12-17T15:00:00.000Z"), today),
             ExpiryState::Ok
         );
     }
