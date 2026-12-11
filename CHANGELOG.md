@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/ryoshin0830/lolipoper/compare/v0.3.0...v0.4.0) (2026-12-11)
+
+
+### Features
+
+* **mgmt:** add console browser opener, optional management token, and direct API key issuance ([#15](https://github.com/ryoshin0830/lolipoper/issues/15)) ([b941934](https://github.com/ryoshin0830/lolipoper/commit/b941934c6e698e43e0d5a0ddb136172357a5dd80))
+
 ## [0.3.0](https://github.com/ryoshin0830/lolipoper/compare/v0.2.1...v0.3.0) (2026-12-10)
 
 
