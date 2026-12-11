@@ -191,6 +191,12 @@ pub struct PanelApp {
     pub tick: usize,
 }
 
+fn notice_rows(text: &str, width: usize) -> u16 {
+    text.lines()
+        .map(|line| line.width().div_ceil(width.max(1)).max(1))
+        .sum::<usize>() as u16
+}
+
 impl PanelApp {
     pub fn new(
         ja: bool,
@@ -784,55 +790,61 @@ impl PanelApp {
                 val_w,
             ));
         }
-        let val_st = if stale || cache.rate_limited {
-            self.theme.text_muted
-        } else {
-            self.theme.text_primary
+        let Some(org_cost) = &cache.org_cost else {
+            let status = if cache.rate_limited {
+                self.s("レート制限中", "Rate limited")
+            } else {
+                self.s("取得できません", "Unavailable")
+            };
+            return Some(self.kv_row("費用", "Cost", status, self.theme.status_warn, val_w));
         };
-        let (ja_k, en_k, cost) = if let Some(mk) = self.matched_mgmt_key() {
+        let (ja_k, en_k, cost) = if let Some(key) = self.matched_mgmt_key() {
             (
                 "PJ費用",
                 "Proj cost",
                 cache
                     .project_costs
-                    .get(&mk.project_id)
+                    .get(&key.project_id)
                     .cloned()
                     .unwrap_or_default(),
             )
         } else {
-            ("組織費用", "Org cost", cache.org_cost.clone())
+            ("組織費用", "Org cost", org_cost.clone())
         };
-        let (t_y, m_y) = (yen(cost.today_jpy), yen(cost.month_jpy));
+        let (today, month) = (yen(cost.today_jpy), yen(cost.month_jpy));
         let val = if self.ja {
-            let full = format!("今日 {t_y} / 今月 {m_y}");
-            if full.width() <= val_w {
-                full
-            } else {
-                let tight = format!("今日{t_y} / 今月{m_y}");
-                if tight.width() <= val_w {
-                    tight
-                } else {
-                    format!("{t_y} / 月{m_y}")
-                }
-            }
+            format!("今日{today} / 月{month}")
         } else {
-            let full = format!("Today {t_y} / Mo {m_y}");
-            if full.width() <= val_w {
-                full
-            } else {
-                format!("{t_y} / Mo {m_y}")
-            }
+            format!("{today} / Mo {month}")
         };
-        Some(self.kv_row(ja_k, en_k, &val, val_st, val_w))
+        let suffix = if cache.rate_limited {
+            self.s(" (制限中)", " (rate limited)")
+        } else if cache
+            .cost_updated_at
+            .is_some_and(|at| store::now_unix().saturating_sub(at) >= 300)
+            && val.width() + self.s(" (キャッシュ)", " (cached)").width() <= val_w
+        {
+            self.s(" (キャッシュ)", " (cached)")
+        } else {
+            ""
+        };
+        let budget = val_w.saturating_sub(suffix.width());
+        let val = if cache.rate_limited && budget < 10 {
+            suffix.trim().to_owned()
+        } else {
+            format!("{}{suffix}", truncate_width(&val, budget))
+        };
+        let style = if stale || cache.rate_limited {
+            self.theme.text_muted
+        } else {
+            self.theme.text_primary
+        };
+        Some(self.kv_row(ja_k, en_k, &val, style, val_w))
     }
 
     fn kv_row(&self, ja: &str, en: &str, val: &str, style: Style, val_w: usize) -> Line<'static> {
-        let k = self.s(ja, en);
-        let label = format!("{k}{}", " ".repeat(10usize.saturating_sub(k.width())));
-        Line::from(vec![
-            Span::styled(label, self.theme.text_muted),
-            Span::styled(truncate_width(val, val_w), style),
-        ])
+        self.theme
+            .kv_line(self.s(ja, en), 10, val, style, val_w + 10)
     }
 
     fn render_gateway_section(&self, f: &mut Frame, area: Rect, compact: bool) {
@@ -931,60 +943,42 @@ impl PanelApp {
             return;
         }
 
-        if is_blocked {
-            let lines = vec![
-                header,
-                key_row,
-                Line::styled(
-                    truncate_width(
-                        self.s(
-                            "✗ このキーはコンソールで停止中です",
-                            "✗ This key is blocked in the console",
-                        ),
-                        w,
-                    ),
-                    self.theme.status_error.add_modifier(Modifier::BOLD),
+        let warning = if is_blocked {
+            Some((
+                self.s(
+                    "✗ このキーはコンソールで停止中です",
+                    "✗ This key is blocked in the console",
                 ),
-                Line::styled(
-                    truncate_width(
-                        self.s(
-                            "o でコンソールを確認 · r で再確認",
-                            "o open console · r refresh",
-                        ),
-                        w,
-                    ),
-                    self.theme.text_muted,
+                self.s(
+                    "o でコンソールを確認 · r で再確認",
+                    "o open console · r refresh",
                 ),
-                model_row,
-            ];
-            f.render_widget(Paragraph::new(lines), area);
-            return;
-        }
-
-        if self.key_error.as_ref().is_some_and(GatewayError::is_auth) {
-            let lines = vec![
-                header,
-                key_row,
-                Line::styled(
-                    truncate_width(
-                        self.s("✗ API キー無効/失効", "✗ API key invalid/revoked"),
-                        w,
-                    ),
-                    self.theme.status_error.add_modifier(Modifier::BOLD),
+            ))
+        } else if self.key_error.as_ref().is_some_and(GatewayError::is_auth) {
+            Some((
+                self.s("✗ API キー無効/失効", "✗ API key invalid/revoked"),
+                self.s(
+                    "再起動してキー切替 (r 再確認)",
+                    "Restart to switch key (r retry)",
                 ),
-                Line::styled(
-                    truncate_width(
-                        self.s(
-                            "再起動してキー切替 (r 再確認)",
-                            "Restart to switch key (r retry)",
-                        ),
-                        w,
+            ))
+        } else {
+            None
+        };
+        if let Some((warning, hint)) = warning {
+            f.render_widget(
+                Paragraph::new(vec![
+                    header,
+                    key_row,
+                    Line::styled(
+                        truncate_width(warning, w),
+                        self.theme.status_error.add_modifier(Modifier::BOLD),
                     ),
-                    self.theme.text_muted,
-                ),
-                model_row,
-            ];
-            f.render_widget(Paragraph::new(lines), area);
+                    Line::styled(truncate_width(hint, w), self.theme.text_muted),
+                    model_row,
+                ]),
+                area,
+            );
             return;
         }
 
@@ -1131,11 +1125,7 @@ impl PanelApp {
         let w = area.width as usize;
         let filtered: Vec<String> = self.filtered_models().into_iter().cloned().collect();
         let notice = self.current_notice();
-        let notice_h: u16 = match &notice {
-            None => 0,
-            Some((txt, _)) if txt.width() > w && area.height >= 12 => 2,
-            Some(_) => 1,
-        };
+        let notice_h = notice.as_ref().map_or(0, |(txt, _)| notice_rows(txt, w));
         let guide_h: u16 = if show_inline_guide { 5 } else { 0 };
 
         let [
@@ -1305,7 +1295,7 @@ impl PanelApp {
 
         if let Some((txt, st)) = notice {
             f.render_widget(
-                Paragraph::new(Line::styled(txt, st)).wrap(Wrap { trim: true }),
+                Paragraph::new(txt).style(st).wrap(Wrap { trim: true }),
                 notice_a,
             );
         }
@@ -1378,41 +1368,15 @@ impl PanelApp {
 
     fn render_inline_guide(&self, f: &mut Frame, area: Rect) {
         let w = area.width as usize;
-        let row2 = if w >= 38 {
-            self.s(
-                "^B i パネル  ^B m モデル  o コンソール",
-                "^B i panel   ^B m models  o console",
-            )
-        } else if w >= 34 {
-            self.s(
-                "^B i パネル  ^B m モデル  o 開く",
-                "^B i panel  ^B m model  o web",
-            )
-        } else {
-            self.s(
-                "^B i パネル ^B m モデル o 開く",
-                "^B i panel ^B m model o web",
-            )
-        };
-        let row3 = if w >= 38 {
-            self.s(
-                "^B q 完全終了  ^B ? 詳しい使い方",
-                "^B q quit      ^B ? full guide",
-            )
-        } else {
-            self.s("^B q 完全終了  ^B ? 使い方", "^B q quit     ^B ? guide")
-        };
-        let row1 = if w >= 36 {
-            self.s(
-                "左で claude / codex / pi を実行",
-                "Run claude / codex / pi on the left",
-            )
-        } else {
-            self.s(
-                "左で claude / codex / pi を実行",
-                "Run claude / codex / pi left",
-            )
-        };
+        let row1 = self.s(
+            "左で claude / codex / pi を実行",
+            "Run claude / codex / pi left",
+        );
+        let row2 = self.s(
+            "o 開く  ^B i パネル  ^B m モデル",
+            "o console  ^B i panel  ^B m models",
+        );
+        let row3 = self.s("^B q 完全終了  ^B ? 使い方", "^B q quit  ^B ? guide");
         let lines = vec![
             Line::from(""),
             self.section_rule(self.s("使い方", "GUIDE"), w),
@@ -1432,13 +1396,7 @@ impl PanelApp {
     ) -> Rect {
         let w = area.width as usize;
         let notice = self.notice.as_ref();
-        let notice_h: u16 = match notice {
-            None => 0,
-            Some((txt, _)) if txt.width() > w && area.height >= 10 => {
-                (txt.width().div_ceil(w.max(1)) as u16 + 1).min(3)
-            }
-            Some(_) => 1,
-        };
+        let notice_h = notice.map_or(0, |(txt, _)| notice_rows(txt, w));
         let [head_a, sep1_a, body_a, notice_a, sep2_a, foot_a] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1458,7 +1416,9 @@ impl PanelApp {
                 self.theme.status_ok
             };
             f.render_widget(
-                Paragraph::new(Line::styled(txt.as_str(), st)).wrap(Wrap { trim: false }),
+                Paragraph::new(txt.as_str())
+                    .style(st)
+                    .wrap(Wrap { trim: true }),
                 notice_a,
             );
         }
@@ -1658,15 +1618,6 @@ impl PanelApp {
                 ("o", self.s("開", "go")),
                 ("q", self.s("終", "qt")),
                 ("Esc", self.s("閉", "x")),
-            ]
-        } else if w < 72 {
-            vec![
-                ("i", self.s("パネル", "panel")),
-                ("n", self.s("新端末", "shell")),
-                ("m", self.s("モデル", "models")),
-                ("o", self.s("開く", "web")),
-                ("q", self.s("終了", "quit")),
-                ("Esc", self.s("閉", "close")),
             ]
         } else {
             vec![
@@ -2555,24 +2506,12 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     return Ok(());
                 }
                 PanelAction::OpenConsole => {
-                    let url = browser::console_url(app.mgmt_account_id.as_deref(), false);
-                    match browser::open_in_browser(&url) {
-                        Ok(()) if app.mode == PanelMode::GuidePopup => return Ok(()),
-                        Ok(()) => {
-                            app.notice = Some((
-                                app.s(
-                                    "✓ コンソールをブラウザーで開きました",
-                                    "✓ Opened console in browser",
-                                )
-                                .into(),
-                                false,
-                            ));
-                        }
-                        Err(_) => {
-                            let prefix = app.s("開けませんでした", "Could not open browser");
-                            app.notice = Some((format!("{prefix}: {url}"), true));
-                        }
+                    let notice =
+                        browser::open_console_toast(app.mgmt_account_id.as_deref(), false, ja);
+                    if !notice.1 && app.mode == PanelMode::GuidePopup {
+                        return Ok(());
                     }
+                    app.notice = Some(notice);
                 }
             }
         }
@@ -3070,24 +3009,24 @@ mod tests {
                 next_budget_reset_at: Some("2027-01-01T00:00:00Z".into()),
                 ..store::MgmtKeyMeta::default()
             }],
-            org_cost: store::CostTotals {
+            org_cost: Some(store::CostTotals {
                 today_jpy: 120.0,
                 month_jpy: 3450.0,
-            },
+            }),
             project_costs: pj_costs,
             ..MgmtCache::default()
         });
 
         let ja_out = render_panel(&mut app, 42, 34);
         assert!(ja_out.contains("PJ費用"), "{ja_out}");
-        assert!(ja_out.contains("今日 ¥85 / 今月 ¥1,240"), "{ja_out}");
+        assert!(ja_out.contains("今日¥85 / 月¥1,240"), "{ja_out}");
         assert!(ja_out.contains("(1/1↻)"), "{ja_out}");
-        assert!(ja_out.contains("o コンソール"), "{ja_out}");
+        assert!(ja_out.contains("o 開く"), "{ja_out}");
 
         app.ja = false;
         let en_out = render_panel(&mut app, 42, 34);
         assert!(en_out.contains("Proj cost"), "{en_out}");
-        assert!(en_out.contains("Today ¥85 / Mo ¥1,240"), "{en_out}");
+        assert!(en_out.contains("¥85 / Mo ¥1,240"), "{en_out}");
         assert!(en_out.contains("o console"), "{en_out}");
 
         // `o` triggers OpenConsole from Sidebar and from inline guide.
@@ -3125,7 +3064,7 @@ mod tests {
             PanelAction::OpenConsole
         );
         app.notice = Some((
-            format!("開けませんでした: https://ai-gateway.lolipop.jp/accounts/{acc}"),
+            format!("開けませんでした:\nhttps://ai-gateway.lolipop.jp/accounts/{acc}"),
             true,
         ));
         let g_err = render_panel(&mut app, 72, 20);

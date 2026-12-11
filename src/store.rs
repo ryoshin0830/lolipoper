@@ -206,19 +206,17 @@ pub struct MgmtCache {
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
-    pub projects: Vec<MgmtProject>,
-    #[serde(default)]
     pub keys: Vec<MgmtKeyMeta>,
     #[serde(default)]
-    pub org_cost: CostTotals,
+    pub org_cost: Option<CostTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_updated_at: Option<u64>,
     #[serde(default)]
     pub project_costs: std::collections::HashMap<String, CostTotals>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_error: Option<u16>,
     #[serde(default)]
     pub rate_limited: bool,
-    #[serde(default)]
-    pub updated_at: u64,
 }
 
 impl MgmtCache {
@@ -381,6 +379,31 @@ impl State {
         Ok(st)
     }
 
+    pub fn save_mgmt_token(&mut self, dir: &Path, token: &str, meta: MgmtMeta) -> Result<()> {
+        let previous = self.mgmt.replace(meta);
+        if let Err(e) = self.save(dir) {
+            self.mgmt = previous;
+            return Err(e);
+        }
+        if let Err(e) = secret::set(dir, MGMT_TOKEN_SLOT, token, true) {
+            self.mgmt = previous;
+            self.save(dir)?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn delete_mgmt_token(&mut self, dir: &Path) -> Result<()> {
+        secret::delete(dir, MGMT_TOKEN_SLOT)?;
+        remove_mgmt_cache(dir)?;
+        let previous = self.mgmt.take();
+        if let Err(e) = self.save(dir) {
+            self.mgmt = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn save(&self, dir: &Path) -> Result<()> {
         harden_dir_tree(dir)?;
         write_json(&dir.join("state.json"), self)
@@ -431,7 +454,11 @@ impl State {
             remote_key_id: remote_key_id.filter(|s| crate::browser::is_valid_id(s)),
             project_id: project_id.filter(|s| crate::browser::is_valid_id(s)),
         });
-        self.save(dir)?;
+        if let Err(e) = self.save(dir) {
+            self.keys.pop();
+            secret::delete(dir, &id)?;
+            return Err(e);
+        }
         Ok(id)
     }
 
@@ -529,42 +556,70 @@ pub fn is_session_active(dir: &Path) -> bool {
         .is_ok_and(|ts| now_unix().saturating_sub(ts) < 1800)
 }
 
+fn clean_cost(c: &mut CostTotals) {
+    if !c.today_jpy.is_finite() || c.today_jpy < 0.0 {
+        c.today_jpy = 0.0;
+    }
+    if !c.month_jpy.is_finite() || c.month_jpy < 0.0 {
+        c.month_jpy = 0.0;
+    }
+}
+
+/// Loads `mgmt-cache.json` and validates/sanitizes all fields consistently with `State::load` (Sec 推奨-3).
 pub fn load_mgmt_cache(dir: &Path) -> Option<MgmtCache> {
-    read_json(&dir.join("mgmt-cache.json"))
+    let mut c: MgmtCache = read_json(&dir.join("mgmt-cache.json"))?;
+    if !crate::browser::is_valid_id(&c.account_id) {
+        return None;
+    }
+    c.display_name = crate::gateway::sanitize_text(&c.display_name, 128);
+    c.keys.retain(|k| {
+        crate::browser::is_valid_id(&k.key_id) && crate::browser::is_valid_id(&k.project_id)
+    });
+    for k in &mut c.keys {
+        k.key_alias = crate::gateway::sanitize_text(&k.key_alias, 128);
+        k.next_budget_reset_at = k
+            .next_budget_reset_at
+            .take()
+            .map(|s| crate::gateway::sanitize_text(&s, 64));
+        k.expires_at = k
+            .expires_at
+            .take()
+            .map(|s| crate::gateway::sanitize_text(&s, 64));
+    }
+    if let Some(cost) = &mut c.org_cost {
+        clean_cost(cost);
+        // Older rate-limited snapshots used an all-zero placeholder.
+        if c.rate_limited
+            && c.cost_updated_at.is_none()
+            && c.project_costs.is_empty()
+            && *cost == CostTotals::default()
+        {
+            c.org_cost = None;
+        }
+    }
+    c.project_costs
+        .retain(|pid, _| crate::browser::is_valid_id(pid));
+    for cost in c.project_costs.values_mut() {
+        clean_cost(cost);
+    }
+    Some(c)
 }
 
 pub fn save_mgmt_cache(dir: &Path, cache: &MgmtCache) -> Result<()> {
     write_json(&dir.join("mgmt-cache.json"), cache)
 }
 
-pub fn remove_mgmt_cache(dir: &Path) {
-    let _ = fs::remove_file(dir.join("mgmt-cache.json"));
-}
-
-/// Saves or replaces the optional management token in the same secret backend as API keys.
-pub fn set_mgmt_token(dir: &Path, token: &str) -> Result<()> {
-    secret::set(dir, MGMT_TOKEN_SLOT, token, true)
+pub fn remove_mgmt_cache(dir: &Path) -> Result<()> {
+    match fs::remove_file(dir.join("mgmt-cache.json")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Reads the optional management token (used strictly by the outer launcher, never panels/shims).
 pub fn get_mgmt_token(dir: &Path) -> std::result::Result<SecretString, GatewayError> {
     secret::get_typed(dir, MGMT_TOKEN_SLOT)
-}
-
-pub fn delete_mgmt_token(dir: &Path) -> Result<()> {
-    secret::delete(dir, MGMT_TOKEN_SLOT)
-}
-
-pub fn mgmt_storage_label(ja: bool) -> &'static str {
-    if cfg!(target_os = "macos") {
-        if ja {
-            "macOS キーチェーン"
-        } else {
-            "macOS Keychain"
-        }
-    } else {
-        "~/.config/lolipoper/keys/mgmt-token (0600)"
-    }
 }
 
 pub fn get_secret(dir: &Path, id: &str) -> Result<SecretString> {
@@ -682,12 +737,26 @@ mod secret {
         }
         let _ = dir;
         validate_slot(id)?;
-        Command::new("/usr/bin/security")
+        let out = Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", SERVICE, "-a", id])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        Ok(())
+            .stderr(Stdio::piped())
+            .output()?;
+        if out.status.success() || out.status.code() == Some(44) {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("could not be found") {
+            return Ok(());
+        }
+        if err.contains("User interaction is not allowed") || err.contains("locked") {
+            return Err(GatewayError::KeychainLocked.to_string().into());
+        }
+        Err(crate::t(
+            "キーチェーンから削除できませんでした。",
+            "could not delete item from Keychain.",
+        )
+        .into())
     }
 }
 
@@ -696,7 +765,7 @@ use file_secret as secret;
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod file_secret {
-    use super::{atomic_write, ensure_private_dir, validate_slot};
+    use super::{atomic_write_with, ensure_private_dir, validate_slot};
     use crate::gateway::GatewayError;
     use crate::{Result, SecretString};
     use std::fs;
@@ -714,7 +783,15 @@ mod file_secret {
         ensure_private_dir(&keys)?;
         let p = path(dir, id)?;
         if allow_update {
-            atomic_write(&p, value.as_bytes(), 0o600)?;
+            return atomic_write_with(&p, 0o600, |file| {
+                if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                    return Err(crate::t(
+                        "権限を 0600 にできないため保存を中止しました。Linux 側に XDG_CONFIG_HOME を設定してください。",
+                        "Storage could not enforce mode 0600. Point XDG_CONFIG_HOME to a Linux filesystem.",
+                    ).into());
+                }
+                Ok(file.write_all(value.as_bytes())?)
+            });
         } else {
             let mut f = fs::OpenOptions::new()
                 .write(true)

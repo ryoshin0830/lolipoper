@@ -18,7 +18,6 @@ use crate::{Result, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
-use std::time::Duration;
 
 const MAX_PROJECTS: usize = 50;
 
@@ -56,24 +55,21 @@ pub fn parse_mgmt_account_id(token: &str) -> std::result::Result<String, TokenPa
     if !gateway::is_valid_api_key(token) {
         return Err(TokenParseError::InvalidFormat);
     }
-    let Some(rest) = token.strip_prefix("mgmt_") else {
-        return Err(TokenParseError::InvalidFormat);
-    };
-    let bytes = rest.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes.get(i..i + 2) != Some(b"_g") {
+    let rest = token
+        .strip_prefix("mgmt_")
+        .ok_or(TokenParseError::InvalidFormat)?;
+    for (i, _) in rest.match_indices("_g") {
+        let Some((generation, tail)) = rest[i + 2..].split_once('_') else {
             continue;
-        }
-        let mut j = i + 2;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j == i + 2 || bytes.get(j) != Some(&b'_') || j + 1 >= bytes.len() {
-            continue;
-        }
-        let account_id = &rest[..i];
-        if browser::is_valid_id(account_id) {
-            return Ok(account_id.to_string());
+        };
+        if !generation.is_empty()
+            && generation.bytes().all(|b| b.is_ascii_digit())
+            && !tail.is_empty()
+        {
+            let account_id = &rest[..i];
+            if browser::is_valid_id(account_id) {
+                return Ok(account_id.to_string());
+            }
         }
     }
     Err(TokenParseError::InvalidFormat)
@@ -85,24 +81,14 @@ pub fn new_uuid_v4() -> Result<String> {
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
+    let h = crate::hex_encode(&b);
     Ok(format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        b[6],
-        b[7],
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
     ))
 }
 
@@ -201,19 +187,13 @@ where
     }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountInfo {
-    pub account_id: String,
-    pub display_name: String,
-}
-
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AccountResp {
+pub struct AccountInfo {
     #[serde(default)]
-    account_id: String,
+    pub account_id: String,
     #[serde(default)]
-    display_name: String,
+    pub display_name: String,
 }
 
 #[derive(Deserialize)]
@@ -294,22 +274,6 @@ struct ActivityCharge {
     jpy_cost: Option<f64>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateKeyBody<'a> {
-    key_alias: &'a str,
-    expires_in_days: u32,
-    operation_id: &'a str,
-    attempt_id: &'a str,
-    recovery: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfirmKeyBody<'a> {
-    attempt_id: &'a str,
-}
-
 #[derive(Deserialize)]
 struct CreateKeyResp {
     key: CreatedKeyBody,
@@ -324,32 +288,11 @@ struct CreatedKeyBody {
     key: String,
 }
 
+#[derive(Debug, PartialEq)]
 pub struct IssuedKey {
     pub key_id: String,
     pub key_alias: String,
     pub secret: SecretString,
-}
-
-fn read_response_bytes(
-    res: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-) -> std::result::Result<Vec<u8>, (GatewayError, Option<u64>)> {
-    let mut res = match res {
-        Ok(r) => r,
-        Err(ureq::Error::Timeout(_)) => return Err((GatewayError::Network(true), None)),
-        Err(_) => return Err((GatewayError::Network(false), None)),
-    };
-    let ra = gateway::retry_after(&res);
-    match res.status().as_u16() {
-        200..=299 => res
-            .body_mut()
-            .with_config()
-            .limit(gateway::MAX_BODY_BYTES)
-            .read_to_vec()
-            .map_err(|_| (GatewayError::Http(0), None)),
-        c @ (401 | 403) => Err((GatewayError::Auth(c), None)),
-        429 => Err((GatewayError::RateLimited(ra), ra)),
-        c => Err((GatewayError::Http(c), ra)),
-    }
 }
 
 fn mgmt_get<T: serde::de::DeserializeOwned>(
@@ -357,68 +300,8 @@ fn mgmt_get<T: serde::de::DeserializeOwned>(
     path: &str,
     token: &str,
 ) -> std::result::Result<T, GatewayError> {
-    if !gateway::is_valid_api_key(token) {
-        return Err(GatewayError::InvalidKey);
-    }
-    let auth = SecretString::new(format!("Bearer {token}"));
-    let mut last_err = GatewayError::Network(false);
-    for attempt in 0..2 {
-        let res = gateway::shared_agent()
-            .get(format!("{base}{path}"))
-            .header("Authorization", &*auth)
-            .header(
-                "User-Agent",
-                concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
-            )
-            .call();
-        match read_response_bytes(res) {
-            Ok(bytes) => {
-                return serde_json::from_slice::<T>(&bytes).map_err(|_| GatewayError::Http(0));
-            }
-            Err((GatewayError::Http(c @ 502..=504), ra)) if attempt == 0 => {
-                last_err = GatewayError::Http(c);
-                let delay = ra
-                    .map(|s| Duration::from_secs(s.min(2)))
-                    .unwrap_or(Duration::from_millis(400));
-                std::thread::sleep(delay);
-            }
-            Err((e, _)) => return Err(e),
-        }
-    }
-    Err(last_err)
-}
-
-/// Sends a single non-retried POST to `/console/v1/...`, returning raw bytes so callers
-/// can zeroize secret responses immediately after parsing.
-fn mgmt_post_raw<B: Serialize>(
-    base: &str,
-    path: &str,
-    token: &str,
-    body: &B,
-) -> std::result::Result<Vec<u8>, GatewayError> {
-    if !gateway::is_valid_api_key(token) {
-        return Err(GatewayError::InvalidKey);
-    }
-    let auth = SecretString::new(format!("Bearer {token}"));
-    let res = gateway::shared_agent()
-        .post(format!("{base}{path}"))
-        .header("Authorization", &*auth)
-        .header(
-            "User-Agent",
-            concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
-        )
-        .send_json(body);
-    read_response_bytes(res).map_err(|(e, _)| e)
-}
-
-fn zeroize_bytes(buf: &mut Vec<u8>) {
-    for b in buf.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    buf.clear();
+    let bytes = gateway::get_bytes(base, path, token)?;
+    serde_json::from_slice::<T>(&bytes).map_err(|_| GatewayError::Http(0))
 }
 
 pub fn get_account(
@@ -429,12 +312,11 @@ pub fn get_account(
     if !browser::is_valid_id(account_id) {
         return Err(GatewayError::InvalidKey);
     }
-    let resp: AccountResp = mgmt_get(base, &format!("/console/v1/accounts/{account_id}"), token)?;
-    let id = if browser::is_valid_id(&resp.account_id) {
-        resp.account_id
-    } else {
-        account_id.to_string()
-    };
+    let resp: AccountInfo = mgmt_get(base, &format!("/console/v1/accounts/{account_id}"), token)?;
+    if !resp.account_id.is_empty() && resp.account_id != account_id {
+        return Err(GatewayError::Http(0));
+    }
+    let id = account_id.to_owned();
     let name = gateway::sanitize_text(&resp.display_name, 128);
     let display_name = if name.trim().is_empty() {
         id.clone()
@@ -590,36 +472,33 @@ pub fn fetch_snapshot(
             Err(_) => {}
         }
     }
-    let (org_cost, project_costs, rate_limited) =
+    let (org_cost, project_costs, cost_updated_at, rate_limited) =
         match get_activity_costs(base, token, &acct.account_id, now_unix) {
-            Ok((org, by_proj)) => (org, by_proj, false),
+            Ok((org, by_proj)) => (Some(org), by_proj, Some(now_unix), false),
             Err(e @ GatewayError::Auth(_)) => return Err(e),
-            Err(GatewayError::RateLimited(_)) => (
-                prev.map(|c| c.org_cost.clone()).unwrap_or_default(),
+            Err(e) => (
+                prev.and_then(|c| c.org_cost.clone()),
                 prev.map(|c| c.project_costs.clone()).unwrap_or_default(),
-                true,
-            ),
-            Err(_) => (
-                prev.map(|c| c.org_cost.clone()).unwrap_or_default(),
-                prev.map(|c| c.project_costs.clone()).unwrap_or_default(),
-                false,
+                prev.and_then(|c| c.cost_updated_at),
+                matches!(e, GatewayError::RateLimited(_)),
             ),
         };
     Ok(MgmtCache {
         account_id: acct.account_id,
         display_name: acct.display_name,
-        projects,
         keys,
         org_cost,
+        cost_updated_at,
         project_costs,
         auth_error: None,
         rate_limited,
-        updated_at: now_unix,
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateKeyReq {
+    #[serde(skip_serializing)]
     pub project_id: String,
     pub key_alias: String,
     pub expires_in_days: u32,
@@ -644,24 +523,18 @@ pub fn create_api_key(
     {
         return Err(GatewayError::InvalidKey);
     }
-    let body = CreateKeyBody {
-        key_alias: &req.key_alias,
-        expires_in_days: req.expires_in_days,
-        operation_id: &req.operation_id,
-        attempt_id: &req.attempt_id,
-        recovery: req.recovery,
-    };
-    let mut raw = mgmt_post_raw(
+    let mut raw = gateway::post_bytes(
         base,
         &format!(
             "/console/v1/accounts/{account_id}/projects/{}/keys",
             req.project_id
         ),
         token,
-        &body,
+        req,
     )?;
     let parsed = serde_json::from_slice::<CreateKeyResp>(&raw);
-    zeroize_bytes(&mut raw);
+    crate::zeroize_slice(&mut raw);
+    raw.clear();
     let resp = parsed.map_err(|_| GatewayError::Http(0))?;
     let secret = SecretString::new(resp.key.key);
     if !gateway::is_valid_api_key(&secret) {
@@ -696,8 +569,8 @@ pub fn confirm_api_key(
     {
         return Err(GatewayError::InvalidKey);
     }
-    let body = ConfirmKeyBody { attempt_id };
-    let mut raw = mgmt_post_raw(
+    let body = serde_json::json!({ "attemptId": attempt_id });
+    gateway::post_bytes(
         base,
         &format!(
             "/console/v1/accounts/{account_id}/projects/{project_id}/keys/provisioning/{operation_id}/confirm"
@@ -705,63 +578,26 @@ pub fn confirm_api_key(
         token,
         &body,
     )?;
-    zeroize_bytes(&mut raw);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc;
+    use crate::gateway::mock::serve_detailed;
 
-    fn serve_requests(
+    fn serve_json(
         responses: Vec<(u16, String)>,
-    ) -> (String, mpsc::Receiver<(String, String, String)>) {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for (stream, (status, body)) in l.incoming().zip(responses) {
-                let mut s = stream.unwrap();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                let mut req_line = String::new();
-                r.read_line(&mut req_line).unwrap();
-                let mut content_len = 0usize;
-                let mut auth = String::new();
-                loop {
-                    let mut line = String::new();
-                    r.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        } else if k.eq_ignore_ascii_case("authorization") {
-                            auth = v.trim().to_string();
-                        }
-                    }
-                }
-                let mut req_body = vec![0u8; content_len];
-                if content_len > 0 {
-                    r.read_exact(&mut req_body).unwrap();
-                }
-                let _ = tx.send((
-                    req_line.trim().to_string(),
-                    auth,
-                    String::from_utf8_lossy(&req_body).into_owned(),
-                ));
-                write!(
-                    s,
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-        });
-        (base, rx)
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<crate::gateway::mock::RecordedReq>,
+    ) {
+        serve_detailed(
+            responses
+                .into_iter()
+                .map(|(status, body)| (status, String::new(), body))
+                .collect(),
+        )
     }
 
     #[test]
@@ -832,7 +668,7 @@ mod tests {
         let acc = "00000000-0000-4000-8000-000000000001";
         let pj1 = "00000000-0000-4000-8000-000000000011";
         let pj2 = "00000000-0000-4000-8000-000000000022";
-        let (base, rx) = serve_requests(vec![
+        let (base, rx) = serve_json(vec![
             (
                 200,
                 format!(r#"{{"accountId":"{acc}","displayName":"Example Org","kind":"team","status":"active"}}"#),
@@ -861,7 +697,6 @@ mod tests {
         let tok = format!("mgmt_{acc}_g1_dummysecret");
         let cache = fetch_snapshot(&base, &tok, acc, None, 1_796_918_400).unwrap();
         assert_eq!(cache.display_name, "Example Org");
-        assert_eq!(cache.projects.len(), 2);
         assert_eq!(cache.keys.len(), 3);
         assert!(
             cache
@@ -869,8 +704,8 @@ mod tests {
                 .iter()
                 .any(|k| k.key_id == "key-002" && k.blocked)
         );
-        assert!((cache.org_cost.today_jpy - 120.0).abs() < 1e-6);
-        assert!((cache.org_cost.month_jpy - 1275.0).abs() < 1e-6);
+        assert!((cache.org_cost.as_ref().unwrap().today_jpy - 120.0).abs() < 1e-6);
+        assert!((cache.org_cost.as_ref().unwrap().month_jpy - 1275.0).abs() < 1e-6);
         let pj1_cost = cache.project_costs.get(pj1).unwrap();
         assert!((pj1_cost.today_jpy - 85.0).abs() < 1e-6);
         assert!((pj1_cost.month_jpy - 1240.0).abs() < 1e-6);
@@ -880,11 +715,8 @@ mod tests {
             reqs.push(r);
         }
         assert_eq!(reqs.len(), 5);
-        assert!(reqs[4].0.contains("start=2026-12-01&end=2026-12-11"));
-        assert!(
-            reqs.iter()
-                .all(|(_, auth, _)| auth == &format!("Bearer {tok}"))
-        );
+        assert!(reqs[4].line.contains("start=2026-12-01&end=2026-12-11"));
+        assert!(reqs.iter().all(|r| r.auth == format!("Bearer {tok}")));
     }
 
     #[test]
@@ -893,7 +725,7 @@ mod tests {
         let pj = "00000000-0000-4000-8000-000000000011";
         let op = "11111111-1111-4111-8111-111111111111";
         let att = "22222222-2222-4222-8222-222222222222";
-        let (base, rx) = serve_requests(vec![
+        let (base, rx) = serve_json(vec![
             (
                 201,
                 r#"{"key":{"keyId":"key-new-1","keyAlias":"lolipoper-20261210","key":"sk-dummy-issued-secret"}}"#.into(),
@@ -922,23 +754,26 @@ mod tests {
         let req1 = rx.recv().unwrap();
         let req2 = rx.recv().unwrap();
         assert!(
-            req1.0.starts_with(&format!(
+            req1.line.starts_with(&format!(
                 "POST /console/v1/accounts/{acc}/projects/{pj}/keys"
             )),
-            "{req1:?}"
+            "{}",
+            req1.line
         );
-        let j1: serde_json::Value = serde_json::from_str(&req1.2).unwrap();
+        let j1: serde_json::Value = serde_json::from_str(&req1.body).unwrap();
         assert_eq!(j1["operationId"], op);
         assert_eq!(j1["attemptId"], att);
         assert_eq!(j1["recovery"], true);
         assert_eq!(j1["expiresInDays"], 30);
+        assert!(j1.get("projectId").is_none());
         assert!(
-            req2.0.starts_with(&format!(
+            req2.line.starts_with(&format!(
                 "POST /console/v1/accounts/{acc}/projects/{pj}/keys/provisioning/{op}/confirm"
             )),
-            "{req2:?}"
+            "{}",
+            req2.line
         );
-        let j2: serde_json::Value = serde_json::from_str(&req2.2).unwrap();
+        let j2: serde_json::Value = serde_json::from_str(&req2.body).unwrap();
         assert_eq!(j2["attemptId"], att);
     }
 }

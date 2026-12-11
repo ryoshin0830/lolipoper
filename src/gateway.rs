@@ -279,17 +279,39 @@ pub(crate) fn retry_after(res: &ureq::http::Response<ureq::Body>) -> Option<u64>
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn get<T: serde::de::DeserializeOwned>(
+fn read_response_bytes(
+    res: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> std::result::Result<Vec<u8>, (GatewayError, Option<u64>)> {
+    let mut res = match res {
+        Ok(r) => r,
+        Err(ureq::Error::Timeout(_)) => return Err((GatewayError::Network(true), None)),
+        Err(_) => return Err((GatewayError::Network(false), None)),
+    };
+    let ra = retry_after(&res);
+    match res.status().as_u16() {
+        200..=299 => res
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|_| (GatewayError::Http(0), None)),
+        c @ (401 | 403) => Err((GatewayError::Auth(c), None)),
+        429 => Err((GatewayError::RateLimited(ra), ra)),
+        c => Err((GatewayError::Http(c), ra)),
+    }
+}
+
+/// Authenticated `GET` returning raw response bytes with one brief retry on 502-504 (P2-1).
+pub(crate) fn get_bytes(
     base: &str,
     path: &str,
     key: &str,
-) -> std::result::Result<T, GatewayError> {
+) -> std::result::Result<Vec<u8>, GatewayError> {
     if !is_valid_api_key(key) {
         return Err(GatewayError::InvalidKey);
     }
     let auth = crate::SecretString::new(format!("Bearer {key}"));
     let mut last_err = GatewayError::Network(false);
-    // One brief retry on transient 502/503/504 gateway errors (P2-1).
     for attempt in 0..2 {
         let res = shared_agent()
             .get(format!("{base}{path}"))
@@ -299,36 +321,52 @@ fn get<T: serde::de::DeserializeOwned>(
                 concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
             )
             .call();
-        let mut res = match res {
-            Ok(r) => r,
-            Err(ureq::Error::Timeout(_)) => return Err(GatewayError::Network(true)),
-            Err(_) => return Err(GatewayError::Network(false)),
-        };
-        match res.status().as_u16() {
-            200..=299 => {
-                let bytes = res
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_BODY_BYTES)
-                    .read_to_vec()
-                    .map_err(|_| GatewayError::Http(0))?;
-                return Ok(serde_json::from_slice::<Data<T>>(&bytes)
-                    .map_err(|_| GatewayError::Http(0))?
-                    .data);
-            }
-            c @ (401 | 403) => return Err(GatewayError::Auth(c)),
-            429 => return Err(GatewayError::RateLimited(retry_after(&res))),
-            c @ 502..=504 if attempt == 0 => {
+        match read_response_bytes(res) {
+            Ok(bytes) => return Ok(bytes),
+            Err((GatewayError::Http(c @ 502..=504), ra)) if attempt == 0 => {
                 last_err = GatewayError::Http(c);
-                let delay = retry_after(&res)
+                let delay = ra
                     .map(|s| Duration::from_secs(s.min(2)))
                     .unwrap_or(Duration::from_millis(400));
                 std::thread::sleep(delay);
             }
-            c => return Err(GatewayError::Http(c)),
+            Err((e, _)) => return Err(e),
         }
     }
     Err(last_err)
+}
+
+/// Authenticated single-shot `POST` with JSON body, returning raw response bytes.
+pub(crate) fn post_bytes<B: Serialize>(
+    base: &str,
+    path: &str,
+    key: &str,
+    body: &B,
+) -> std::result::Result<Vec<u8>, GatewayError> {
+    if !is_valid_api_key(key) {
+        return Err(GatewayError::InvalidKey);
+    }
+    let auth = crate::SecretString::new(format!("Bearer {key}"));
+    let res = shared_agent()
+        .post(format!("{base}{path}"))
+        .header("Authorization", &*auth)
+        .header(
+            "User-Agent",
+            concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
+        )
+        .send_json(body);
+    read_response_bytes(res).map_err(|(e, _)| e)
+}
+
+fn get<T: serde::de::DeserializeOwned>(
+    base: &str,
+    path: &str,
+    key: &str,
+) -> std::result::Result<T, GatewayError> {
+    let bytes = get_bytes(base, path, key)?;
+    Ok(serde_json::from_slice::<Data<T>>(&bytes)
+        .map_err(|_| GatewayError::Http(0))?
+        .data)
 }
 
 pub fn key_info(base: &str, key: &str) -> std::result::Result<KeyInfo, GatewayError> {
@@ -401,13 +439,19 @@ fn parse_ymd_days(ymd: &str) -> Option<i64> {
 
 #[cfg(test)]
 pub mod mock {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    fn serve_responses(
-        responses: Vec<(u16, &'static str, &'static str)>,
-    ) -> (String, mpsc::Receiver<String>) {
+    pub struct RecordedReq {
+        pub line: String,
+        pub auth: String,
+        pub body: String,
+    }
+
+    pub fn serve_detailed(
+        responses: Vec<(u16, String, String)>,
+    ) -> (String, mpsc::Receiver<RecordedReq>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
@@ -415,26 +459,59 @@ pub mod mock {
             for (s, (status, extra_headers, body)) in l.incoming().zip(responses) {
                 let mut s = s.unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                r.read_line(&mut req_line).unwrap();
                 let mut auth = Vec::new();
+                let mut content_len = 0usize;
                 loop {
                     let mut line = String::new();
                     r.read_line(&mut line).unwrap();
                     if line.trim().is_empty() {
                         break;
                     }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("authorization")
-                    {
-                        auth.push(v.trim().to_string());
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth.push(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
                     }
                 }
-                let _ = tx.send(auth.join(","));
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    r.read_exact(&mut req_body).unwrap();
+                }
+                let _ = tx.send(RecordedReq {
+                    line: req_line.trim().to_string(),
+                    auth: auth.join(","),
+                    body: String::from_utf8_lossy(&req_body).into_owned(),
+                });
                 write!(
                     s,
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra_headers}connection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
+            }
+        });
+        (base, rx)
+    }
+
+    fn serve_responses(
+        responses: Vec<(u16, &'static str, &'static str)>,
+    ) -> (String, mpsc::Receiver<String>) {
+        let (base, det_rx) = serve_detailed(
+            responses
+                .into_iter()
+                .map(|(s, h, b)| (s, h.to_string(), b.to_string()))
+                .collect(),
+        );
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(req) = det_rx.recv() {
+                if tx.send(req.auth).is_err() {
+                    break;
+                }
             }
         });
         (base, rx)

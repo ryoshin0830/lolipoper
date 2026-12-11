@@ -198,52 +198,31 @@ fn mask(s: &str) -> String {
 }
 
 fn mask_mgmt(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix("mgmt_") {
-        let n = rest.chars().count();
-        if n > 5 {
-            let tail: String = rest.chars().skip(n - 4).collect();
-            return format!("mgmt_{}{tail}", "*".repeat((n - 4).min(36)));
-        }
+    match s.strip_prefix("mgmt_") {
+        Some(rest) => format!("mgmt_{}", mask(rest)),
+        None => mask(s),
     }
-    mask(s)
 }
 
 const EXPIRY_PRESETS: [u32; 5] = [7, 30, 90, 180, 365];
-const EXPIRY_CUSTOM_IDX: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueFormFocus {
     Alias,
     Expiry,
-    CustomDays,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueRetry {
+    Recover,
+    Confirm,
+    Save,
 }
 
 #[derive(Debug, PartialEq)]
-pub enum ProvisionStage {
-    Creating {
-        recovery: bool,
-    },
-    CreateTimedOut {
-        error: String,
-    },
-    CreateFailed {
-        error: String,
-    },
-    Confirming {
-        remote_key_id: String,
-        secret: SecretString,
-    },
-    ConfirmFailed {
-        remote_key_id: String,
-        secret: SecretString,
-        error: String,
-        retryable: bool,
-    },
-    SavingFailed {
-        remote_key_id: String,
-        secret: SecretString,
-        error: String,
-    },
+pub struct IssueFailure {
+    message: String,
+    retry: Option<IssueRetry>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -251,7 +230,6 @@ pub enum IssueWizard {
     LoadingProjects {
         started: Instant,
         error: Option<String>,
-        empty: bool,
     },
     SelectProject {
         projects: Vec<MgmtProject>,
@@ -262,26 +240,15 @@ pub enum IssueWizard {
         project_idx: usize,
         alias: String,
         expiry_idx: usize,
-        custom_days: String,
+        confirming: bool,
         focus: IssueFormFocus,
         error: Option<String>,
     },
-    Confirm {
-        projects: Vec<MgmtProject>,
-        project_idx: usize,
-        alias: String,
-        expires_in_days: u32,
-        expiry_idx: usize,
-        custom_days: String,
-    },
     Provisioning {
-        project_id: String,
+        req: CreateKeyReq,
         project_name: String,
-        alias: String,
-        expires_in_days: u32,
-        operation_id: String,
-        attempt_id: String,
-        stage: ProvisionStage,
+        issued: Option<IssuedKey>,
+        failure: Option<IssueFailure>,
         started: Instant,
     },
 }
@@ -289,6 +256,7 @@ pub enum IssueWizard {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmTarget {
     Delete(String),
+    DeleteMgmtToken,
     LaunchRisk(String),
     StopSession,
 }
@@ -296,9 +264,6 @@ pub enum ConfirmTarget {
 #[derive(Debug, PartialEq)]
 pub enum Mode {
     Picker,
-    AddChoice {
-        list: ListState,
-    },
     Add {
         input: SecretString,
         error: Option<String>,
@@ -312,9 +277,7 @@ pub enum Mode {
         check_id: u64,
         replacing: bool,
     },
-    MgmtManage {
-        confirm_delete: bool,
-    },
+    MgmtManage,
     IssueKey(IssueWizard),
     Confirm {
         msg: String,
@@ -351,12 +314,7 @@ pub enum Action {
     },
     DeleteMgmtToken,
     LoadProjects,
-    StartIssueCreate(CreateKeyReq),
-    RetryIssueConfirm {
-        project_id: String,
-        operation_id: String,
-        attempt_id: String,
-    },
+    Provision(CreateKeyReq, Option<IssuedKey>),
     RetryIssueSave,
     Delete(String),
     StopSession,
@@ -384,6 +342,7 @@ pub struct App {
     pub started_at: Instant,
     pub tick: usize,
     next_id: u64,
+    mgmt_gen: u64,
 }
 
 impl App {
@@ -411,6 +370,7 @@ impl App {
             started_at: Instant::now(),
             tick: 0,
             next_id: 1,
+            mgmt_gen: 0,
         }
     }
 
@@ -466,14 +426,8 @@ impl App {
                 checking: Some(_),
                 ..
             } | Mode::IssueKey(
-                IssueWizard::LoadingProjects {
-                    error: None,
-                    empty: false,
-                    ..
-                } | IssueWizard::Provisioning {
-                    stage: ProvisionStage::Creating { .. } | ProvisionStage::Confirming { .. },
-                    ..
-                }
+                IssueWizard::LoadingProjects { error: None, .. }
+                    | IssueWizard::Provisioning { failure: None, .. }
             ) | Mode::Launching { failed: None, .. }
         ) || self.infos.values().any(Option::is_none)
             || (self.mgmt_loading && self.mgmt_cache.is_none())
@@ -492,16 +446,6 @@ impl App {
         };
     }
 
-    fn open_add_entry(&mut self) {
-        if self.state.mgmt.is_some() {
-            let mut list = ListState::default();
-            list.select(Some(0));
-            self.mode = Mode::AddChoice { list };
-        } else {
-            self.open_add();
-        }
-    }
-
     fn open_mgmt_input(&mut self, replacing: bool) {
         self.mode = Mode::MgmtInput {
             input: SecretString::default(),
@@ -516,7 +460,6 @@ impl App {
         self.mode = Mode::IssueKey(IssueWizard::LoadingProjects {
             started: Instant::now(),
             error: None,
-            empty: false,
         });
         Action::LoadProjects
     }
@@ -527,14 +470,14 @@ impl App {
             project_idx,
             alias: format!("lolipoper-{}", mgmt::jst_today_compact(store::now_unix())),
             expiry_idx: 1, // 30 days
-            custom_days: String::new(),
+            confirming: false,
             focus: IssueFormFocus::Alias,
             error: None,
         }
     }
 
     pub fn on_paste(&mut self, s: &str) {
-        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        let clean = SecretString::new(s.chars().filter(|c| !c.is_control()).collect());
         if clean.is_empty() {
             return;
         }
@@ -556,25 +499,18 @@ impl App {
             }
             Mode::IssueKey(IssueWizard::Form {
                 alias,
-                custom_days,
-                focus,
+                focus: IssueFormFocus::Alias,
                 error,
+                confirming: false,
                 ..
-            }) => match focus {
-                IssueFormFocus::Alias => {
-                    alias.push_str(&clean);
-                    *error = None;
-                }
-                IssueFormFocus::CustomDays => {
-                    for c in clean.chars().filter(|c| c.is_ascii_digit()) {
-                        if custom_days.len() < 4 {
-                            custom_days.push(c);
-                        }
-                    }
-                    *error = None;
-                }
-                IssueFormFocus::Expiry => {}
-            },
+            }) => {
+                alias.extend(
+                    clean
+                        .chars()
+                        .take(128usize.saturating_sub(alias.chars().count())),
+                );
+                *error = None;
+            }
             _ => {}
         }
     }
@@ -608,7 +544,7 @@ impl App {
                 match k.code {
                     KeyCode::Enter => {
                         if self.state.keys.is_empty() {
-                            self.open_add_entry();
+                            self.open_add();
                         } else if let Some(k) = self.selected().cloned() {
                             if let Some(reason) = self.launch_risk_reason(&k) {
                                 self.mode = Mode::Confirm {
@@ -621,16 +557,14 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char('a') => self.open_add_entry(),
+                    KeyCode::Char('a') => self.open_add(),
                     KeyCode::Char('n') if self.state.mgmt.is_some() => {
                         return self.open_issue_wizard();
                     }
                     KeyCode::Char('o') => return Action::OpenConsole { tokens_page: false },
                     KeyCode::Char('t') => {
                         if self.state.mgmt.is_some() {
-                            self.mode = Mode::MgmtManage {
-                                confirm_delete: false,
-                            };
+                            self.mode = Mode::MgmtManage;
                         } else {
                             self.open_mgmt_input(false);
                         }
@@ -674,175 +608,41 @@ impl App {
                     _ => {}
                 }
             }
-            Mode::AddChoice { list } => {
-                if handle_list_nav(list, 2, k.code) {
-                    return Action::None;
-                }
-                match k.code {
-                    KeyCode::Enter => {
-                        if list.selected().unwrap_or(0) == 0 {
-                            return self.open_issue_wizard();
-                        }
-                        self.open_add();
-                    }
-                    KeyCode::Char('o') => return Action::OpenConsole { tokens_page: false },
-                    KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Picker,
-                    _ => {}
-                }
+            Mode::Add { .. } | Mode::MgmtInput { .. } => {
+                return self.on_secret_key(k);
             }
-            Mode::Add {
-                input,
-                error,
-                checking,
-                check_id,
-            } => {
-                if checking.is_some() {
-                    if k.code == KeyCode::Esc {
-                        *checking = None;
-                        *check_id = 0;
-                    }
-                    return Action::None;
-                }
-                if k.modifiers.contains(KeyModifiers::CONTROL) {
-                    match k.code {
-                        KeyCode::Char('u') => {
-                            input.clear();
-                            *error = None;
-                            return Action::None;
-                        }
-                        KeyCode::Char('o') => {
-                            return Action::OpenConsole { tokens_page: false };
-                        }
-                        _ => {}
+            Mode::MgmtManage => match k.code {
+                KeyCode::Char('r') => self.open_mgmt_input(true),
+                KeyCode::Char('d') => {
+                    self.mode = Mode::Confirm {
+                        msg: self
+                            .s(
+                                "管理トークンを削除しますか？",
+                                "Remove the saved management token?",
+                            )
+                            .into(),
+                        is_danger: true,
+                        target: ConfirmTarget::DeleteMgmtToken,
                     }
                 }
-                match k.code {
-                    KeyCode::Esc => self.mode = Mode::Picker,
-                    KeyCode::Backspace => {
-                        input.pop();
-                        *error = None;
-                    }
-                    KeyCode::Enter => {
-                        let trimmed = input.trim().to_string();
-                        if trimmed.is_empty() {
-                            return Action::None;
-                        }
-                        let id = self.next_id;
-                        self.next_id += 1;
-                        *error = None;
-                        *checking = Some(Instant::now());
-                        *check_id = id;
-                        return Action::StartCheck {
-                            check_id: id,
-                            secret: SecretString::new(trimmed),
-                        };
-                    }
-                    KeyCode::Char(c) if !c.is_control() => {
-                        input.push(c);
-                        *error = None;
-                    }
-                    _ => {}
-                }
-            }
-            Mode::MgmtInput {
-                input,
-                error,
-                checking,
-                check_id,
-                replacing,
-            } => {
-                let replacing = *replacing;
-                if checking.is_some() {
-                    if k.code == KeyCode::Esc {
-                        *checking = None;
-                        *check_id = 0;
-                    }
-                    return Action::None;
-                }
-                if k.modifiers.contains(KeyModifiers::CONTROL) {
-                    match k.code {
-                        KeyCode::Char('u') => {
-                            input.clear();
-                            *error = None;
-                            return Action::None;
-                        }
-                        KeyCode::Char('o') => {
-                            return Action::OpenConsole {
-                                tokens_page: replacing && self.state.mgmt.is_some(),
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                match k.code {
-                    KeyCode::Esc => {
-                        self.mode = if replacing && self.state.mgmt.is_some() {
-                            Mode::MgmtManage {
-                                confirm_delete: false,
-                            }
-                        } else {
-                            Mode::Picker
-                        };
-                    }
-                    KeyCode::Backspace => {
-                        input.pop();
-                        *error = None;
-                    }
-                    KeyCode::Enter => {
-                        let trimmed = input.trim().to_string();
-                        if trimmed.is_empty() {
-                            return Action::None;
-                        }
-                        match mgmt::parse_mgmt_account_id(&trimmed) {
-                            Ok(account_id) => {
-                                let id = self.next_id;
-                                self.next_id += 1;
-                                *error = None;
-                                *checking = Some(Instant::now());
-                                *check_id = id;
-                                return Action::StartMgmtCheck {
-                                    check_id: id,
-                                    account_id,
-                                    token: SecretString::new(trimmed),
-                                };
-                            }
-                            Err(e) => {
-                                *error = Some(e.localized(self.ja).to_string());
-                            }
-                        }
-                    }
-                    KeyCode::Char(c) if !c.is_control() => {
-                        input.push(c);
-                        *error = None;
-                    }
-                    _ => {}
-                }
-            }
-            Mode::MgmtManage { confirm_delete } => {
-                if *confirm_delete {
-                    *confirm_delete = false;
-                    if plain && matches!(k.code, KeyCode::Char('y' | 'Y')) {
-                        return Action::DeleteMgmtToken;
-                    }
-                    return Action::None;
-                }
-                match k.code {
-                    KeyCode::Char('r') => self.open_mgmt_input(true),
-                    KeyCode::Char('d') => *confirm_delete = true,
-                    KeyCode::Char('o') => return Action::OpenConsole { tokens_page: true },
-                    KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Picker,
-                    _ => {}
-                }
-            }
+                KeyCode::Char('o') => return Action::OpenConsole { tokens_page: true },
+                KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Picker,
+                _ => {}
+            },
             Mode::IssueKey(_) => {
                 return self.on_key_issue_wizard(k, plain);
             }
             Mode::Confirm { target, .. } => {
                 let target = target.clone();
-                self.mode = Mode::Picker;
+                self.mode = if target == ConfirmTarget::DeleteMgmtToken {
+                    Mode::MgmtManage
+                } else {
+                    Mode::Picker
+                };
                 if plain && matches!(k.code, KeyCode::Char('y' | 'Y')) {
                     return match target {
                         ConfirmTarget::Delete(id) => Action::Delete(id),
+                        ConfirmTarget::DeleteMgmtToken => Action::DeleteMgmtToken,
                         ConfirmTarget::StopSession => Action::StopSession,
                         ConfirmTarget::LaunchRisk(id) => {
                             let label = self.state.key_label(&id).unwrap_or(&id).to_string();
@@ -867,14 +667,105 @@ impl App {
         Action::None
     }
 
+    fn on_secret_key(&mut self, k: KeyEvent) -> Action {
+        let (management, replacing) = match self.mode {
+            Mode::MgmtInput { replacing, .. } => (true, replacing),
+            _ => (false, false),
+        };
+        let (Mode::Add {
+            input,
+            error,
+            checking,
+            check_id,
+        }
+        | Mode::MgmtInput {
+            input,
+            error,
+            checking,
+            check_id,
+            ..
+        }) = &mut self.mode
+        else {
+            return Action::None;
+        };
+        if checking.is_some() {
+            if k.code == KeyCode::Esc {
+                *checking = None;
+                *check_id = 0;
+            }
+            return Action::None;
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            match k.code {
+                KeyCode::Char('u') => {
+                    input.clear();
+                    *error = None;
+                }
+                KeyCode::Char('o') => {
+                    return Action::OpenConsole {
+                        tokens_page: replacing,
+                    };
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        match k.code {
+            KeyCode::Esc => {
+                self.mode = if replacing {
+                    Mode::MgmtManage
+                } else {
+                    Mode::Picker
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                *error = None;
+            }
+            KeyCode::Enter if !input.trim().is_empty() => {
+                let secret = SecretString::new(input.trim().to_owned());
+                let id = self.next_id;
+                let action = if management {
+                    match mgmt::parse_mgmt_account_id(&secret) {
+                        Ok(account_id) => Action::StartMgmtCheck {
+                            check_id: id,
+                            account_id,
+                            token: secret,
+                        },
+                        Err(e) => {
+                            *error = Some(e.localized(self.ja).into());
+                            return Action::None;
+                        }
+                    }
+                } else {
+                    Action::StartCheck {
+                        check_id: id,
+                        secret,
+                    }
+                };
+                self.next_id += 1;
+                *check_id = id;
+                *checking = Some(Instant::now());
+                *error = None;
+                return action;
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                input.push(c);
+                *error = None;
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
     fn on_key_issue_wizard(&mut self, k: KeyEvent, plain: bool) -> Action {
         let Mode::IssueKey(wiz) = &mut self.mode else {
             return Action::None;
         };
         match wiz {
-            IssueWizard::LoadingProjects { error, empty, .. } => match k.code {
+            IssueWizard::LoadingProjects { error, .. } => match k.code {
                 KeyCode::Esc => self.mode = Mode::Picker,
-                KeyCode::Char('o') if *empty || error.is_some() => {
+                KeyCode::Char('o') if error.is_some() => {
                     return Action::OpenConsole { tokens_page: false };
                 }
                 KeyCode::Char('r') if error.is_some() => {
@@ -898,256 +789,117 @@ impl App {
                 }
             }
             IssueWizard::Form {
-                projects,
-                project_idx,
-                alias,
-                expiry_idx,
-                custom_days,
-                focus,
-                error,
-            } => {
-                let is_custom = *expiry_idx == EXPIRY_CUSTOM_IDX;
-                if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('u') {
-                    match focus {
-                        IssueFormFocus::Alias => alias.clear(),
-                        IssueFormFocus::CustomDays => custom_days.clear(),
-                        IssueFormFocus::Expiry => {}
-                    }
-                    *error = None;
-                    return Action::None;
-                }
-                match k.code {
-                    KeyCode::Esc => {
-                        if projects.len() >= 2 {
-                            let idx = *project_idx;
-                            let taken = std::mem::take(projects);
-                            let mut list = ListState::default();
-                            list.select(Some(idx));
-                            self.mode = Mode::IssueKey(IssueWizard::SelectProject {
-                                projects: taken,
-                                list,
-                            });
-                        } else {
-                            self.mode = Mode::Picker;
-                        }
-                    }
-                    KeyCode::Tab | KeyCode::Down => {
-                        *focus = match (*focus, is_custom) {
-                            (IssueFormFocus::Alias, _) => IssueFormFocus::Expiry,
-                            (IssueFormFocus::Expiry, true) => IssueFormFocus::CustomDays,
-                            (IssueFormFocus::Expiry, false) | (IssueFormFocus::CustomDays, _) => {
-                                IssueFormFocus::Alias
-                            }
-                        };
-                    }
-                    KeyCode::BackTab | KeyCode::Up => {
-                        *focus = match (*focus, is_custom) {
-                            (IssueFormFocus::Alias, true) => IssueFormFocus::CustomDays,
-                            (IssueFormFocus::Alias, false) | (IssueFormFocus::CustomDays, _) => {
-                                IssueFormFocus::Expiry
-                            }
-                            (IssueFormFocus::Expiry, _) => IssueFormFocus::Alias,
-                        };
-                    }
-                    KeyCode::Left => {
-                        *expiry_idx = expiry_idx.saturating_sub(1);
-                        if *expiry_idx != EXPIRY_CUSTOM_IDX && *focus == IssueFormFocus::CustomDays
-                        {
-                            *focus = IssueFormFocus::Expiry;
-                        }
-                        *error = None;
-                    }
-                    KeyCode::Right => {
-                        *expiry_idx = (*expiry_idx + 1).min(EXPIRY_CUSTOM_IDX);
-                        *error = None;
-                    }
-                    KeyCode::Char('h') if *focus == IssueFormFocus::Expiry => {
-                        *expiry_idx = expiry_idx.saturating_sub(1);
-                        *error = None;
-                    }
-                    KeyCode::Char('l') if *focus == IssueFormFocus::Expiry => {
-                        *expiry_idx = (*expiry_idx + 1).min(EXPIRY_CUSTOM_IDX);
-                        *error = None;
-                    }
-                    KeyCode::Backspace => match focus {
-                        IssueFormFocus::Alias => {
-                            alias.pop();
-                            *error = None;
-                        }
-                        IssueFormFocus::CustomDays => {
-                            custom_days.pop();
-                            *error = None;
-                        }
-                        IssueFormFocus::Expiry => {}
-                    },
-                    KeyCode::Enter => {
-                        let clean_alias = alias.trim().to_string();
-                        if clean_alias.is_empty() || clean_alias.chars().count() > 128 {
-                            *error = Some(
-                                if self.ja {
-                                    "キー名を入力してください (1〜128文字)。"
-                                } else {
-                                    "Enter a key name (1-128 characters)."
-                                }
-                                .into(),
-                            );
-                            return Action::None;
-                        }
-                        let days = if *expiry_idx == EXPIRY_CUSTOM_IDX {
-                            match custom_days.trim().parse::<u32>() {
-                                Ok(d) if (1..=3650).contains(&d) => d,
-                                _ => {
-                                    *error = Some(
-                                        if self.ja {
-                                            "日数は 1〜3650 の整数で入力してください。"
-                                        } else {
-                                            "Enter a number between 1 and 3650 days."
-                                        }
-                                        .into(),
-                                    );
-                                    *focus = IssueFormFocus::CustomDays;
-                                    return Action::None;
-                                }
-                            }
-                        } else {
-                            EXPIRY_PRESETS[*expiry_idx]
-                        };
-                        let idx = *project_idx;
-                        let exp_idx = *expiry_idx;
-                        let custom = custom_days.clone();
-                        let taken = std::mem::take(projects);
-                        self.mode = Mode::IssueKey(IssueWizard::Confirm {
-                            projects: taken,
-                            project_idx: idx,
-                            alias: clean_alias,
-                            expires_in_days: days,
-                            expiry_idx: exp_idx,
-                            custom_days: custom,
-                        });
-                    }
-                    KeyCode::Char(c) if !c.is_control() => match focus {
-                        IssueFormFocus::Alias => {
-                            if alias.chars().count() < 128 {
-                                alias.push(c);
-                                *error = None;
-                            }
-                        }
-                        IssueFormFocus::CustomDays => {
-                            if c.is_ascii_digit() && custom_days.len() < 4 {
-                                custom_days.push(c);
-                                *error = None;
-                            }
-                        }
-                        IssueFormFocus::Expiry => {}
-                    },
-                    _ => {}
-                }
-            }
-            IssueWizard::Confirm {
-                projects,
-                project_idx,
-                alias,
-                expiry_idx,
-                custom_days,
-                ..
+                confirming: true, ..
             } => match k.code {
                 KeyCode::Esc => {
-                    let idx = *project_idx;
-                    let a = alias.clone();
-                    let exp_idx = *expiry_idx;
-                    let custom = custom_days.clone();
-                    let taken = std::mem::take(projects);
-                    self.mode = Mode::IssueKey(IssueWizard::Form {
-                        projects: taken,
-                        project_idx: idx,
-                        alias: a,
-                        expiry_idx: exp_idx,
-                        custom_days: custom,
-                        focus: IssueFormFocus::Alias,
-                        error: None,
-                    });
+                    if let IssueWizard::Form { confirming, .. } = wiz {
+                        *confirming = false;
+                    }
+                }
+                KeyCode::Enter => return self.start_issue_provisioning(),
+                KeyCode::Char('y' | 'Y') if plain => return self.start_issue_provisioning(),
+                _ => {}
+            },
+            IssueWizard::Form {
+                projects,
+                project_idx,
+                alias,
+                expiry_idx,
+                focus,
+                error,
+                confirming,
+            } => match k.code {
+                KeyCode::Esc if projects.len() >= 2 => {
+                    let mut list = ListState::default();
+                    list.select(Some(*project_idx));
+                    *wiz = IssueWizard::SelectProject {
+                        projects: std::mem::take(projects),
+                        list,
+                    };
+                }
+                KeyCode::Esc => self.mode = Mode::Picker,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                    *focus = match focus {
+                        IssueFormFocus::Alias => IssueFormFocus::Expiry,
+                        IssueFormFocus::Expiry => IssueFormFocus::Alias,
+                    };
+                }
+                KeyCode::Left => *expiry_idx = expiry_idx.saturating_sub(1),
+                KeyCode::Right => *expiry_idx = (*expiry_idx + 1).min(EXPIRY_PRESETS.len() - 1),
+                KeyCode::Char('h') if *focus == IssueFormFocus::Expiry => {
+                    *expiry_idx = expiry_idx.saturating_sub(1);
+                }
+                KeyCode::Char('l') if *focus == IssueFormFocus::Expiry => {
+                    *expiry_idx = (*expiry_idx + 1).min(EXPIRY_PRESETS.len() - 1);
+                }
+                KeyCode::Backspace if *focus == IssueFormFocus::Alias => {
+                    alias.pop();
+                    *error = None;
+                }
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if *focus == IssueFormFocus::Alias {
+                        alias.clear();
+                        *error = None;
+                    }
+                }
+                KeyCode::Char(c) if plain && !c.is_control() && *focus == IssueFormFocus::Alias => {
+                    if alias.chars().count() < 128 {
+                        alias.push(c);
+                        *error = None;
+                    }
                 }
                 KeyCode::Enter => {
-                    return self.start_issue_provisioning();
-                }
-                KeyCode::Char('y' | 'Y') if plain => {
-                    return self.start_issue_provisioning();
+                    if alias.trim().is_empty() {
+                        *error = Some(
+                            if self.ja {
+                                "キー名を入力してください。"
+                            } else {
+                                "Enter a key name."
+                            }
+                            .into(),
+                        );
+                        *focus = IssueFormFocus::Alias;
+                    } else {
+                        *confirming = true;
+                    }
                 }
                 _ => {}
             },
             IssueWizard::Provisioning {
-                project_id,
-                alias,
-                expires_in_days,
-                operation_id,
-                attempt_id,
-                stage,
+                req,
+                issued,
+                failure,
                 started,
                 ..
-            } => match stage {
-                ProvisionStage::Creating { .. } | ProvisionStage::Confirming { .. } => {}
-                ProvisionStage::CreateTimedOut { .. } => match k.code {
-                    KeyCode::Char('r') => {
-                        let act = Action::StartIssueCreate(CreateKeyReq {
-                            project_id: project_id.clone(),
-                            key_alias: alias.clone(),
-                            expires_in_days: *expires_in_days,
-                            operation_id: operation_id.clone(),
-                            attempt_id: attempt_id.clone(),
-                            recovery: true,
-                        });
-                        *stage = ProvisionStage::Creating { recovery: true };
-                        *started = Instant::now();
-                        return act;
-                    }
+            } => {
+                let Some(err) = failure else {
+                    return Action::None;
+                };
+                match k.code {
                     KeyCode::Esc => self.mode = Mode::Picker,
+                    KeyCode::Char('r') => match err.retry {
+                        Some(IssueRetry::Save) => return Action::RetryIssueSave,
+                        Some(retry) => {
+                            req.recovery = retry == IssueRetry::Recover;
+                            *failure = None;
+                            *started = Instant::now();
+                            return Action::Provision(req.clone(), issued.take());
+                        }
+                        None => {}
+                    },
                     _ => {}
-                },
-                ProvisionStage::CreateFailed { .. } => {
-                    if matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                        self.mode = Mode::Picker;
-                    }
                 }
-                ProvisionStage::ConfirmFailed {
-                    remote_key_id,
-                    secret,
-                    retryable,
-                    ..
-                } => match k.code {
-                    KeyCode::Char('r') if *retryable => {
-                        let rkid = std::mem::take(remote_key_id);
-                        let sec = std::mem::take(secret);
-                        let act = Action::RetryIssueConfirm {
-                            project_id: project_id.clone(),
-                            operation_id: operation_id.clone(),
-                            attempt_id: attempt_id.clone(),
-                        };
-                        *stage = ProvisionStage::Confirming {
-                            remote_key_id: rkid,
-                            secret: sec,
-                        };
-                        *started = Instant::now();
-                        return act;
-                    }
-                    KeyCode::Esc => self.mode = Mode::Picker,
-                    _ => {}
-                },
-                ProvisionStage::SavingFailed { .. } => match k.code {
-                    KeyCode::Char('r') => return Action::RetryIssueSave,
-                    KeyCode::Esc => self.mode = Mode::Picker,
-                    _ => {}
-                },
-            },
+            }
         }
         Action::None
     }
 
     fn start_issue_provisioning(&mut self) -> Action {
-        let Mode::IssueKey(IssueWizard::Confirm {
+        let Mode::IssueKey(IssueWizard::Form {
             projects,
             project_idx,
             alias,
-            expires_in_days,
+            expiry_idx,
             ..
         }) = &self.mode
         else {
@@ -1167,29 +919,22 @@ impl App {
             self.mode = Mode::Picker;
             return Action::None;
         };
-        let project_id = proj.project_id.clone();
-        let project_name = proj.display_name.clone();
-        let alias = alias.clone();
-        let days = *expires_in_days;
-        let act = Action::StartIssueCreate(CreateKeyReq {
-            project_id: project_id.clone(),
-            key_alias: alias.clone(),
-            expires_in_days: days,
-            operation_id: op_id.clone(),
-            attempt_id: att_id.clone(),
-            recovery: false,
-        });
-        self.mode = Mode::IssueKey(IssueWizard::Provisioning {
-            project_id,
-            project_name,
-            alias,
-            expires_in_days: days,
+        let req = CreateKeyReq {
+            project_id: proj.project_id.clone(),
+            key_alias: alias.trim().to_owned(),
+            expires_in_days: EXPIRY_PRESETS[*expiry_idx],
             operation_id: op_id,
             attempt_id: att_id,
-            stage: ProvisionStage::Creating { recovery: false },
+            recovery: false,
+        };
+        self.mode = Mode::IssueKey(IssueWizard::Provisioning {
+            req: req.clone(),
+            project_name: proj.display_name.clone(),
+            issued: None,
+            failure: None,
             started: Instant::now(),
         });
-        act
+        Action::Provision(req, None)
     }
 
     pub fn on_projects_loaded(&mut self, res: std::result::Result<Vec<MgmtProject>, GatewayError>) {
@@ -1203,8 +948,13 @@ impl App {
             Ok(projects) if projects.is_empty() => {
                 self.mode = Mode::IssueKey(IssueWizard::LoadingProjects {
                     started: Instant::now(),
-                    error: None,
-                    empty: true,
+                    error: Some(
+                        self.s(
+                            "プロジェクトがありません。o でコンソールを開いて作成してください。",
+                            "No projects found. Press o to open the console and create one.",
+                        )
+                        .into(),
+                    ),
                 });
             }
             Ok(projects) if projects.len() == 1 => {
@@ -1222,31 +972,46 @@ impl App {
                 self.mode = Mode::IssueKey(IssueWizard::LoadingProjects {
                     started: Instant::now(),
                     error: Some(mgmt::mgmt_error_message(&e, self.ja)),
-                    empty: false,
                 });
             }
         }
     }
 
-    pub fn on_mgmt_checked(&mut self, cid: u64, res: std::result::Result<AccountInfo, String>) {
-        let Mode::MgmtInput {
+    fn check_pending(&self, cid: u64) -> bool {
+        matches!(self.mode,
+            Mode::Add { check_id, checking: Some(_), .. }
+            | Mode::MgmtInput { check_id, checking: Some(_), .. }
+            if check_id == cid
+        )
+    }
+
+    fn show_check_error(&mut self, cid: u64, message: String) {
+        if let Mode::Add {
+            error,
+            checking,
+            check_id,
+            ..
+        }
+        | Mode::MgmtInput {
             error,
             checking,
             check_id,
             ..
         } = &mut self.mode
-        else {
-            return;
-        };
-        if *check_id != cid {
+            && *check_id == cid
+        {
+            *error = Some(message);
+            *checking = None;
+            *check_id = 0;
+        }
+    }
+
+    pub fn on_mgmt_checked(&mut self, cid: u64, res: std::result::Result<AccountInfo, String>) {
+        if !self.check_pending(cid) {
             return;
         }
         match res {
             Ok(acct) => {
-                self.state.mgmt = Some(MgmtMeta {
-                    account_id: acct.account_id,
-                    display_name: acct.display_name.clone(),
-                });
                 self.mgmt_error = None;
                 self.mgmt_loading = true;
                 self.mode = Mode::Picker;
@@ -1260,11 +1025,7 @@ impl App {
                 };
                 self.set_toast(msg, false, false);
             }
-            Err(e) => {
-                *error = Some(e);
-                *checking = None;
-                *check_id = 0;
-            }
+            Err(e) => self.show_check_error(cid, e),
         }
     }
 
@@ -1316,9 +1077,9 @@ impl App {
                     .and_then(|m| m.next_budget_reset_at.as_deref())
                     .and_then(mgmt::format_reset_ymd);
                 Some(match (self.ja, reset) {
-                    (true, Some(d)) => format!(
-                        "このキーは上限額に達しています (次回リセット {d})。そのまま起動しますか？"
-                    ),
+                    (true, Some(d)) => {
+                        format!("上限に達しました (次回 {d})。そのまま起動しますか？")
+                    }
                     (false, Some(d)) => {
                         format!("This key has reached its limit (resets {d}). Launch anyway?")
                     }
@@ -1333,16 +1094,7 @@ impl App {
     }
 
     pub fn on_checked(&mut self, cid: u64, res: std::result::Result<(String, KeyInfo), String>) {
-        let Mode::Add {
-            error,
-            checking,
-            check_id,
-            ..
-        } = &mut self.mode
-        else {
-            return;
-        };
-        if *check_id != cid {
+        if !self.check_pending(cid) {
             return;
         }
         match res {
@@ -1352,11 +1104,7 @@ impl App {
                 self.infos.insert(id, Some(Ok(info)));
                 self.mode = Mode::Picker;
             }
-            Err(e) => {
-                *error = Some(e);
-                *checking = None;
-                *check_id = 0;
-            }
+            Err(e) => self.show_check_error(cid, e),
         }
     }
 
@@ -1438,36 +1186,33 @@ impl App {
                 let usage = i.usage.unwrap_or(0.0);
                 let (u_text, u_style) = match i.budget_state() {
                     BudgetState::Exhausted => {
-                        let txt = match (wide_cols, self.ja, reset_ymd, reset_short.as_deref()) {
-                            (true, true, Some(d), _) => format!("上限到達 (次回リセット {d})"),
-                            (true, false, Some(d), _) => format!("limit reached (resets {d})"),
-                            (false, true, _, Some(r)) => format!("上限到達 ({r}↻)"),
-                            (false, false, _, Some(r)) => format!("limit reached ({r}↻)"),
-                            _ => self.s("上限到達", "limit reached").into(),
-                        };
+                        let mut txt = self.s("上限到達", "limit reached").to_owned();
+                        if wide_cols && let Some(date) = reset_ymd {
+                            let resets = self.s("次回リセット", "resets");
+                            txt.push_str(&format!(" ({resets} {date})"));
+                        } else if !wide_cols && let Some(short) = reset_short {
+                            txt.push_str(&format!(" ({short}↻)"));
+                        }
                         (txt, self.theme.status_error)
                     }
                     BudgetState::Low | BudgetState::Ok => {
                         let low = i.budget_state() == BudgetState::Low;
                         let (lim, rem) = (i.limit.unwrap_or(0.0), i.remaining().unwrap_or(0.0));
-                        let s = match (compact, wide_cols, self.ja, reset_short.as_deref()) {
-                            (true, _, true, _) => format!("残 {}", yen(rem)),
-                            (true, _, false, _) => format!("{} left", yen(rem)),
-                            (false, true, true, Some(r)) => {
-                                format!("残 {} ({} / {} · {r}↻)", yen(rem), yen(usage), yen(lim))
-                            }
-                            (false, true, false, Some(r)) => {
-                                format!("{} left ({} / {} · {r}↻)", yen(rem), yen(usage), yen(lim))
-                            }
-                            (false, false, true, Some(r)) => format!("残 {} ({r}↻)", yen(rem)),
-                            (false, false, false, Some(r)) => format!("{} left ({r}↻)", yen(rem)),
-                            (false, _, true, None) => {
-                                format!("残 {} ({} / {})", yen(rem), yen(usage), yen(lim))
-                            }
-                            (false, _, false, None) => {
-                                format!("{} left ({} / {})", yen(rem), yen(usage), yen(lim))
-                            }
+                        let rem = yen(rem);
+                        let mut s = if self.ja {
+                            format!("残 {rem}")
+                        } else {
+                            format!("{rem} left")
                         };
+                        if !compact {
+                            let spent = format!("{} / {}", yen(usage), yen(lim));
+                            let detail = match reset_short {
+                                Some(short) if wide_cols => format!("{spent} · {short}↻"),
+                                Some(short) => format!("{short}↻"),
+                                None => spent,
+                            };
+                            s.push_str(&format!(" ({detail})"));
+                        }
                         let st = if low {
                             self.theme.status_warn
                         } else {
@@ -1492,103 +1237,91 @@ impl App {
     fn org_summary_line(&self, width: usize) -> Option<Line<'static>> {
         self.state.mgmt.as_ref()?;
         let org = self.mgmt_org_name();
-        let prefix = if self.ja { "組織: " } else { "Org: " };
-        if let Some(code) = self.mgmt_auth_error() {
-            let msg = match (code, self.ja) {
-                (403, true) => "✗ オーナー権限なし (403 · t で確認/削除)",
-                (403, false) => "✗ No owner permission (403 · t to check/remove)",
-                (_, true) => "✗ 管理トークン期限切れ (401 · t で更新/削除)",
-                (_, false) => "✗ Management token expired (401 · t to update/remove)",
-            };
-            let org_budget = width
-                .saturating_sub(prefix.width() + msg.width() + 3)
-                .max(8);
-            return Some(Line::from(vec![
-                Span::styled(prefix, self.theme.text_muted),
-                Span::styled(truncate_width(&org, org_budget), self.theme.text_primary),
-                Span::raw("   "),
-                Span::styled(msg, self.theme.status_error),
-            ]));
-        }
-        if let Some(cache) = &self.mgmt_cache {
-            let num_st = if cache.rate_limited {
-                self.theme.text_muted
+        let prefix = self.s("組織: ", "Org: ");
+        let (summary, style) = if let Some(code) = self.mgmt_auth_error() {
+            let status = if code == 403 {
+                self.s(
+                    "✗ オーナー権限なし (403 · t で確認/削除)",
+                    "✗ No owner permission (403 · t to check/remove)",
+                )
             } else {
-                self.theme.text_primary
+                self.s(
+                    "✗ 管理トークン期限切れ (401 · t で更新/削除)",
+                    "✗ Management token expired (401 · t to update/remove)",
+                )
             };
-            let today = yen(cache.org_cost.today_jpy);
-            let month = yen(cache.org_cost.month_jpy);
-            let selected_pj = if width >= 86 {
-                self.selected()
-                    .and_then(|k| self.matched_mgmt_key(k))
-                    .map(|mk| {
-                        cache
-                            .project_costs
-                            .get(&mk.project_id)
-                            .map(|c| c.month_jpy)
-                            .unwrap_or(0.0)
-                    })
+            (status.into(), self.theme.status_error)
+        } else if self
+            .mgmt_cache
+            .as_ref()
+            .is_some_and(|cache| cache.rate_limited && cache.org_cost.is_none())
+            || matches!(self.mgmt_error, Some(GatewayError::RateLimited(_)))
+        {
+            (
+                self.s("レート制限中 (r で再取得)", "Rate limited (r to retry)")
+                    .into(),
+                self.theme.status_warn,
+            )
+        } else if let Some(cache) = &self.mgmt_cache
+            && let Some(cost) = &cache.org_cost
+        {
+            let (today, month) = (yen(cost.today_jpy), yen(cost.month_jpy));
+            let mut summary = if self.ja {
+                format!("今日 {today} · 今月 {month}")
             } else {
-                None
+                format!("Today {today} · Month {month}")
             };
-            let summary = match (width < 68, self.ja, selected_pj) {
-                (true, true, _) => format!("今日{today} / 今月{month}"),
-                (true, false, _) => format!("Today {today} / Mo {month}"),
-                (false, true, Some(pj)) => format!(
-                    "今日 {today} · 今月 {month} (組織計) · 選択PJ 今月 {}",
-                    yen(pj)
-                ),
-                (false, false, Some(pj)) => format!(
-                    "Today {today} · Month {month} (org total) · Selected PJ {}",
-                    yen(pj)
-                ),
-                (false, true, None) => format!("今日 {today} · 今月 {month} (組織計)"),
-                (false, false, None) => format!("Today {today} · Month {month} (org total)"),
-            };
-            let gap = if width < 68 { " " } else { "   " };
-            let org_budget = width
-                .saturating_sub(prefix.width() + summary.width() + gap.len())
-                .max(8);
-            return Some(Line::from(vec![
-                Span::styled(prefix, self.theme.text_muted),
-                Span::styled(truncate_width(&org, org_budget), self.theme.text_primary),
-                Span::raw(gap),
-                Span::styled(summary, num_st),
-            ]));
-        }
-        if self.mgmt_loading {
+            if cache.rate_limited {
+                summary.push_str(self.s(" (制限中)", " (rate limited)"));
+            } else {
+                if width >= 68 {
+                    summary.push_str(self.s(" (組織計)", " (org total)"));
+                }
+                if width >= 86
+                    && let Some(project) =
+                        self.selected().and_then(|key| self.matched_mgmt_key(key))
+                {
+                    let label = self.s("選択PJ 今月", "Selected PJ");
+                    let cost = cache
+                        .project_costs
+                        .get(&project.project_id)
+                        .map_or(0.0, |c| c.month_jpy);
+                    summary.push_str(&format!(" · {label} {}", yen(cost)));
+                }
+            }
+            (
+                summary,
+                if cache.rate_limited {
+                    self.theme.text_muted
+                } else {
+                    self.theme.text_primary
+                },
+            )
+        } else if self.mgmt_loading {
             let spin = SPINNER[self.tick % SPINNER.len()];
-            return Some(Line::from(vec![
-                Span::styled(prefix, self.theme.text_muted),
-                Span::styled(truncate_width(&org, width / 2), self.theme.text_primary),
-                Span::raw("   "),
-                Span::styled(
-                    format!("{spin} {}", self.s("取得中…", "loading…")),
-                    self.theme.text_muted,
-                ),
-            ]));
-        }
-        if self.mgmt_error.is_some() {
-            let msg = self.s(
-                "管理情報を取得できませんでした (r で再試行)",
-                "Could not fetch org info (r to retry)",
-            );
-            let org_budget = width
-                .saturating_sub(prefix.width() + msg.width() + 3)
-                .max(8);
-            return Some(Line::from(vec![
-                Span::styled(prefix, self.theme.text_muted),
-                Span::styled(truncate_width(&org, org_budget), self.theme.text_primary),
-                Span::raw("   "),
-                Span::styled(msg, self.theme.status_warn),
-            ]));
-        }
+            (
+                format!("{spin} {}", self.s("取得中…", "loading…")),
+                self.theme.text_muted,
+            )
+        } else if self.mgmt_error.is_some() || self.mgmt_cache.is_some() {
+            (
+                self.s(
+                    "管理情報を取得できませんでした (r で再試行)",
+                    "Could not fetch org info (r to retry)",
+                )
+                .into(),
+                self.theme.status_warn,
+            )
+        } else {
+            (String::new(), self.theme.text_primary)
+        };
+        let gap = if summary.is_empty() { "" } else { "   " };
+        let org_width = width.saturating_sub(prefix.width() + summary.width() + gap.len());
         Some(Line::from(vec![
             Span::styled(prefix, self.theme.text_muted),
-            Span::styled(
-                truncate_width(&org, width.saturating_sub(prefix.width())),
-                self.theme.text_primary,
-            ),
+            Span::styled(truncate_width(&org, org_width), self.theme.text_primary),
+            Span::raw(gap),
+            Span::styled(summary, style),
         ]))
     }
 
@@ -1644,10 +1377,11 @@ impl App {
         } else {
             match &self.toast {
                 None => 0,
-                Some((msg, _, _, _)) if msg.width() > area.width as usize => {
-                    (msg.width().div_ceil((area.width as usize).max(1)) as u16 + 1).min(3)
-                }
-                Some(_) => 1,
+                Some((msg, _, _, _)) => msg
+                    .lines()
+                    .map(|line| line.width().div_ceil(area.width as usize).max(1))
+                    .sum::<usize>()
+                    .min(3) as u16,
             }
         };
         let alert_h = if has_confirm { 3 } else { toast_h };
@@ -1748,9 +1482,9 @@ impl App {
                     let budget = text_w.saturating_sub(pre.width() + suf.width()).max(6);
                     format!("{pre}{}{suf}", truncate_width(msg, budget))
                 }
-                ConfirmTarget::LaunchRisk(_) | ConfirmTarget::StopSession => {
-                    truncate_width(msg, text_w)
-                }
+                ConfirmTarget::LaunchRisk(_)
+                | ConfirmTarget::StopSession
+                | ConfirmTarget::DeleteMgmtToken => truncate_width(msg, text_w),
             };
             let block = Block::bordered()
                 .border_type(BorderType::Rounded)
@@ -1759,16 +1493,6 @@ impl App {
             f.render_widget(
                 Paragraph::new(Line::styled(text, border_st.add_modifier(Modifier::BOLD)))
                     .block(block),
-                alert,
-            );
-        } else if let Some((msg, is_err, _, _)) = &self.toast {
-            let st = if *is_err {
-                self.theme.status_warn
-            } else {
-                self.theme.status_ok
-            };
-            f.render_widget(
-                Paragraph::new(Line::styled(msg.as_str(), st)).wrap(Wrap { trim: false }),
                 alert,
             );
         }
@@ -1788,19 +1512,11 @@ impl App {
             theme::dim_area(f, full);
         };
         match &mut self.mode {
-            Mode::AddChoice { .. } => {
+            Mode::Add { .. } | Mode::MgmtInput { .. } => {
                 prep_modal(f);
-                self.render_add_choice_modal(f, modal_area);
+                self.render_secret_modal(f, modal_area);
             }
-            Mode::Add { .. } => {
-                prep_modal(f);
-                self.render_add_modal(f, modal_area);
-            }
-            Mode::MgmtInput { .. } => {
-                prep_modal(f);
-                self.render_mgmt_input_modal(f, modal_area);
-            }
-            Mode::MgmtManage { .. } => {
+            Mode::MgmtManage => {
                 prep_modal(f);
                 self.render_mgmt_manage_modal(f, modal_area);
             }
@@ -1826,103 +1542,78 @@ impl App {
             }
             _ => {}
         }
+        if !has_confirm && let Some((msg, is_err, _, _)) = &self.toast {
+            let st = if *is_err {
+                self.theme.status_warn
+            } else {
+                self.theme.status_ok
+            };
+            f.render_widget(
+                Paragraph::new(msg.as_str())
+                    .style(st)
+                    .wrap(Wrap { trim: true }),
+                alert,
+            );
+        }
     }
 
     fn render_empty_card(&self, f: &mut Frame, body: Rect) {
         let card = theme::centered_rect(body, 64, 13);
         let cw = card.width.saturating_sub(6) as usize;
-        let lines = if self.state.mgmt.is_some() {
-            let org = self.mgmt_org_name();
-            let connected = if self.ja {
-                format!("組織「{org}」に接続済みです。")
-            } else {
-                format!("Connected to \"{org}\".")
-            };
-            let cta = self.theme.keycap_footer(
-                &[
-                    (
-                        "Enter / a",
-                        self.s("API キーを発行・追加", "Issue or add key"),
-                    ),
-                    ("o", self.s("コンソールを開く", "Open console")),
-                ],
-                cw,
-            );
-            vec![
-                Line::styled(
-                    connected,
-                    self.theme.text_primary.add_modifier(Modifier::BOLD),
+        let connected = self.state.mgmt.is_some();
+        let mut lines = vec![
+            Line::styled(
+                self.s(
+                    "保存済みの API キーがありません。",
+                    "No saved API keys yet.",
                 ),
-                Line::styled(
-                    self.s(
-                        "保存済みの API キーがありません。",
-                        "No saved API keys yet.",
-                    ),
-                    self.theme.text_primary,
+                self.theme.text_primary.add_modifier(Modifier::BOLD),
+            ),
+            Line::from(""),
+        ];
+        if connected {
+            lines.push(Line::styled(
+                self.s(
+                    "この画面から API キーを発行して開始できます。",
+                    "Issue a new API key directly from here to get started.",
                 ),
-                Line::from(""),
-                Line::styled(
-                    self.s(
-                        "この画面から API キーをそのまま発行して開始できます。",
-                        "Issue a new API key directly from here to get started.",
-                    ),
-                    self.theme.text_primary,
-                ),
-                Line::from(""),
-                cta,
-                Line::from(""),
-                Line::styled(
-                    self.s(
-                        "t で管理トークンを確認・変更・削除できます",
-                        "Press t to view, replace, or remove the management token",
-                    ),
-                    self.theme.text_muted,
-                ),
-            ]
+                self.theme.text_primary,
+            ));
         } else {
-            let cta = self.theme.keycap_footer(
-                &[
-                    ("o", self.s("コンソールを開く", "Open console")),
-                    ("Enter / a", self.s("API キーを追加", "Add API key")),
-                ],
-                cw,
-            );
-            vec![
-                Line::styled(
-                    self.s(
-                        "保存済みの API キーがありません。",
-                        "No saved API keys yet.",
-                    ),
-                    self.theme.text_primary.add_modifier(Modifier::BOLD),
+            lines.push(Line::styled(
+                self.s(
+                    "コンソールで API キーを作成し、Enter または a で貼り付けます。",
+                    "Create an API key in the console, then press Enter or a to paste it.",
                 ),
-                Line::from(""),
-                Line::styled(
+                self.theme.text_primary,
+            ));
+        }
+        let mut actions = vec![
+            ("o", self.s("コンソールを開く", "Open console")),
+            ("Enter / a", self.s("貼付", "Paste key")),
+        ];
+        if connected {
+            actions.insert(0, ("n", self.s("API キーを発行", "Issue API key")));
+        }
+        lines.extend([
+            Line::from(""),
+            self.theme.keycap_footer(&actions, cw),
+            Line::from(""),
+            Line::styled(
+                if connected {
                     self.s(
-                        "1. コンソールで API キーを作成",
-                        "1. Create an API key in the console",
-                    ),
-                    self.theme.text_primary,
-                ),
-                Line::styled("   https://ai-gateway.lolipop.jp", self.theme.accent_brand),
-                Line::styled(
-                    self.s(
-                        "2. Enter または a で貼り付けて開始",
-                        "2. Press Enter or a to paste and start",
-                    ),
-                    self.theme.text_primary,
-                ),
-                Line::from(""),
-                cta,
-                Line::from(""),
-                Line::styled(
+                        "t で管理トークンを確認・変更・削除",
+                        "Press t to view, replace, or remove the management token",
+                    )
+                } else {
                     self.s(
                         "任意: t で管理トークンを設定すると直接キー発行もできます",
                         "Optional: press t to add a management token to issue keys",
-                    ),
-                    self.theme.text_muted,
-                ),
-            ]
-        };
+                    )
+                },
+                self.theme.text_muted,
+            ),
+        ]);
         let compact = card.width < 52 || card.height < 12;
         let block =
             self.theme
@@ -2026,11 +1717,7 @@ impl App {
     fn render_footer(&self, f: &mut Frame, foot: Rect) {
         let w = foot.width as usize;
         let has_mgmt = self.state.mgmt.is_some();
-        if let Mode::IssueKey(IssueWizard::Provisioning {
-            stage: ProvisionStage::Creating { .. } | ProvisionStage::Confirming { .. },
-            ..
-        }) = &self.mode
-        {
+        if let Mode::IssueKey(IssueWizard::Provisioning { failure: None, .. }) = &self.mode {
             f.render_widget(
                 Paragraph::new(Line::styled(
                     self.s(
@@ -2048,7 +1735,9 @@ impl App {
                 (
                     "y",
                     match target {
-                        ConfirmTarget::Delete(_) => self.s("削除を実行", "confirm delete"),
+                        ConfirmTarget::Delete(_) | ConfirmTarget::DeleteMgmtToken => {
+                            self.s("削除を実行", "confirm delete")
+                        }
                         ConfirmTarget::StopSession => self.s("停止を実行", "stop"),
                         ConfirmTarget::LaunchRisk(_) => self.s("起動する", "launch"),
                     },
@@ -2061,12 +1750,6 @@ impl App {
             Mode::Help => vec![
                 ("o", self.s("コンソール", "console")),
                 ("? / Esc", self.s("閉じる", "close")),
-            ],
-            Mode::AddChoice { .. } => vec![
-                ("Enter", self.s("選択", "select")),
-                ("↑↓", self.s("移動", "move")),
-                ("o", self.s("コンソール", "console")),
-                ("Esc", self.s("キャンセル", "cancel")),
             ],
             Mode::Add {
                 checking: Some(_), ..
@@ -2089,30 +1772,19 @@ impl App {
                 ("Ctrl+U", self.s("全消去", "clear")),
                 ("Esc", self.s("戻る", "back")),
             ],
-            Mode::MgmtManage {
-                confirm_delete: true,
-            } => vec![
-                ("y", self.s("削除を実行", "confirm remove")),
-                (
-                    self.s("その他キー", "any key"),
-                    self.s("キャンセル", "cancel"),
-                ),
-            ],
-            Mode::MgmtManage {
-                confirm_delete: false,
-            } => vec![
+            Mode::MgmtManage => vec![
                 ("r", self.s("差し替え", "replace")),
                 ("d", self.s("削除", "remove")),
                 ("o", self.s("コンソールで管理", "manage in console")),
                 ("Esc", self.s("閉じる", "close")),
             ],
             Mode::IssueKey(wiz) => match wiz {
-                IssueWizard::LoadingProjects { error, empty, .. } => {
+                IssueWizard::LoadingProjects { error, .. } => {
                     let mut v = Vec::new();
                     if error.is_some() {
                         v.push(("r", self.s("再試行", "retry")));
                     }
-                    if *empty || error.is_some() {
+                    if error.is_some() {
                         v.push(("o", self.s("コンソール", "console")));
                     }
                     v.push(("Esc", self.s("戻る", "back")));
@@ -2123,37 +1795,34 @@ impl App {
                     ("↑↓", self.s("選択", "select")),
                     ("Esc", self.s("戻る", "back")),
                 ],
-                IssueWizard::Form { .. } => vec![
+                IssueWizard::Form {
+                    confirming: false, ..
+                } => vec![
                     ("Tab", self.s("項目移動", "next field")),
                     ("←→", self.s("期限選択", "expiry")),
                     ("Enter", self.s("確認へ", "review")),
                     ("Ctrl+U", self.s("消去", "clear")),
                     ("Esc", self.s("戻る", "back")),
                 ],
-                IssueWizard::Confirm { .. } => vec![
+                IssueWizard::Form {
+                    confirming: true, ..
+                } => vec![
                     ("Enter / y", self.s("発行して保存", "issue & save")),
                     ("Esc", self.s("入力へ戻る", "back to edit")),
                 ],
-                IssueWizard::Provisioning { stage, .. } => match stage {
-                    ProvisionStage::CreateTimedOut { .. } => vec![
-                        (
-                            "r",
-                            self.s("同じ操作を再確認 (recovery)", "retry safely (recovery)"),
-                        ),
-                        ("Esc", self.s("中止して戻る", "abort")),
-                    ],
-                    ProvisionStage::ConfirmFailed {
-                        retryable: true, ..
-                    } => vec![
-                        ("r", self.s("有効化を再試行", "retry confirm")),
-                        ("Esc", self.s("中止して戻る", "abort")),
-                    ],
-                    ProvisionStage::SavingFailed { .. } => vec![
-                        ("r", self.s("再保存", "retry save")),
-                        ("Esc", self.s("中止して戻る", "abort")),
-                    ],
-                    _ => vec![("Esc", self.s("戻る", "back"))],
-                },
+                IssueWizard::Provisioning { failure, .. } => {
+                    let mut pairs = Vec::new();
+                    if let Some(retry) = failure.as_ref().and_then(|err| err.retry) {
+                        let label = match retry {
+                            IssueRetry::Recover => self.s("発行結果を再確認", "recover issuance"),
+                            IssueRetry::Confirm => self.s("有効化を再試行", "retry activation"),
+                            IssueRetry::Save => self.s("再保存", "retry save"),
+                        };
+                        pairs.push(("r", label));
+                    }
+                    pairs.push(("Esc", self.s("戻る", "back")));
+                    pairs
+                }
             },
             Mode::Launching {
                 failed: Some(can_continue),
@@ -2166,162 +1835,69 @@ impl App {
                 v.push(("Esc", self.s("戻る", "back")));
                 v
             }
-            Mode::Picker if self.state.keys.is_empty() => {
-                let mut v = vec![(
-                    "Enter / a",
-                    if has_mgmt {
-                        self.s("発行・追加", "issue/add")
-                    } else {
-                        self.s("追加", "add")
-                    },
-                )];
-                if self.session_running {
-                    v.push(("s", self.s("停止", "stop")));
-                }
-                v.push(("o", self.s("コンソール", "console")));
-                v.push(("t", self.s("管理トークン", "mgmt token")));
-                v.push(("?", self.s("詳細", "details")));
-                v.push(("q", self.s("終了", "quit")));
-                v
-            }
             Mode::Picker => {
-                let wide_foot = w >= 86;
-                let enter_lbl = if self.session_running {
-                    self.s("再接続", "resume")
+                let empty = self.state.keys.is_empty();
+                let mut pairs = if empty {
+                    vec![("Enter / a", self.s("貼付", "paste"))]
                 } else {
-                    self.s("起動", "launch")
+                    vec![
+                        (
+                            "Enter",
+                            if self.session_running {
+                                self.s("再接続", "resume")
+                            } else {
+                                self.s("起動", "launch")
+                            },
+                        ),
+                        ("a", self.s("追加", "add")),
+                    ]
                 };
-                let add_lbl = if has_mgmt && (wide_foot || !self.session_running) {
-                    self.s("追加/発行", "add/issue")
-                } else {
-                    self.s("追加", "add")
-                };
-                let del_lbl = if wide_foot {
-                    self.s("削除", "delete")
-                } else {
-                    self.s("削除", "del")
-                };
-                let open_lbl = if wide_foot {
-                    self.s("コンソール", "console")
-                } else if self.session_running {
-                    self.s("開く", "web")
-                } else if has_mgmt && self.ja {
-                    "開く"
-                } else {
-                    self.s("コンソール", "console")
-                };
-                let help_lbl = if wide_foot {
-                    self.s("詳細", "details")
-                } else if self.session_running && self.ja {
-                    "詳"
-                } else {
-                    self.s("詳細", "help")
-                };
-                let mut v = vec![("Enter", enter_lbl), ("a", add_lbl), ("d", del_lbl)];
+                if has_mgmt {
+                    pairs.push(("n", self.s("発行", "issue")));
+                }
+                if !empty {
+                    pairs.push(("d", self.s("削除", "del")));
+                }
                 if self.session_running {
-                    v.push(("s", self.s("停止", "stop")));
+                    pairs.push(("s", self.s("停止", "stop")));
                 }
-                if wide_foot {
-                    v.push(("r", self.s("更新", "refresh")));
-                }
-                v.push(("o", open_lbl));
-                v.push(("t", self.s("管理", "mgmt")));
-                v.push(("?", help_lbl));
-                v.push(("q", self.s("終了", "quit")));
-                v
+                pairs.extend([
+                    ("o", self.s("開く", "web")),
+                    ("t", self.s("管理", "mgmt")),
+                    ("?", self.s("詳細", "help")),
+                    ("r", self.s("更新", "refresh")),
+                    ("q", self.s("終了", "quit")),
+                ]);
+                pairs
             }
         };
         f.render_widget(Paragraph::new(self.theme.keycap_footer(&pairs, w)), foot);
     }
 
-    fn render_add_choice_modal(&mut self, f: &mut Frame, area: Rect) {
-        let org = self.mgmt_org_name();
-        let ja = self.ja;
-        let theme = self.theme;
-        let s = |j: &'static str, e: &'static str| if ja { j } else { e };
-        let Mode::AddChoice { list } = &mut self.mode else {
-            return;
-        };
-        let inner = theme.open_modal(
-            f,
-            area,
-            60,
-            11,
-            s(" API キーを追加 ", " Add API Key "),
-            area.width < 64,
-        );
-        let [head_a, gap_a, list_a] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(4),
-        ])
-        .areas(inner);
-        let _ = gap_a;
-        let prompt = if ja {
-            format!("追加方法を選んでください (組織: {org})")
-        } else {
-            format!("Choose how to add a key (Org: {org})")
-        };
-        f.render_widget(
-            Paragraph::new(Line::styled(
-                truncate_width(&prompt, head_a.width as usize),
-                theme.text_muted,
-            )),
-            head_a,
-        );
-        let items = vec![
-            ListItem::new(vec![
-                Line::styled(
-                    s(
-                        "新しく API キーを発行する (おすすめ)",
-                        "Issue a new API key (recommended)",
-                    ),
-                    theme.text_primary.add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    s(
-                        "プロジェクト・名前・期限を選んで自動登録",
-                        "Pick project, name & expiry — saved automatically",
-                    ),
-                    theme.text_muted,
-                ),
-                Line::from(""),
-            ]),
-            ListItem::new(vec![
-                Line::styled(
-                    s("既存の API キーを貼り付ける", "Paste an existing API key"),
-                    theme.text_primary.add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    s(
-                        "コンソールで発行済みの sk-... を貼付",
-                        "Paste an sk-... key from the console",
-                    ),
-                    theme.text_muted,
-                ),
-            ]),
-        ];
-        let widget = List::new(items)
-            .highlight_symbol(theme.rail())
-            .highlight_spacing(HighlightSpacing::Always)
-            .highlight_style(theme.row_selected);
-        f.render_stateful_widget(widget, list_a, list);
-    }
-
-    fn render_masked_input(
-        &self,
+    fn render_input(
+        theme: &Theme,
         f: &mut Frame,
         input_a: Rect,
         masked: &str,
         placeholder: &str,
         focused: bool,
     ) {
-        let field_block = self.theme.input_block(focused);
+        if input_a.height == 1 {
+            f.render_widget(Paragraph::new(Line::styled(masked, theme.surface)), input_a);
+            if focused && input_a.width > 0 {
+                f.set_cursor_position((
+                    input_a.x + (masked.width() as u16).min(input_a.width - 1),
+                    input_a.y,
+                ));
+            }
+            return;
+        }
+        let field_block = theme.input_block(focused);
         let field_inner = field_block.inner(input_a);
         let shown = if masked.is_empty() && focused {
-            Line::styled(placeholder, self.theme.text_muted)
+            Line::styled(placeholder, theme.text_muted)
         } else {
-            Line::styled(masked, self.theme.text_primary)
+            Line::styled(masked, theme.text_primary)
         };
         f.render_widget(Paragraph::new(shown).block(field_block), input_a);
         if focused && field_inner.width > 0 && field_inner.height > 0 {
@@ -2331,226 +1907,145 @@ impl App {
         }
     }
 
-    fn kv_line(
-        theme: &Theme,
-        label: &str,
-        label_w: usize,
-        val: &str,
-        val_st: Style,
-        max_w: usize,
-    ) -> Line<'static> {
-        let pad = " ".repeat(label_w.saturating_sub(label.width()));
-        Line::from(vec![
-            Span::styled(format!("{label}{pad}"), theme.text_muted),
-            Span::styled(
-                truncate_width(val, max_w.saturating_sub(label_w).max(8)),
-                val_st,
-            ),
-        ])
-    }
-
-    fn render_add_modal(&self, f: &mut Frame, area: Rect) {
-        let Mode::Add {
+    fn render_secret_modal(&self, f: &mut Frame, area: Rect) {
+        let management = matches!(self.mode, Mode::MgmtInput { .. });
+        let (Mode::Add {
             input,
             error,
             checking,
             ..
-        } = &self.mode
+        }
+        | Mode::MgmtInput {
+            input,
+            error,
+            checking,
+            ..
+        }) = &self.mode
         else {
             return;
         };
+        let primary = self.theme.text_primary;
+        let muted = self.theme.text_muted;
+        let desc = if management {
+            vec![
+                Line::styled(
+                    self.s(
+                        "設定は任意です。費用表示・停止中警告・キー発行を追加できます。",
+                        "Optional. Enables cost summaries, blocked warnings and key issuance.",
+                    ),
+                    primary.add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    self.s(
+                        "オーナー全権限のため、期限付き (例: 30日) を推奨します。",
+                        "Full owner access. A short expiry (e.g. 30 days) is recommended.",
+                    ),
+                    self.theme.status_warn,
+                ),
+                Line::styled(
+                    self.s(
+                        "lolipoper は読み取りとキー発行にのみ使用します。",
+                        "lolipoper uses it to read account data and issue keys.",
+                    ),
+                    muted,
+                ),
+                Line::styled(self.mgmt_storage_label(), muted),
+            ]
+        } else {
+            vec![
+                Line::styled(
+                    self.s(
+                        "コンソール (https://ai-gateway.lolipop.jp) のキーを貼付",
+                        "Paste a key from the console (https://ai-gateway.lolipop.jp)",
+                    ),
+                    primary,
+                ),
+                Line::styled(
+                    self.s(
+                        "キー名はコンソールから自動取得されます。",
+                        "The key name is fetched automatically from the console.",
+                    ),
+                    muted,
+                ),
+            ]
+        };
+        let (width, title, masked, placeholder) = if management {
+            (
+                72,
+                self.s(
+                    " マネジメントトークンを設定 (任意) ",
+                    " Set Management Token (Optional) ",
+                ),
+                mask_mgmt(input),
+                self.s("mgmt_... トークンを貼り付け...", "Paste mgmt_... token..."),
+            )
+        } else {
+            (
+                64,
+                self.s(" API キーを追加 ", " Add API key "),
+                mask(input),
+                self.s("キーを貼り付け...", "Paste API key..."),
+            )
+        };
+        let compact = area.width < width + 2 || area.height <= 16;
         let inner = self.theme.open_modal(
             f,
             area,
-            64,
-            12,
-            self.s(" API キーを追加 ", " Add API key "),
-            area.width < 66,
+            width,
+            if management { 16 } else { 12 },
+            title,
+            compact,
         );
-
-        let [desc_a, gap_a, input_a, status_a] = Layout::vertical([
-            Constraint::Length(2),
-            Constraint::Length(1),
+        let desc_h = desc
+            .iter()
+            .map(|line| line.width().div_ceil((inner.width as usize).max(1)))
+            .sum::<usize>();
+        let [desc_a, input_a, status_a] = Layout::vertical([
+            Constraint::Length((desc_h as u16).min(inner.height.saturating_sub(4))),
             Constraint::Length(3),
             Constraint::Min(1),
         ])
         .areas(inner);
-        let _ = gap_a;
-
-        let desc = vec![
-            Line::styled(
-                self.s(
-                    "コンソール (https://ai-gateway.lolipop.jp) のキーを貼付",
-                    "Paste a key from the console (https://ai-gateway.lolipop.jp)",
-                ),
-                self.theme.text_primary,
-            ),
-            Line::styled(
-                self.s(
-                    "キー名はコンソールから自動取得されます。",
-                    "The key name is fetched automatically from the console.",
-                ),
-                self.theme.text_muted,
-            ),
-        ];
-        f.render_widget(Paragraph::new(desc), desc_a);
-
-        let masked = mask(input);
-        self.render_masked_input(
+        f.render_widget(Paragraph::new(desc).wrap(Wrap { trim: true }), desc_a);
+        Self::render_input(
+            &self.theme,
             f,
             input_a,
             &masked,
-            self.s("キーを貼り付け...", "Paste API key..."),
+            placeholder,
             checking.is_none(),
         );
-
         if let Some(started) = checking {
-            let secs = started.elapsed().as_secs();
             let spin = SPINNER[self.tick % SPINNER.len()];
+            let secs = started.elapsed().as_secs();
+            let status = self.s("確認中…", "Verifying…");
             let msg = if started.elapsed() >= Duration::from_millis(150) {
-                format!(
-                    "{spin} {} ({secs}s)",
-                    self.s("ゲートウェイに確認中…", "Verifying with gateway…")
-                )
+                format!("{spin} {status} ({secs}s)")
             } else {
-                self.s("確認中…", "Verifying…").into()
+                status.into()
             };
             f.render_widget(
                 Paragraph::new(Line::styled(msg, self.theme.accent_brand)),
                 status_a,
             );
         } else if let Some(err) = error {
-            let lines = vec![
-                Line::styled(format!("✗ {err}"), self.theme.status_error),
-                Line::styled(
-                    self.s(
-                        "キーを確認するか Ctrl+U で消去して貼り付け直してください。",
-                        "Check the key or press Ctrl+U to clear and paste again.",
-                    ),
-                    self.theme.text_muted,
-                ),
-            ];
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), status_a);
+            f.render_widget(
+                Paragraph::new(Line::styled(err.as_str(), self.theme.status_error))
+                    .wrap(Wrap { trim: true }),
+                status_a,
+            );
         }
     }
 
-    fn render_mgmt_input_modal(&self, f: &mut Frame, area: Rect) {
-        let Mode::MgmtInput {
-            input,
-            error,
-            checking,
-            ..
-        } = &self.mode
-        else {
-            return;
-        };
-        let compact = area.width < 72 || area.height < 18;
-        let inner = self.theme.open_modal(
-            f,
-            area,
-            70,
-            16,
-            self.s(
-                " マネジメントトークンを設定 (任意) ",
-                " Set Management Token (Optional) ",
-            ),
-            compact,
-        );
-        let desc_h = if compact { 6 } else { 7 };
-        let [desc_a, input_a, status_a] = Layout::vertical([
-            Constraint::Length(desc_h),
-            Constraint::Length(3),
-            Constraint::Min(1),
-        ])
-        .areas(inner);
-
-        let mut desc = if self.ja {
-            vec![
-                Line::styled(
-                    "設定は任意です。無くてもこれまで通り全機能が使えます。",
-                    self.theme.text_primary.add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    "設定すると費用表示・停止中警告・ここからの API キー発行が使えます。",
-                    self.theme.text_primary,
-                ),
-                Line::from(""),
-                Line::styled(
-                    "! オーナー全権限のため、期限付き (例: 30日) の発行を推奨します。",
-                    self.theme.status_warn,
-                ),
-                Line::styled(
-                    "  lolipoper は読み取りとキー発行のみ行います (削除等は非実装)。",
-                    self.theme.text_muted,
-                ),
-                Line::styled(
-                    "保存先: macOS キーチェーン / Linux 0600 ファイル",
-                    self.theme.text_muted,
-                ),
-            ]
+    fn mgmt_storage_label(&self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            self.s("macOS キーチェーン", "macOS Keychain")
         } else {
-            vec![
-                Line::styled(
-                    "Optional — all existing features work without this token.",
-                    self.theme.text_primary.add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    "Enables cost summary, blocked warnings & direct key issuance.",
-                    self.theme.text_primary,
-                ),
-                Line::from(""),
-                Line::styled(
-                    "! Full owner access: a short expiry (e.g. 30d) is recommended.",
-                    self.theme.status_warn,
-                ),
-                Line::styled(
-                    "  lolipoper only reads status & issues API keys (no deletes).",
-                    self.theme.text_muted,
-                ),
-                Line::styled(
-                    "Storage: macOS Keychain / Linux 0600 file",
-                    self.theme.text_muted,
-                ),
-            ]
-        };
-        if compact {
-            desc.retain(|l| l.width() > 0);
-        }
-        f.render_widget(Paragraph::new(desc).wrap(Wrap { trim: false }), desc_a);
-
-        let masked = mask_mgmt(input);
-        self.render_masked_input(
-            f,
-            input_a,
-            &masked,
-            self.s("mgmt_... トークンを貼り付け...", "Paste mgmt_... token..."),
-            checking.is_none(),
-        );
-
-        if let Some(started) = checking {
-            let secs = started.elapsed().as_secs();
-            let spin = SPINNER[self.tick % SPINNER.len()];
-            let msg = format!(
-                "{spin} {} ({secs}s)",
-                self.s("組織を確認中…", "Verifying token…")
-            );
-            f.render_widget(
-                Paragraph::new(Line::styled(msg, self.theme.accent_brand)),
-                status_a,
-            );
-        } else if let Some(err) = error {
-            f.render_widget(
-                Paragraph::new(Line::styled(format!("✗ {err}"), self.theme.status_error))
-                    .wrap(Wrap { trim: false }),
-                status_a,
-            );
+            "~/.config/lolipoper/keys/mgmt-token (0600)"
         }
     }
 
     fn render_mgmt_manage_modal(&self, f: &mut Frame, area: Rect) {
-        let Mode::MgmtManage { confirm_delete } = &self.mode else {
-            return;
-        };
         let Some(meta) = &self.state.mgmt else {
             return;
         };
@@ -2558,7 +2053,7 @@ impl App {
             f,
             area,
             64,
-            13,
+            10,
             self.s(
                 " マネジメントトークン (任意) ",
                 " Management Token (Optional) ",
@@ -2591,28 +2086,20 @@ impl App {
             ),
         };
         let iw = inner.width as usize;
-        let mut lines = vec![
-            Self::kv_line(
-                &self.theme,
+        let lines = vec![
+            self.theme.kv_line(
                 self.s("組織", "Org"),
                 11,
                 &org_val,
                 self.theme.text_primary.add_modifier(Modifier::BOLD),
                 iw,
             ),
-            Self::kv_line(
-                &self.theme,
-                self.s("状態", "Status"),
-                11,
-                st_text,
-                st_style,
-                iw,
-            ),
-            Self::kv_line(
-                &self.theme,
+            self.theme
+                .kv_line(self.s("状態", "Status"), 11, st_text, st_style, iw),
+            self.theme.kv_line(
                 self.s("保存先", "Storage"),
                 11,
-                store::mgmt_storage_label(self.ja),
+                self.mgmt_storage_label(),
                 self.theme.text_primary,
                 iw,
             ),
@@ -2624,37 +2111,7 @@ impl App {
                 ),
                 self.theme.text_muted,
             ),
-            Line::from(""),
         ];
-        if *confirm_delete {
-            lines.push(Line::styled(
-                self.s(
-                    "マネジメントトークンを削除しますか？",
-                    "Remove the saved management token?",
-                ),
-                self.theme.status_error.add_modifier(Modifier::BOLD),
-            ));
-            lines.push(self.theme.keycap_footer(
-                &[
-                    ("y", self.s("削除を実行", "confirm remove")),
-                    (
-                        self.s("その他キー", "any key"),
-                        self.s("キャンセル", "cancel"),
-                    ),
-                ],
-                inner.width as usize,
-            ));
-        } else {
-            lines.push(self.theme.keycap_footer(
-                &[
-                    ("r", self.s("差し替え", "replace")),
-                    ("d", self.s("削除", "remove")),
-                    ("o", self.s("コンソールで管理", "manage in console")),
-                    ("Esc", self.s("閉じる", "close")),
-                ],
-                inner.width as usize,
-            ));
-        }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 
@@ -2668,11 +2125,7 @@ impl App {
             return;
         };
         match wiz {
-            IssueWizard::LoadingProjects {
-                started,
-                error,
-                empty,
-            } => {
+            IssueWizard::LoadingProjects { started, error } => {
                 let inner = theme.open_modal(
                     f,
                     area,
@@ -2681,26 +2134,9 @@ impl App {
                     s(" API キーを発行 ", " Issue API Key "),
                     area.width < 64,
                 );
-                let lines = if *empty {
+                let lines = if let Some(err) = error {
                     vec![
-                        Line::styled(
-                            s(
-                                "プロジェクトが見つかりません。",
-                                "No projects found in this organization.",
-                            ),
-                            theme.status_warn,
-                        ),
-                        Line::styled(
-                            s(
-                                "o でコンソールを開いてプロジェクトを作成してください。",
-                                "Press o to open the console and create a project.",
-                            ),
-                            theme.text_muted,
-                        ),
-                    ]
-                } else if let Some(err) = error {
-                    vec![
-                        Line::styled(format!("✗ {err}"), theme.status_error),
+                        Line::styled(err.clone(), theme.status_error),
                         Line::styled(
                             s("r で再試行 / Esc で戻る", "r to retry / Esc to go back"),
                             theme.text_muted,
@@ -2777,13 +2213,11 @@ impl App {
                 project_idx,
                 alias,
                 expiry_idx,
-                custom_days,
                 focus,
                 error,
+                confirming: false,
             } => {
-                let is_custom = *expiry_idx == EXPIRY_CUSTOM_IDX;
-                let has_err = error.is_some();
-                let modal_h = 13 + u16::from(is_custom) + u16::from(has_err);
+                let modal_h = 12 + u16::from(error.is_some());
                 let inner = theme.open_modal(
                     f,
                     area,
@@ -2799,25 +2233,14 @@ impl App {
                     .get(*project_idx)
                     .map(|p| p.display_name.as_str())
                     .unwrap_or("");
-                let compact_form = inner.height < 9 + u16::from(is_custom);
+                let compact_form = inner.height < 8 + u16::from(error.is_some());
                 let proj_h = if compact_form { 1 } else { 2 };
                 let alias_h = if compact_form { 1 } else { 3 };
-                let [
-                    proj_a,
-                    lbl_a,
-                    alias_a,
-                    exp_lbl_a,
-                    chips_a,
-                    custom_a,
-                    prev_a,
-                    err_a,
-                ] = Layout::vertical([
+                let [proj_a, lbl_a, alias_a, exp_lbl_a, chips_a, err_a] = Layout::vertical([
                     Constraint::Length(proj_h),
                     Constraint::Length(1),
                     Constraint::Length(alias_h),
                     Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Length(u16::from(is_custom)),
                     Constraint::Length(1),
                     Constraint::Min(0),
                 ])
@@ -2844,26 +2267,14 @@ impl App {
                     )),
                     lbl_a,
                 );
-                let ainner = if compact_form {
-                    f.render_widget(
-                        Paragraph::new(Line::styled(alias.as_str(), theme.surface)),
-                        alias_a,
-                    );
-                    alias_a
-                } else {
-                    let ablock = theme.input_block(*focus == IssueFormFocus::Alias);
-                    let inn = ablock.inner(alias_a);
-                    f.render_widget(
-                        Paragraph::new(Line::styled(alias.as_str(), theme.text_primary))
-                            .block(ablock),
-                        alias_a,
-                    );
-                    inn
-                };
-                if *focus == IssueFormFocus::Alias && ainner.width > 0 && ainner.height > 0 {
-                    let cx = ainner.x + (alias.width() as u16).min(ainner.width.saturating_sub(1));
-                    f.set_cursor_position((cx, ainner.y));
-                }
+                Self::render_input(
+                    &theme,
+                    f,
+                    alias_a,
+                    alias,
+                    "",
+                    *focus == IssueFormFocus::Alias,
+                );
 
                 f.render_widget(
                     Paragraph::new(Line::styled(
@@ -2885,7 +2296,6 @@ impl App {
                             format!("{d}d")
                         }
                     })
-                    .chain(std::iter::once(s("カスタム", "Custom").to_string()))
                     .collect();
                 let chip_line = if (chips_a.width as usize) < 48 {
                     let cur = &chip_labels[*expiry_idx];
@@ -2916,62 +2326,6 @@ impl App {
                 };
                 f.render_widget(Paragraph::new(chip_line), chips_a);
 
-                if is_custom {
-                    let prefix = s("日数 (1〜3650): ", "Days (1-3650): ");
-                    let box_st = if *focus == IssueFormFocus::CustomDays {
-                        theme.border_focus.add_modifier(Modifier::BOLD)
-                    } else {
-                        theme.text_primary
-                    };
-                    let shown = if custom_days.is_empty() {
-                        "____"
-                    } else {
-                        custom_days.as_str()
-                    };
-                    f.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(prefix, theme.text_muted),
-                            Span::styled(format!("[ {shown} ]"), box_st),
-                        ])),
-                        custom_a,
-                    );
-                    if *focus == IssueFormFocus::CustomDays && custom_a.width > 0 {
-                        let cx = custom_a.x
-                            + (prefix.width() + 2 + custom_days.width())
-                                .min(custom_a.width.saturating_sub(1) as usize)
-                                as u16;
-                        f.set_cursor_position((cx, custom_a.y));
-                    }
-                }
-
-                let preview_days = if is_custom {
-                    custom_days
-                        .trim()
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|d| (1..=3650).contains(d))
-                } else {
-                    Some(EXPIRY_PRESETS[*expiry_idx])
-                };
-                let preview = match (preview_days, ja) {
-                    (Some(d), true) => format!(
-                        "期限予定: {} · 予算上限等は発行後コンソールで可",
-                        mgmt::jst_date_plus_days(store::now_unix(), d)
-                    ),
-                    (Some(d), false) => format!(
-                        "Expires: {} · Set budgets in console afterward",
-                        mgmt::jst_date_plus_days(store::now_unix(), d)
-                    ),
-                    (None, true) => "1〜3650 日を入力してください".into(),
-                    (None, false) => "Enter 1-3650 days".into(),
-                };
-                f.render_widget(
-                    Paragraph::new(Line::styled(
-                        truncate_width(&preview, prev_a.width as usize),
-                        theme.text_muted,
-                    )),
-                    prev_a,
-                );
                 if let Some(err) = error {
                     f.render_widget(
                         Paragraph::new(Line::styled(format!("✗ {err}"), theme.status_error)),
@@ -2979,13 +2333,15 @@ impl App {
                     );
                 }
             }
-            IssueWizard::Confirm {
+            IssueWizard::Form {
                 projects,
                 project_idx,
                 alias,
-                expires_in_days,
+                expiry_idx,
+                confirming: true,
                 ..
             } => {
+                let expires_in_days = EXPIRY_PRESETS[*expiry_idx];
                 let inner = theme.open_modal(
                     f,
                     area,
@@ -3001,7 +2357,7 @@ impl App {
                     .get(*project_idx)
                     .map(|p| p.display_name.as_str())
                     .unwrap_or("");
-                let exp_date = mgmt::jst_date_plus_days(store::now_unix(), *expires_in_days);
+                let exp_date = mgmt::jst_date_plus_days(store::now_unix(), expires_in_days);
                 let exp_val = if ja {
                     format!("{expires_in_days}日 ({exp_date} まで)")
                 } else {
@@ -3018,165 +2374,105 @@ impl App {
                         theme.text_primary,
                     ),
                     Line::from(""),
-                    Self::kv_line(&theme, s("組織", "Org"), 14, &org, bold, iw),
-                    Self::kv_line(
-                        &theme,
-                        s("プロジェクト", "Project"),
-                        14,
-                        proj_name,
-                        bold,
-                        iw,
-                    ),
-                    Self::kv_line(&theme, s("キー名", "Key name"), 14, alias, bold, iw),
-                    Self::kv_line(&theme, s("有効期限", "Expires"), 14, &exp_val, bold, iw),
+                    theme.kv_line(s("組織", "Org"), 14, &org, bold, iw),
+                    theme.kv_line(s("プロジェクト", "Project"), 14, proj_name, bold, iw),
+                    theme.kv_line(s("キー名", "Key name"), 14, alias, bold, iw),
+                    theme.kv_line(s("有効期限", "Expires"), 14, &exp_val, bold, iw),
                 ];
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
             }
             IssueWizard::Provisioning {
+                req,
                 project_name,
-                alias,
-                stage,
+                issued,
+                failure,
                 started,
-                ..
             } => {
-                let spin = SPINNER[tick % SPINNER.len()];
-                let secs = started.elapsed().as_secs();
-                let step1_ok = || {
-                    Line::styled(
-                        format!("✓ 1. {}", s("API キーを発行しました", "Created API key")),
-                        theme.status_ok,
-                    )
+                let (title, message, hint) = match failure {
+                    None => (
+                        s(" API キーを発行中 ", " Issuing API Key "),
+                        format!(
+                            "{} {} ({}s)",
+                            SPINNER[tick % SPINNER.len()],
+                            if req.recovery {
+                                s(
+                                    "同じ操作 ID で発行結果を再確認中…",
+                                    "Recovering key issuance…",
+                                )
+                            } else {
+                                s(
+                                    "キーの発行 → 有効化 → 保存",
+                                    "Creating → activating → saving key",
+                                )
+                            },
+                            started.elapsed().as_secs()
+                        ),
+                        "",
+                    ),
+                    Some(err) => {
+                        let (title, hint) = match err.retry {
+                            Some(IssueRetry::Recover) => (
+                                s(
+                                    " 発行結果を確認できませんでした ",
+                                    " Could Not Confirm Key Issuance ",
+                                ),
+                                s(
+                                    "r で同じ操作 ID を使って再確認します。",
+                                    "Press r to recover using the same operation ID.",
+                                ),
+                            ),
+                            Some(IssueRetry::Confirm) => (
+                                s(" キーを有効化できませんでした ", " Could Not Activate Key "),
+                                s(
+                                    "発行から60分以内に r で有効化を再試行できます。",
+                                    "Press r to retry activation within 60 minutes of issuance.",
+                                ),
+                            ),
+                            Some(IssueRetry::Save) => (
+                                s(
+                                    " 有効化済みのキーを保存できませんでした ",
+                                    " Could Not Save Activated Key ",
+                                ),
+                                s(
+                                    "保存先を確認して r で再保存。Esc で未保存のキーを破棄します。",
+                                    "Check key storage, then press r to retry. Esc discards the unsaved key.",
+                                ),
+                            ),
+                            None => (
+                                s(
+                                    " API キーの発行を完了できませんでした ",
+                                    " Key Issuance Failed ",
+                                ),
+                                "",
+                            ),
+                        };
+                        (title, err.message.clone(), hint)
+                    }
                 };
-                let step3_pending = || {
+                let inner =
+                    theme.open_modal(f, area, 72, 12, title, area.width < 74 || area.height <= 16);
+                let alias = issued
+                    .as_ref()
+                    .map_or(req.key_alias.as_str(), |key| &key.key_alias);
+                let target = format!("{}{alias} ({project_name})", s("対象: ", "Target: "));
+                let mut lines = vec![
                     Line::styled(
-                        format!("· 3. {}", s("鍵保存先へ安全に保存", "Save to key storage")),
+                        truncate_width(&target, inner.width as usize),
                         theme.text_muted,
-                    )
-                };
-                let (title, lines) = match stage {
-                    ProvisionStage::Creating { recovery } => (
-                        s(" API キーを発行中 ", " Issuing API Key "),
-                        vec![
-                            Line::styled(
-                                format!(
-                                    "{spin} 1. {} ({secs}s)",
-                                    if *recovery {
-                                        s(
-                                            "同じ操作 ID で発行結果を再確認中…",
-                                            "Recovering key issuance…",
-                                        )
-                                    } else {
-                                        s("API キーを発行しています…", "Creating API key…")
-                                    }
-                                ),
-                                theme.accent_brand,
-                            ),
-                            Line::styled(
-                                format!("· 2. {}", s("キーを有効化", "Activate key")),
-                                theme.text_muted,
-                            ),
-                            step3_pending(),
-                        ],
                     ),
-                    ProvisionStage::CreateTimedOut { error } => (
-                        s(
-                            " 発行結果を確認できませんでした ",
-                            " Could Not Confirm Key Issuance ",
-                        ),
-                        vec![
-                            Line::styled(format!("✗ {error}"), theme.status_error),
-                            Line::styled(
-                                s(
-                                    "サーバー側で作成済みの可能性があるため、同じ操作 ID で安全に再確認 (重複発行しません) できます。",
-                                    "Retry safely with the same operation ID (no duplicate key will be created).",
-                                ),
-                                theme.text_primary,
-                            ),
-                            Line::from(""),
-                            Line::styled(
-                                format!("{}{alias} ({project_name})", s("対象: ", "Target: ")),
-                                theme.text_muted,
-                            ),
-                        ],
+                    Line::styled(
+                        message,
+                        if failure.is_some() {
+                            theme.status_error
+                        } else {
+                            theme.accent_brand
+                        },
                     ),
-                    ProvisionStage::CreateFailed { error } => (
-                        s(" API キーを発行できませんでした ", " Key Issuance Failed "),
-                        vec![
-                            Line::styled(format!("✗ {error}"), theme.status_error),
-                            Line::styled(
-                                s("Esc で一覧へ戻ります。", "Press Esc to return."),
-                                theme.text_muted,
-                            ),
-                        ],
-                    ),
-                    ProvisionStage::Confirming { .. } => (
-                        s(" API キーを発行中 ", " Issuing API Key "),
-                        vec![
-                            step1_ok(),
-                            Line::styled(
-                                format!(
-                                    "{spin} 2. {} ({secs}s)",
-                                    s("キーを有効化しています…", "Activating key…")
-                                ),
-                                theme.accent_brand,
-                            ),
-                            step3_pending(),
-                        ],
-                    ),
-                    ProvisionStage::ConfirmFailed {
-                        error, retryable, ..
-                    } => (
-                        s(
-                            " キーの有効化を完了できませんでした ",
-                            " Could Not Activate Key ",
-                        ),
-                        vec![
-                            step1_ok(),
-                            Line::styled(
-                                format!(
-                                    "✗ 2. {}: {error}",
-                                    s("有効化 (confirm) に失敗", "Activation (confirm) failed")
-                                ),
-                                theme.status_error,
-                            ),
-                            Line::styled(
-                                if *retryable {
-                                    s(
-                                        "     (60分以内であれば r で有効化を再試行できます)",
-                                        "     (Press r to retry confirm within 60 minutes)",
-                                    )
-                                } else {
-                                    s(
-                                        "     有効化期限が切れたか無効な操作です。最初から発行し直してください。",
-                                        "     Confirmation expired or invalid. Please issue a new key.",
-                                    )
-                                },
-                                theme.text_muted,
-                            ),
-                            step3_pending(),
-                        ],
-                    ),
-                    ProvisionStage::SavingFailed { error, .. } => (
-                        s(" 鍵保存先へ保存できませんでした ", " Could Not Save Key "),
-                        vec![
-                            step1_ok(),
-                            Line::styled(
-                                format!("✓ 2. {}", s("キーを有効化しました", "Activated key")),
-                                theme.status_ok,
-                            ),
-                            Line::styled(format!("✗ 3. {error}"), theme.status_error),
-                            Line::styled(
-                                s(
-                                    "     ロック解除後に r で再保存できます (security unlock-keychain)",
-                                    "     Unlock storage then press r to retry saving",
-                                ),
-                                theme.text_muted,
-                            ),
-                        ],
-                    ),
-                };
-                let inner = theme.open_modal(f, area, 64, 10, title, area.width < 66);
-                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                ];
+                if !hint.is_empty() {
+                    lines.push(Line::styled(hint, theme.text_muted));
+                }
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
             }
         }
     }
@@ -3231,6 +2527,14 @@ impl App {
         };
         if (inner.height as usize) < lines.len() {
             lines.retain(|l| l.width() > 0);
+        }
+        if (inner.height as usize) < lines.len() {
+            lines.retain(|l| l.width() > 0 && l.style != self.theme.accent_brand);
+        }
+        // Allow room for the console URL below the modal. Prioritize the shortcut reference.
+        let extra = lines.len().saturating_sub(inner.height as usize).min(3);
+        if extra > 0 {
+            lines.drain(1..1 + extra);
         }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
@@ -3294,15 +2598,12 @@ enum BgMsg {
         token: SecretString,
         res: std::result::Result<AccountInfo, GatewayError>,
     },
-    MgmtSnapshot(std::result::Result<MgmtCache, GatewayError>),
-    ProjectsLoaded(std::result::Result<Vec<MgmtProject>, GatewayError>),
-    IssueCreated {
+    MgmtSnapshot(u64, std::result::Result<MgmtCache, GatewayError>),
+    ProjectsLoaded(Instant, std::result::Result<Vec<MgmtProject>, GatewayError>),
+    IssueProvisioned {
         operation_id: String,
-        res: std::result::Result<IssuedKey, GatewayError>,
-    },
-    IssueConfirmed {
-        operation_id: String,
-        res: std::result::Result<(), GatewayError>,
+        issued: Option<IssuedKey>,
+        failure: Option<IssueFailure>,
     },
     LaunchProgress(u64, String),
     LaunchReady(u64),
@@ -3319,92 +2620,128 @@ where
     });
 }
 
-fn spawn_mgmt_snapshot(
-    dir: &Path,
-    account_id: String,
-    prev: Option<MgmtCache>,
-    tx: mpsc::Sender<BgMsg>,
-) {
-    spawn_mgmt(dir, tx, move |base, tok| {
-        BgMsg::MgmtSnapshot(tok.and_then(|t| {
-            mgmt::fetch_snapshot(base, &t, &account_id, prev.as_ref(), store::now_unix())
-        }))
+fn refresh_mgmt(app: &mut App, dir: &Path, tx: &mpsc::Sender<BgMsg>) {
+    let Some(meta) = &app.state.mgmt else {
+        return;
+    };
+    let account_id = meta.account_id.clone();
+    let prev = app.mgmt_cache.clone();
+    app.mgmt_loading = true;
+    app.mgmt_gen += 1;
+    let generation = app.mgmt_gen;
+    spawn_mgmt(dir, tx.clone(), move |base, tok| {
+        BgMsg::MgmtSnapshot(
+            generation,
+            tok.and_then(|t| {
+                mgmt::fetch_snapshot(base, &t, &account_id, prev.as_ref(), store::now_unix())
+            }),
+        )
     });
 }
 
 fn finish_issue_save(app: &mut App, dir: &Path, tx: &mpsc::Sender<BgMsg>) {
     let Mode::IssueKey(IssueWizard::Provisioning {
-        project_id,
-        alias,
-        stage,
+        req,
+        issued: Some(key),
+        failure,
         ..
     }) = &mut app.mode
     else {
         return;
     };
-    let res = match stage {
-        ProvisionStage::Confirming {
-            remote_key_id,
-            secret,
-        }
-        | ProvisionStage::SavingFailed {
-            remote_key_id,
-            secret,
-            ..
-        } => app.state.add_with_meta(
-            dir,
-            alias,
-            secret,
-            Some(remote_key_id.clone()),
-            Some(project_id.clone()),
-        ),
-        _ => return,
-    };
-    let label = alias.clone();
-    match res {
+    let label = &key.key_alias;
+    match app.state.add_with_meta(
+        dir,
+        label,
+        &key.secret,
+        Some(key.key_id.clone()),
+        Some(req.project_id.clone()),
+    ) {
         Ok(id) => {
-            app.table
-                .select(app.state.keys.iter().position(|k| k.id == id));
-            app.infos.insert(id.clone(), None);
-            app.mode = Mode::Picker;
             let toast = if app.ja {
                 format!("✓ 「{label}」を発行して登録しました (Enter で起動)")
             } else {
                 format!("✓ Issued & saved \"{label}\" (Enter to launch)")
             };
+            app.table
+                .select(app.state.keys.iter().position(|k| k.id == id));
+            app.infos.insert(id.clone(), None);
+            app.mode = Mode::Picker;
             app.set_toast(toast, false, false);
             spawn_key_fetches(dir, vec![id], tx.clone());
-            if let Some(m) = &app.state.mgmt {
-                app.mgmt_loading = true;
-                spawn_mgmt_snapshot(
-                    dir,
-                    m.account_id.clone(),
-                    app.mgmt_cache.clone(),
-                    tx.clone(),
-                );
-            }
+            refresh_mgmt(app, dir, tx);
         }
         Err(e) => {
-            if let Mode::IssueKey(IssueWizard::Provisioning { stage, .. }) = &mut app.mode {
-                let err_s = e.to_string();
-                match stage {
-                    ProvisionStage::SavingFailed { error, .. } => *error = err_s,
-                    ProvisionStage::Confirming {
-                        remote_key_id,
-                        secret,
-                    } => {
-                        let rkid = std::mem::take(remote_key_id);
-                        let sec = std::mem::take(secret);
-                        *stage = ProvisionStage::SavingFailed {
-                            remote_key_id: rkid,
-                            secret: sec,
-                            error: err_s,
-                        };
-                    }
-                    _ => {}
-                }
-            }
+            *failure = Some(IssueFailure {
+                message: e.to_string(),
+                retry: Some(IssueRetry::Save),
+            })
         }
+    }
+}
+
+fn provision_key(
+    base: &str,
+    token: std::result::Result<SecretString, GatewayError>,
+    account_id: &str,
+    req: CreateKeyReq,
+    mut issued: Option<IssuedKey>,
+    ja: bool,
+) -> BgMsg {
+    let failure = (|| {
+        let token = token.map_err(|e| (e, None))?;
+        if issued.is_none() {
+            issued = Some(
+                mgmt::create_api_key(base, &token, account_id, &req).map_err(|e| {
+                    let retry = matches!(
+                        e,
+                        GatewayError::Network(_) | GatewayError::Http(0 | 500..=599)
+                    )
+                    .then_some(IssueRetry::Recover);
+                    (e, retry)
+                })?,
+            );
+        }
+        mgmt::confirm_api_key(
+            base,
+            &token,
+            account_id,
+            &req.project_id,
+            &req.operation_id,
+            &req.attempt_id,
+        )
+        .map_err(|e| {
+            let retry = matches!(
+                e,
+                GatewayError::Network(_)
+                    | GatewayError::RateLimited(_)
+                    | GatewayError::Http(0 | 500..=599)
+            )
+            .then_some(IssueRetry::Confirm);
+            (e, retry)
+        })
+    })()
+    .err()
+    .map(|(error, retry)| {
+        let message = if issued.is_some() && matches!(error, GatewayError::Http(404 | 409 | 410)) {
+            if ja {
+                "有効化期限切れ、または無効な操作です。最初から発行し直してください。"
+            } else {
+                "Activation expired or is invalid. Start a new issuance."
+            }
+            .into()
+        } else {
+            mgmt::mgmt_error_message(&error, ja)
+        };
+        if retry.is_none() {
+            issued = None;
+        }
+        IssueFailure { message, retry }
+    });
+    BgMsg::IssueProvisioned {
+        operation_id: req.operation_id,
+        issued,
+        failure,
     }
 }
 
@@ -3499,15 +2836,7 @@ pub fn run(dir: &Path) -> Result<bool> {
         .and_then(|m| store::load_mgmt_cache(dir).filter(|c| c.account_id == m.account_id));
     let mut app = App::new(ja, theme, state);
     app.mgmt_cache = cached_mgmt;
-    if let Some(m) = &app.state.mgmt {
-        app.mgmt_loading = true;
-        spawn_mgmt_snapshot(
-            dir,
-            m.account_id.clone(),
-            app.mgmt_cache.clone(),
-            tx.clone(),
-        );
-    }
+    refresh_mgmt(&mut app, dir, &tx);
 
     ratatui::run(|term| -> Result<bool> {
         let _paste = PasteGuard::enable()?;
@@ -3538,6 +2867,9 @@ pub fn run(dir: &Path) -> Result<bool> {
                         secret,
                         res,
                     } => {
+                        if !app.check_pending(check_id) {
+                            continue;
+                        }
                         let out = match res {
                             Ok(info) => app
                                 .state
@@ -3553,32 +2885,47 @@ pub fn run(dir: &Path) -> Result<bool> {
                         token,
                         res,
                     } => {
-                        let out = match res {
-                            Ok(acct) => match store::set_mgmt_token(dir, &token) {
-                                Ok(()) => {
-                                    app.state.mgmt = Some(MgmtMeta {
-                                        account_id: acct.account_id.clone(),
-                                        display_name: acct.display_name.clone(),
-                                    });
-                                    match app.state.save(dir) {
-                                        Ok(()) => Ok(acct),
-                                        Err(e) => Err(e.to_string()),
-                                    }
-                                }
-                                Err(e) => Err(e.to_string()),
-                            },
-                            Err(e) => Err(mgmt::mgmt_error_message(&e, ja)),
-                        };
-                        let ok_account = out.as_ref().ok().map(|a| a.account_id.clone());
+                        if !app.check_pending(check_id) {
+                            continue;
+                        }
+                        let out =
+                            res.map_err(|e| mgmt::mgmt_error_message(&e, ja))
+                                .and_then(|acct| {
+                                    app.state
+                                        .save_mgmt_token(
+                                            dir,
+                                            &token,
+                                            MgmtMeta {
+                                                account_id: acct.account_id.clone(),
+                                                display_name: acct.display_name.clone(),
+                                            },
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                    Ok(acct)
+                                });
+                        let saved = out.is_ok();
                         app.on_mgmt_checked(check_id, out);
-                        if let Some(acc_id) = ok_account {
-                            spawn_mgmt_snapshot(dir, acc_id, None, tx.clone());
+                        if saved {
+                            app.mgmt_cache = None;
+                            let _ = store::remove_mgmt_cache(dir);
+                            refresh_mgmt(&mut app, dir, &tx);
                         }
                     }
-                    BgMsg::MgmtSnapshot(res) => {
+                    BgMsg::MgmtSnapshot(generation, res) => {
+                        if generation != app.mgmt_gen || app.state.mgmt.is_none() {
+                            continue;
+                        }
                         app.mgmt_loading = false;
                         match res {
                             Ok(cache) => {
+                                if app
+                                    .state
+                                    .mgmt
+                                    .as_ref()
+                                    .is_none_or(|m| m.account_id != cache.account_id)
+                                {
+                                    continue;
+                                }
                                 if let Some(m) = &mut app.state.mgmt
                                     && m.account_id == cache.account_id
                                     && m.display_name != cache.display_name
@@ -3598,7 +2945,6 @@ pub fn run(dir: &Path) -> Result<bool> {
                                     cache.account_id = m.account_id.clone();
                                     cache.display_name = m.display_name.clone();
                                     cache.auth_error = Some(code);
-                                    cache.updated_at = store::now_unix();
                                     let _ = store::save_mgmt_cache(dir, &cache);
                                     app.mgmt_cache = Some(cache);
                                 }
@@ -3606,109 +2952,29 @@ pub fn run(dir: &Path) -> Result<bool> {
                             }
                         }
                     }
-                    BgMsg::ProjectsLoaded(res) => {
-                        app.on_projects_loaded(res);
+                    BgMsg::ProjectsLoaded(started, res) => {
+                        if matches!(app.mode, Mode::IssueKey(IssueWizard::LoadingProjects { started: current, .. }) if current == started)
+                        {
+                            app.on_projects_loaded(res);
+                        }
                     }
-                    BgMsg::IssueCreated { operation_id, res } => {
-                        let mut confirm_req = None;
+                    BgMsg::IssueProvisioned {
+                        operation_id,
+                        issued,
+                        failure,
+                    } => {
                         if let Mode::IssueKey(IssueWizard::Provisioning {
-                            project_id,
-                            alias,
-                            operation_id: cur_op,
-                            attempt_id,
-                            stage,
-                            started,
+                            req,
+                            issued: key,
+                            failure: error,
                             ..
                         }) = &mut app.mode
-                            && cur_op == &operation_id
+                            && req.operation_id == operation_id
                         {
-                            match res {
-                                Ok(issued) => {
-                                    *alias = issued.key_alias;
-                                    confirm_req = Some((
-                                        project_id.clone(),
-                                        cur_op.clone(),
-                                        attempt_id.clone(),
-                                    ));
-                                    *stage = ProvisionStage::Confirming {
-                                        remote_key_id: issued.key_id,
-                                        secret: issued.secret,
-                                    };
-                                    *started = Instant::now();
-                                }
-                                Err(e @ GatewayError::Network(_)) => {
-                                    *stage = ProvisionStage::CreateTimedOut {
-                                        error: mgmt::mgmt_error_message(&e, ja),
-                                    };
-                                }
-                                Err(e) => {
-                                    if e.is_auth() {
-                                        app.mgmt_error = Some(e.clone());
-                                    }
-                                    *stage = ProvisionStage::CreateFailed {
-                                        error: mgmt::mgmt_error_message(&e, ja),
-                                    };
-                                }
-                            }
-                        }
-                        if let Some((pj, op, att)) = confirm_req
-                            && let Some(m) = &app.state.mgmt
-                        {
-                            let acc = m.account_id.clone();
-                            spawn_mgmt(dir, tx.clone(), move |base, tok| {
-                                let res = tok.and_then(|t| {
-                                    mgmt::confirm_api_key(base, &t, &acc, &pj, &op, &att)
-                                });
-                                BgMsg::IssueConfirmed {
-                                    operation_id: op,
-                                    res,
-                                }
-                            });
-                        }
-                    }
-                    BgMsg::IssueConfirmed { operation_id, res } => {
-                        let matches_op = matches!(
-                            &app.mode,
-                            Mode::IssueKey(IssueWizard::Provisioning {
-                                operation_id: cur_op,
-                                stage: ProvisionStage::Confirming { .. },
-                                ..
-                            }) if cur_op == &operation_id
-                        );
-                        if !matches_op {
-                            continue;
-                        }
-                        match res {
-                            Ok(()) => finish_issue_save(&mut app, dir, &tx),
-                            Err(e) => {
-                                let retryable = matches!(
-                                    e,
-                                    GatewayError::Network(_)
-                                        | GatewayError::RateLimited(_)
-                                        | GatewayError::Http(500..=599)
-                                );
-                                if let Mode::IssueKey(IssueWizard::Provisioning { stage, .. }) =
-                                    &mut app.mode
-                                {
-                                    let prev = std::mem::replace(
-                                        stage,
-                                        ProvisionStage::CreateFailed {
-                                            error: String::new(),
-                                        },
-                                    );
-                                    if let ProvisionStage::Confirming {
-                                        remote_key_id,
-                                        secret,
-                                    } = prev
-                                    {
-                                        *stage = ProvisionStage::ConfirmFailed {
-                                            remote_key_id,
-                                            secret,
-                                            error: mgmt::mgmt_error_message(&e, ja),
-                                            retryable,
-                                        };
-                                    }
-                                }
+                            *key = issued;
+                            *error = failure;
+                            if error.is_none() {
+                                finish_issue_save(&mut app, dir, &tx);
                             }
                         }
                     }
@@ -3756,7 +3022,7 @@ pub fn run(dir: &Path) -> Result<bool> {
                 }
                 Event::Paste(s) => {
                     dirty = true;
-                    app.on_paste(&s);
+                    app.on_paste(&SecretString::new(s));
                     Action::None
                 }
                 _ => Action::None,
@@ -3769,37 +3035,14 @@ pub fn run(dir: &Path) -> Result<bool> {
                     dirty = true;
                 }
                 Action::OpenConsole { tokens_page } => {
-                    let url = browser::console_url(
-                        app.state.mgmt.as_ref().map(|m| m.account_id.as_str()),
-                        tokens_page,
-                    );
-                    match browser::open_in_browser(&url) {
-                        Ok(()) => app.set_toast(
-                            app.s(
-                                "✓ コンソールをブラウザーで開きました",
-                                "✓ Opened console in browser",
-                            )
-                            .into(),
-                            false,
-                            false,
-                        ),
-                        Err(_) => {
-                            let prefix = app.s("開けませんでした", "Could not open browser");
-                            app.set_toast(format!("{prefix}: {url}"), true, true);
-                        }
-                    }
+                    let account = app.state.mgmt.as_ref().map(|m| m.account_id.as_str());
+                    let (msg, failed) = browser::open_console_toast(account, tokens_page, ja);
+                    app.set_toast(msg, failed, failed);
                 }
                 Action::RefreshAll => {
                     let ids: Vec<String> = app.state.keys.iter().map(|k| k.id.clone()).collect();
                     spawn_key_fetches(dir, ids, tx.clone());
-                    if let Some(m) = &app.state.mgmt {
-                        spawn_mgmt_snapshot(
-                            dir,
-                            m.account_id.clone(),
-                            app.mgmt_cache.clone(),
-                            tx.clone(),
-                        );
-                    }
+                    refresh_mgmt(&mut app, dir, &tx);
                 }
                 Action::StartCheck { check_id, secret } => {
                     let tx = tx.clone();
@@ -3829,13 +3072,21 @@ pub fn run(dir: &Path) -> Result<bool> {
                     });
                 }
                 Action::DeleteMgmtToken => {
-                    let _ = store::delete_mgmt_token(dir);
-                    store::remove_mgmt_cache(dir);
-                    app.state.mgmt = None;
-                    app.state.save(dir)?;
+                    app.mgmt_gen += 1;
+                    app.mgmt_loading = false;
+                    if let Err(e) = app.state.delete_mgmt_token(dir) {
+                        app.set_toast(
+                            format!(
+                                "{} {e}",
+                                app.s("削除できませんでした。", "Could not remove token.")
+                            ),
+                            true,
+                            false,
+                        );
+                        continue;
+                    }
                     app.mgmt_cache = None;
                     app.mgmt_error = None;
-                    app.mgmt_loading = false;
                     app.mode = Mode::Picker;
                     app.set_toast(
                         app.s(
@@ -3848,46 +3099,23 @@ pub fn run(dir: &Path) -> Result<bool> {
                     );
                 }
                 Action::LoadProjects => {
-                    if let Some(m) = &app.state.mgmt {
+                    if let Mode::IssueKey(IssueWizard::LoadingProjects { started, .. }) = app.mode
+                        && let Some(m) = &app.state.mgmt
+                    {
                         let acc = m.account_id.clone();
                         spawn_mgmt(dir, tx.clone(), move |base, tok| {
                             BgMsg::ProjectsLoaded(
+                                started,
                                 tok.and_then(|t| mgmt::list_projects(base, &t, &acc)),
                             )
                         });
                     }
                 }
-                Action::StartIssueCreate(req) => {
+                Action::Provision(req, issued) => {
                     if let Some(m) = &app.state.mgmt {
                         let acc = m.account_id.clone();
                         spawn_mgmt(dir, tx.clone(), move |base, tok| {
-                            let res = tok.and_then(|t| mgmt::create_api_key(base, &t, &acc, &req));
-                            BgMsg::IssueCreated {
-                                operation_id: req.operation_id,
-                                res,
-                            }
-                        });
-                    }
-                }
-                Action::RetryIssueConfirm {
-                    project_id,
-                    operation_id,
-                    attempt_id,
-                } => {
-                    if let Some(m) = &app.state.mgmt {
-                        let acc = m.account_id.clone();
-                        spawn_mgmt(dir, tx.clone(), move |base, tok| {
-                            let res = tok.and_then(|t| {
-                                mgmt::confirm_api_key(
-                                    base,
-                                    &t,
-                                    &acc,
-                                    &project_id,
-                                    &operation_id,
-                                    &attempt_id,
-                                )
-                            });
-                            BgMsg::IssueConfirmed { operation_id, res }
+                            provision_key(base, tok, &acc, req, issued, ja)
                         });
                     }
                 }
@@ -4154,19 +3382,16 @@ pub mod tests {
         with_tok.mgmt_cache = Some(MgmtCache {
             account_id: "00000000-0000-4000-8000-000000000001".into(),
             display_name: "Example Org".into(),
-            org_cost: store::CostTotals {
+            org_cost: Some(store::CostTotals {
                 today_jpy: 0.0,
                 month_jpy: 1240.0,
-            },
+            }),
             ..MgmtCache::default()
         });
         let conn_ja = render_at(&mut with_tok, 80, 24);
-        assert!(
-            conn_ja.contains("組織「Example Org」に接続済み"),
-            "{conn_ja}"
-        );
+        assert!(conn_ja.contains("組織: Example Org"), "{conn_ja}");
         assert!(conn_ja.contains("今月 ¥1,240 (組織計)"), "{conn_ja}");
-        assert!(conn_ja.contains("発行・追加"), "{conn_ja}");
+        assert!(conn_ja.contains("API キーを発行"), "{conn_ja}");
 
         // Key list with blocked, reset date, and project cost on 80x24 / 140x36 / 60x18 (JA & EN).
         let pj = "00000000-0000-4000-8000-000000000011";
@@ -4268,10 +3493,10 @@ pub mod tests {
                     ..MgmtKeyMeta::default()
                 },
             ],
-            org_cost: store::CostTotals {
+            org_cost: Some(store::CostTotals {
                 today_jpy: 120.0,
                 month_jpy: 3450.0,
-            },
+            }),
             project_costs: pj_costs,
             ..MgmtCache::default()
         });
@@ -4295,7 +3520,7 @@ pub mod tests {
 
         // Narrow 60x18 fits compact org line.
         let out60 = render_at(&mut app, 60, 18);
-        assert!(out60.contains("今日¥120 / 今月¥3,450"), "{out60}");
+        assert!(out60.contains("今日 ¥120 · 今月 ¥3,450"), "{out60}");
 
         // Selecting blocked key and pressing Enter triggers launch risk confirmation.
         app.on_key(key(KeyCode::Down));
@@ -4311,7 +3536,7 @@ pub mod tests {
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
         let warn_ex = render_at(&mut app, 140, 36);
-        assert!(warn_ex.contains("次回リセット 2027-01-01"), "{warn_ex}");
+        assert!(warn_ex.contains("次回 2027-01-01"), "{warn_ex}");
         app.on_key(key(KeyCode::Esc));
 
         // 401 management token error switches only org bar while key list remains functional.
@@ -4350,6 +3575,16 @@ pub mod tests {
         app.on_key(ctrl('u'));
         app.on_paste("mgmt_00000000-0000-4000-8000-000000000001_g1_dummysecret1234");
         let Action::StartMgmtCheck {
+            check_id: cancelled,
+            ..
+        } = app.on_key(key(KeyCode::Enter))
+        else {
+            panic!("expected StartMgmtCheck");
+        };
+        assert!(app.check_pending(cancelled));
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.check_pending(cancelled));
+        let Action::StartMgmtCheck {
             check_id,
             account_id,
             ..
@@ -4357,7 +3592,13 @@ pub mod tests {
         else {
             panic!("expected StartMgmtCheck");
         };
+        assert!(app.check_pending(check_id));
+        assert!(!app.check_pending(cancelled));
         assert_eq!(account_id, "00000000-0000-4000-8000-000000000001");
+        app.state.mgmt = Some(MgmtMeta {
+            account_id: account_id.clone(),
+            display_name: "Example Org".into(),
+        });
         app.on_mgmt_checked(
             check_id,
             Ok(AccountInfo {
@@ -4381,13 +3622,11 @@ pub mod tests {
         assert_eq!(app.on_key(key(KeyCode::Char('y'))), Action::DeleteMgmtToken);
         app.mode = Mode::Picker;
 
-        // `a` opens AddChoice when mgmt token is set; Enter on item 0 loads projects.
         app.on_key(key(KeyCode::Char('a')));
-        let choice = render_at(&mut app, 80, 24);
-        assert!(choice.contains("新しく API キーを発行する"), "{choice}");
-        assert_eq!(app.on_key(key(KeyCode::Enter)), Action::LoadProjects);
+        assert!(matches!(app.mode, Mode::Add { .. }));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.on_key(key(KeyCode::Char('n'))), Action::LoadProjects);
 
-        // 2 projects -> SelectProject -> Form -> custom expiry -> Confirm -> Provisioning + recovery.
         app.on_projects_loaded(Ok(vec![
             MgmtProject {
                 project_id: "00000000-0000-4000-8000-000000000011".into(),
@@ -4410,26 +3649,27 @@ pub mod tests {
         assert!(step2_narrow.contains("lolipoper-"), "{step2_narrow}");
         assert!(step2_narrow.contains("[ 30日 ]"), "{step2_narrow}");
         let step2_tight = render_at(&mut app, 50, 18);
-        assert!(step2_tight.contains("← [ 30日 ] →"), "{step2_tight}");
+        assert!(step2_tight.contains("[ 30日 ]"), "{step2_tight}");
         app.on_key(key(KeyCode::Enter));
         let step3 = render_at(&mut app, 80, 24);
         assert!(step3.contains("3/3: 内容を確認"), "{step3}");
         assert!(step3.contains("default-project"), "{step3}");
 
-        let Action::StartIssueCreate(req1) = app.on_key(key(KeyCode::Enter)) else {
+        let Action::Provision(req1, None) = app.on_key(key(KeyCode::Enter)) else {
             panic!("expected StartIssueCreate");
         };
         assert!(!req1.recovery);
 
         // Simulate timeout -> recovery screen -> `r` sends recovery: true with IDENTICAL UUIDs.
-        if let Mode::IssueKey(IssueWizard::Provisioning { stage, .. }) = &mut app.mode {
-            *stage = ProvisionStage::CreateTimedOut {
-                error: "timeout".into(),
-            };
+        if let Mode::IssueKey(IssueWizard::Provisioning { failure, .. }) = &mut app.mode {
+            *failure = Some(IssueFailure {
+                message: "timeout".into(),
+                retry: Some(IssueRetry::Recover),
+            });
         }
         let rec_view = render_at(&mut app, 80, 24);
         assert!(rec_view.contains("同じ操作 ID"), "{rec_view}");
-        let Action::StartIssueCreate(req2) = app.on_key(key(KeyCode::Char('r'))) else {
+        let Action::Provision(req2, None) = app.on_key(key(KeyCode::Char('r'))) else {
             panic!("expected recovery StartIssueCreate");
         };
         assert_eq!(req2.operation_id, req1.operation_id);

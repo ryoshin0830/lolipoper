@@ -40,10 +40,17 @@ fn detect_wsl() -> bool {
 }
 
 fn is_safe_console_url(url: &str) -> bool {
-    url.starts_with(gateway::BASE_URL)
-        && url.bytes().all(|b| (0x21..=0x7e).contains(&b))
-        && (url.len() == gateway::BASE_URL.len()
-            || url.as_bytes().get(gateway::BASE_URL.len()) == Some(&b'/'))
+    let Some(rest) = url.strip_prefix(gateway::BASE_URL) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(after) = rest.strip_prefix("/accounts/") else {
+        return false;
+    };
+    let id = after.strip_suffix("/tokens").unwrap_or(after);
+    is_valid_id(id)
 }
 
 fn open_with_commands(url: &str, cmds: &[&str]) -> Result<(), String> {
@@ -113,6 +120,30 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
     open_with_commands(url, cmds)
 }
 
+/// Opens the console URL and returns a localized `(toast_message, is_error)` pair.
+pub fn open_console_toast(account_id: Option<&str>, tokens_page: bool, ja: bool) -> (String, bool) {
+    let url = console_url(account_id, tokens_page);
+    match open_in_browser(&url) {
+        Ok(()) => (
+            if ja {
+                "✓ コンソールをブラウザーで開きました"
+            } else {
+                "✓ Opened console in browser"
+            }
+            .into(),
+            false,
+        ),
+        Err(_) => {
+            let prefix = if ja {
+                "開けませんでした"
+            } else {
+                "Could not open browser"
+            };
+            (format!("{prefix}:\n{url}"), true)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,11 +183,27 @@ mod tests {
     #[test]
     fn open_with_commands_handles_fallback_and_errors() {
         let ok_url = "https://ai-gateway.lolipop.jp/accounts/acc_01";
-        assert!(open_with_commands(ok_url, &["/nonexistent-lolipoper-cmd", "true"]).is_ok());
-        assert!(open_with_commands(ok_url, &["/nonexistent-lolipoper-cmd", "false"]).is_err());
+        assert!(
+            open_with_commands(ok_url, &["/nonexistent-lolipoper-cmd", "/usr/bin/true"]).is_ok()
+        );
+        assert!(
+            open_with_commands(ok_url, &["/nonexistent-lolipoper-cmd", "/usr/bin/false"]).is_err()
+        );
         assert!(open_with_commands("https://evil.example/x", &["true"]).is_err());
         assert!(
             open_with_commands("https://ai-gateway.lolipop.jp.evil.example", &["true"]).is_err()
         );
+        // Shell metacharacters / arbitrary paths under BASE_URL are also rejected (Sec 推奨-2).
+        for bad in [
+            "https://ai-gateway.lolipop.jp/accounts/acc_01;rm",
+            "https://ai-gateway.lolipop.jp/accounts/acc_01&calc",
+            "https://ai-gateway.lolipop.jp/other/path",
+            "https://ai-gateway.lolipop.jp/accounts/acc_01/extra",
+        ] {
+            assert!(
+                open_with_commands(bad, &["true"]).is_err(),
+                "should reject {bad}"
+            );
+        }
     }
 }

@@ -12,16 +12,23 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Overwrites a byte slice with zeros using volatile writes.
+pub(crate) fn zeroize_slice(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Overwrites a `String`'s heap buffer with zeros using volatile writes before clearing.
 fn zeroize_string(s: &mut String) {
     // SAFETY: writing zero bytes to valid UTF-8 storage keeps valid UTF-8 (all NULs),
     // and we immediately clear the string afterward.
     unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
+        zeroize_slice(s.as_bytes_mut());
     }
-    compiler_fence(Ordering::SeqCst);
     s.clear();
 }
 
