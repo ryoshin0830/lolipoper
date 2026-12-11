@@ -1,6 +1,6 @@
 [package]
 name = "lolipoper"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "ロリポップ！AIゲートウェイの利用者による非公式ツール / Unofficial tool by a Lolipop! AI Gateway user: run Claude Code, Codex and pi through the gateway inside herdr"
 license = "MIT"
