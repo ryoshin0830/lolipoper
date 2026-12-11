@@ -468,7 +468,7 @@ pub fn get_activity_costs(
 }
 
 /// Fetches account, projects, per-project keys, and JST month/today activity costs into a
-/// non-secret `MgmtCache` snapshot (preserving previous costs on activity 429).
+/// non-secret `MgmtCache` snapshot. A rate limit ends the entire pass.
 fn fetch_snapshot(
     base: &str,
     token: &str,
@@ -479,7 +479,6 @@ fn fetch_snapshot(
     let acct = get_account(base, token, account_id)?;
     let (projects, mut keys_complete) = projects_for_snapshot(base, token, &acct.account_id)?;
     let mut keys = Vec::new();
-    let mut project_retry_at = 0;
     for p in &projects {
         match list_project_keys(base, token, &acct.account_id, &p.project_id) {
             Ok((mut pkeys, complete)) => {
@@ -487,22 +486,18 @@ fn fetch_snapshot(
                     complete && p.key_count.is_none_or(|count| pkeys.len() as u64 >= count);
                 keys.append(&mut pkeys);
             }
-            Err(e @ GatewayError::Auth(_)) => return Err(e),
-            Err(error) => {
-                keys_complete = false;
-                project_retry_at = project_retry_at.max(retry_at(&error, now_unix));
-            }
+            Err(e @ (GatewayError::Auth(_) | GatewayError::RateLimited(_))) => return Err(e),
+            Err(_) => keys_complete = false,
         }
     }
-    let (org_cost, project_costs, cost_updated_at, retry_at) =
+    let (org_cost, project_costs, cost_updated_at) =
         match get_activity_costs(base, token, &acct.account_id, now_unix) {
-            Ok((org, by_proj)) => (Some(org), by_proj, Some(now_unix), 0),
-            Err(e @ GatewayError::Auth(_)) => return Err(e),
-            Err(e) => (
+            Ok((org, by_proj)) => (Some(org), by_proj, Some(now_unix)),
+            Err(e @ (GatewayError::Auth(_) | GatewayError::RateLimited(_))) => return Err(e),
+            Err(_) => (
                 prev.and_then(|c| c.org_cost.clone()),
                 prev.map(|c| c.project_costs.clone()).unwrap_or_default(),
                 prev.and_then(|c| c.cost_updated_at),
-                retry_at(&e, now_unix),
             ),
         };
     Ok(MgmtCache {
@@ -513,24 +508,20 @@ fn fetch_snapshot(
         cost_updated_at,
         project_costs,
         auth_error: None,
-        rate_limited: retry_at != 0,
-        retry_at: retry_at.max(project_retry_at),
         keys_complete,
         ..MgmtCache::default()
     })
 }
 
-fn retry_at(error: &GatewayError, now: u64) -> u64 {
-    match error {
-        GatewayError::RateLimited(delay) => {
-            now.saturating_add(delay.unwrap_or_default().max(REFRESH_SECS))
-        }
-        _ => 0,
-    }
-}
-
 /// Shared by the launcher and the sidebar's short-lived refresh command.
 pub fn refresh_cache(dir: &Path, manual: bool) -> Result<Option<MgmtCache>> {
+    // Single-flight refreshes, while registration and deletion remain free to acquire mgmt.lock.
+    let refresh = store::open_lock(dir, "mgmt-refresh.lock")?;
+    match refresh.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(e) => return Err(std::io::Error::from(e).into()),
+    }
     let lock = store::open_lock(dir, "mgmt.lock")?;
     lock.lock()?;
     let Some(meta) = State::load(dir)?.mgmt else {
@@ -570,8 +561,17 @@ pub fn refresh_cache(dir: &Path, manual: bool) -> Result<Option<MgmtCache>> {
                 GatewayError::Auth(code) => Some(code),
                 _ => None,
             };
-            cache.retry_at = retry_at(&error, store::now_unix());
-            cache.rate_limited = cache.retry_at != 0;
+            cache.keys_complete = false;
+            cache.rate_limited = matches!(error, GatewayError::RateLimited(_));
+            if let GatewayError::RateLimited(retry_after) = error {
+                let streak = cache.rate_limit_streak.saturating_add(1);
+                let now = store::now_unix();
+                let delay = crate::panel::jittered(REFRESH_SECS << (streak - 1).min(3), now)
+                    .as_secs()
+                    .max(retry_after.unwrap_or_default());
+                cache.retry_at = now.saturating_add(delay);
+                cache.rate_limit_streak = streak;
+            }
             cache
         }
         Err(error) => return Err(error.into()),
@@ -806,6 +806,23 @@ mod tests {
     }
 
     #[test]
+    fn project_rate_limit_stops_snapshot_and_preserves_retry_after() {
+        let (base, _) = gateway::mock::serve_detailed(vec![
+            (200, String::new(), r#"{"accountId":"test-org"}"#.into()),
+            (
+                200,
+                String::new(),
+                r#"{"projects":[{"projectId":"first"},{"projectId":"second"}]}"#.into(),
+            ),
+            (429, "Retry-After: 900\r\n".into(), "{}".into()),
+        ]);
+        assert!(matches!(
+            fetch_snapshot(&base, "mgmt_test-org_g1_dummy", "test-org", None, 100),
+            Err(GatewayError::RateLimited(Some(900)))
+        ));
+    }
+
+    #[test]
     fn partial_project_keys_allow_only_exact_id_matches() {
         let (base, _) = serve_json(vec![
             (200, r#"{"accountId":"test-org"}"#.into()),
@@ -813,7 +830,7 @@ mod tests {
                 200,
                 r#"{"projects":[{"projectId":"first"},{"projectId":"second"}]}"#.into(),
             ),
-            (429, "{}".into()),
+            (400, "{}".into()),
             (
                 200,
                 r#"{"keys":[{"keyId":"key-second","keyAlias":"dev","blocked":true}]}"#.into(),
@@ -828,7 +845,6 @@ mod tests {
             project_id: None,
         };
         assert!(!cache.keys_complete);
-        assert_eq!(cache.retry_at, 400);
         assert!(cache.match_key(&key).is_none());
         key.remote_key_id = Some("key-second".into());
         assert!(cache.match_key(&key).unwrap().blocked);

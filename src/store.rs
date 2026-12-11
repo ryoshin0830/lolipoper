@@ -221,6 +221,8 @@ pub struct MgmtCache {
     #[serde(default)]
     pub retry_at: u64,
     #[serde(default)]
+    pub rate_limit_streak: u32,
+    #[serde(default)]
     pub account_id: String,
     #[serde(default)]
     pub display_name: String,
@@ -437,14 +439,11 @@ impl State {
     pub fn delete_mgmt_token(&mut self, dir: &Path) -> Result<()> {
         let lock = open_lock(dir, "mgmt.lock")?;
         lock.lock()?;
+        // Keep the registration available for retry until the secret is gone.
+        secret::delete(dir, MGMT_TOKEN_SLOT)?;
         let previous = self.mgmt.take();
         if let Err(e) = self.save(dir) {
             self.mgmt = previous;
-            return Err(e);
-        }
-        if let Err(e) = secret::delete(dir, MGMT_TOKEN_SLOT) {
-            self.mgmt = previous;
-            self.save(dir)?;
             return Err(e);
         }
         remove_mgmt_cache(dir)

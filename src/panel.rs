@@ -125,7 +125,7 @@ impl PollSchedule {
 }
 
 /// Applies ±20% jitter (0.80..=1.20x).
-fn jittered(base_secs: u64, seed: u64) -> Duration {
+pub(crate) fn jittered(base_secs: u64, seed: u64) -> Duration {
     let h = seed
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
@@ -2302,7 +2302,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
         let mut dirty = true;
         let mut last_tick = Instant::now();
         let mut last_mtime_check = Instant::now();
-        let mut next_mgmt_at = last_mtime_check + Duration::from_secs(mgmt::REFRESH_SECS);
+        let mut next_mgmt_at = last_mtime_check + jittered(mgmt::REFRESH_SECS, store::now_unix());
         let mut mgmt_refresh: Option<Child> = None;
 
         loop {
@@ -2371,7 +2371,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 mgmt_refresh = None;
             }
             if wants_key && app.mgmt.is_some() && mgmt_refresh.is_none() && now >= next_mgmt_at {
-                next_mgmt_at = now + Duration::from_secs(mgmt::REFRESH_SECS);
+                next_mgmt_at = now + jittered(mgmt::REFRESH_SECS, store::now_unix());
                 if app
                     .valid_mgmt_cache()
                     .is_none_or(|cache| cache.can_auto_refresh(store::now_unix()))
@@ -2505,7 +2505,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                         sched.last_manual_refresh = Some(now);
                         sched.auth_stopped = false;
                         if wants_key && app.mgmt.is_some() && mgmt_refresh.is_none() {
-                            next_mgmt_at = now + Duration::from_secs(mgmt::REFRESH_SECS);
+                            next_mgmt_at = now + jittered(mgmt::REFRESH_SECS, store::now_unix());
                             mgmt_refresh = spawn_mgmt_refresh(dir, true).ok();
                         }
                         if wants_key && !app.key_fetching && !app.key_id.is_empty() {
