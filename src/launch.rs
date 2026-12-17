@@ -625,22 +625,29 @@ pub fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
     lock.lock()?;
     let ids = match ids {
         Some(ids) => ids.to_vec(),
-        None => {
-            let path = dsh_patch_path(dir);
-            if !path.exists() {
-                return Ok(());
-            }
-            store::read_json::<serde_json::Value>(&path)
-                .as_ref()
-                .and_then(|v| v.pointer("/0/config/providers/lolipop/models"))
-                .and_then(|m| m.as_array())
-                .ok_or_else(|| format!("unreadable dsh patch: {}", path.display()))?
-                .iter()
-                .filter_map(|m| m["id"].as_str().map(String::from))
-                .collect()
-        }
+        None => match dsh_patch_ids(dir)? {
+            Some(ids) => ids,
+            None => return Ok(()),
+        },
     };
     write_dsh(dir, &ids, store::load_models(dir).active.as_deref())
+}
+
+/// The model list in the dsh patch: `None` if there is no patch yet, an error if unreadable.
+fn dsh_patch_ids(dir: &Path) -> Result<Option<Vec<String>>> {
+    let path = dsh_patch_path(dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ids = store::read_json::<serde_json::Value>(&path)
+        .as_ref()
+        .and_then(|v| v.pointer("/0/config/providers/lolipop/models"))
+        .and_then(|m| m.as_array())
+        .ok_or_else(|| format!("unreadable dsh patch: {}", path.display()))?
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    Ok(Some(ids))
 }
 
 /// Applies the single active model strictly inside `~/.config/lolipoper/`
@@ -652,6 +659,8 @@ pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
     {
         return Err(format!("invalid model id: {id}").into());
     }
+    // Fail before saving anything, so a pick is never applied to only some harnesses.
+    dsh_patch_ids(dir)?;
     store::save_models(dir, models)?;
     if let Some(id) = models.active.as_deref() {
         write_pi_default(dir, id, None)?;
@@ -2199,14 +2208,33 @@ fn shim_command(
     cmd
 }
 
-/// Inserts `--patch <patch>` right after dsh's profile name (`dsh web` = `dsh --profile web`);
-/// before it dsh would read the profile as an app argument, after it as the app's option.
+/// Inserts `--patch <patch>` right after dsh's profile (so a user's own `--patch` still comes
+/// later and wins). dsh reads a first `<name>` as `--profile <name>`, then its options up to
+/// the first app argument; only that span is scanned, so flags in a task text are never
+/// touched. No profile, or `--dump-default-config` (which dsh refuses with `--patch`): args
+/// are left as they are.
 fn dsh_args(patch: &Path, args: &[String]) -> Vec<String> {
-    let at = match args.first().map(String::as_str) {
-        Some("--profile") if args.len() > 1 => 2,
-        Some(a) if a.starts_with("--profile=") => 1,
-        Some(a) if !a.starts_with('-') && a != "plugin" => 1,
-        _ => return args.to_vec(),
+    let mut at = usize::from(
+        args.first()
+            .is_some_and(|a| !a.starts_with('-') && a != "plugin"),
+    );
+    let mut after_profile = (at == 1).then_some(1);
+    while let Some(a) = args.get(at).map(String::as_str) {
+        let name = a.split_once('=').map_or(a, |(n, _)| n);
+        let valued = matches!(name, "--profile" | "--from-default-profile" | "--patch");
+        if a == "--dump-default-config" {
+            return args.to_vec();
+        }
+        if !valued && !matches!(a, "--dump-config" | "--dump-config-schema") {
+            break;
+        }
+        at += if valued && name == a { 2 } else { 1 };
+        if name == "--profile" {
+            after_profile = Some(at);
+        }
+    }
+    let Some(at) = after_profile.filter(|&at| at <= args.len()) else {
+        return args.to_vec();
     };
     let mut out = args.to_vec();
     out.splice(
@@ -2671,10 +2699,37 @@ mod tests {
             a(&["--profile=web"]),
             ids(&["--profile=web", "--patch", pp])
         );
+        assert_eq!(
+            a(&["--dump-config", "--profile", "web"]),
+            ids(&["--dump-config", "--profile", "web", "--patch", pp])
+        );
+        assert_eq!(
+            a(&[
+                "headless",
+                "--patch",
+                "mine.yml",
+                "fix --dump-default-config"
+            ]),
+            ids(&[
+                "headless",
+                "--patch",
+                pp,
+                "--patch",
+                "mine.yml",
+                "fix --dump-default-config"
+            ])
+        );
+        assert_eq!(
+            a(&["headless", "run", "--dump-default-config"]),
+            ids(&["headless", "--patch", pp, "run", "--dump-default-config"])
+        );
         for keep in [
             &[][..],
             &["--version"],
+            &["--profile"],
             &["plugin", "--profile", "web", "add", "x"],
+            &["web", "--dump-default-config"],
+            &["--dump-default-config", "--profile", "web"],
         ] {
             assert_eq!(a(keep), ids(keep));
         }
@@ -2930,9 +2985,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&home).unwrap(), web);
 
         // An unreadable overlay is an error, not a silent no-op, and is left alone.
+        // Picking another model then saves nothing, so no harness moves on alone.
         fs::write(dsh_patch_path(&dir), "garbage").unwrap();
         assert!(sync_dsh(&dir, None).is_err());
-        assert!(apply_models(&dir, &m).is_err());
+        let other = Models {
+            active: Some("a".into()),
+            fetched: true,
+        };
+        assert!(apply_models(&dir, &other).is_err());
+        assert_eq!(store::load_models(&dir), m);
+        let pi: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("pi").join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(pi["defaultModel"], "c");
         assert_eq!(fs::read_to_string(dsh_patch_path(&dir)).unwrap(), "garbage");
         fs::remove_dir_all(dir).unwrap();
     }
