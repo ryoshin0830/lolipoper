@@ -598,7 +598,7 @@ pub fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()
             "apiKeyEnv": "LOLIPOP_API_KEY",
             "api": "openai-completions",
             "baseURL": format!("{}/v1", gateway::base_url()),
-            "compat": { "maxTokensField": "max_tokens" },
+            "compat": { "maxTokensField": "max_tokens", "supportsStore": false },
             "models": models,
         }}}}),
     ];
@@ -2816,6 +2816,7 @@ mod tests {
         assert_eq!(prov["api"], "openai-completions");
         assert_eq!(prov["baseURL"], format!("{}/v1", gateway::base_url()));
         assert_eq!(prov["compat"]["maxTokensField"], "max_tokens");
+        assert_eq!(prov["compat"]["supportsStore"], false);
         assert_eq!(
             prov["models"],
             serde_json::json!([{"id":"a","maxTokens":8192},{"id":"b","maxTokens":8192}])

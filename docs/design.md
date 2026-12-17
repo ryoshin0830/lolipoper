@@ -130,8 +130,9 @@ at lolipoper's `dsh/`, so `~/.dsh` is not read or written. That also means sessi
 and the DeepSeek account login in `~/.dsh` are not visible inside lolipoper.
 lolipoper writes `dsh/cordis.patch.yml` (JSON, which dsh reads as YAML) from
 `GET /v1/models`: an `llm-pi-ai` provider `lolipop` (`openai-completions` API, `apiKeyEnv:
-LOLIPOP_API_KEY`, `compat.maxTokensField: max_tokens`, every model with `maxTokens: 8192`;
-dsh otherwise sends `max_tokens: 128000`, which small-context models reject) and
+LOLIPOP_API_KEY`, `compat.maxTokensField: max_tokens`, `compat.supportsStore: false` as for
+pi, every model with `maxTokens: 8192`; dsh otherwise sends `max_tokens: 128000`, which
+small-context models reject) and
 `agent-default-model` set to the active model. dsh has no command form for keys, so the shim
 reads the key and passes it as `LOLIPOP_API_KEY`, and removes `DEEPSEEK_API_KEY` so a
 personal DeepSeek account is never billed.
