@@ -1420,13 +1420,10 @@ impl App {
                 "[DEBUG] ローカルモック接続中 (本番ゲートウェイ不使用)",
                 "[DEBUG] Connected to local mock (not production gateway)",
             ),
-            (false, true) => self.s(
-                "非公式ランチャー (運営無関係)",
-                "Unofficial launcher (not affiliated)",
-            ),
+            (false, true) => self.s("AIゲートウェイ ランチャー", "AI Gateway launcher"),
             (false, false) => self.s(
-                "ロリポップ！AIゲートウェイ 非公式ランチャー (運営会社とは無関係)",
-                "Unofficial Lolipop! AI Gateway launcher (not affiliated)",
+                "ロリポップ！AIゲートウェイ ランチャー",
+                "Lolipop! AI Gateway launcher",
             ),
         };
         let tag_style = if debug_mock {
@@ -3247,10 +3244,16 @@ pub mod tests {
     fn single_screen_table_and_responsive_layouts() {
         let mut ja = App::new(true, Theme::light(), State::default());
         let empty_ja = render_at(&mut ja, 80, 24);
-        assert!(empty_ja.contains("非公式ランチャー") && empty_ja.contains("╭ はじめに"));
+        assert!(
+            empty_ja.contains("ロリポップ！AIゲートウェイ ランチャー")
+                && empty_ja.contains("╭ はじめに")
+        );
         let mut en = App::new(false, Theme::dark(), State::default());
         let empty_en = render_at(&mut en, 80, 24);
-        assert!(empty_en.contains("Unofficial") && empty_en.contains("╭ Getting started"));
+        assert!(
+            empty_en.contains("Lolipop! AI Gateway launcher")
+                && empty_en.contains("╭ Getting started")
+        );
 
         let mut st = state(0, Some("k0"));
         st.keys.push(SavedKey {
@@ -3284,13 +3287,12 @@ pub mod tests {
 
         // 60x18 shows compact notice cleanly.
         let narrow = render_at(&mut app, 60, 18);
-        assert!(narrow.contains("非公式ランチャー (運営無関係)"), "{narrow}");
+        assert!(narrow.contains("AIゲートウェイ ランチャー"), "{narrow}");
+        assert!(!narrow.contains("運営"), "{narrow}");
         let mut en60 = App::new(false, Theme::dark(), state(1, None));
         let en_out = render_at(&mut en60, 60, 18);
-        assert!(
-            en_out.contains("Unofficial launcher (not affiliated)"),
-            "{en_out}"
-        );
+        assert!(en_out.contains("AI Gateway launcher"), "{en_out}");
+        assert!(!en_out.contains("affiliated"), "{en_out}");
         // < 48x12 centered notice.
         let tiny = render_at(&mut app, 44, 10);
         assert!(tiny.contains("48x12"), "{tiny}");
