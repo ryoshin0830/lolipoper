@@ -9,7 +9,7 @@ It lets you pick a gateway API key, then starts [herdr](https://github.com/herdr
 
 - `npx lolipoper` or `curl ... | sh`, then run `lolipoper`.
 - Single-screen full-screen launcher TUI with key picker, remaining budget/usage, expiry, and `?` details overlay.
-- Inside the herdr session, `claude` / `codex` / `pi` / `dsh` use the gateway with no extra setup, a single unified right-side `lolipoper` panel shows Gateway status + supported models, and selecting a model applies it to all harnesses strictly inside lolipoper (offering to restart and resume any running harnesses).
+- Inside the herdr session, `claude` / `codex` / `pi` / `dsh` use the gateway with no extra setup, a single unified right-side `lolipoper` panel shows Gateway status + supported models, and selecting a model applies it to all harnesses strictly inside lolipoper (offering to restart and resume any running `claude` / `codex` / `pi`).
 - **Nothing outside lolipoper changes.** Using `claude`, `codex`, `pi`, `dsh` or herdr outside
   lolipoper behaves exactly as before.
 
@@ -134,8 +134,13 @@ LOLIPOP_API_KEY`, `compat.maxTokensField: max_tokens`, `compat.supportsStore: fa
 pi, every model with `maxTokens: 8192`; dsh otherwise sends `max_tokens: 128000`, which
 small-context models reject) and
 `agent-default-model` set to the active model. dsh has no command form for keys, so the shim
-reads the key and passes it as `LOLIPOP_API_KEY`, and removes `DEEPSEEK_API_KEY` so a
-personal DeepSeek account is never billed.
+reads the key and passes it as `LOLIPOP_API_KEY`, and does not pass the shell's
+`DEEPSEEK_API_KEY` on to dsh. (A DeepSeek key saved later through the `dsh web` settings is
+up to the user.)
+The patch is rewritten for the saved active model under `dsh.lock`, from the fresh list on a
+model-list fetch, otherwise from the list already in the patch, so a model pick and a list
+refresh in different processes cannot roll each other back, and a missing models cache never
+empties it.
 dsh stacks the home `cordis.patch.yml` over each profile's own `cordis.patch.yml` (where the
 web UI saves settings), so the model chosen in lolipoper wins over a default model picked in
 `dsh web`. dsh re-reads the patch on the next request, so a running `dsh web` is not
@@ -236,7 +241,7 @@ Full-screen, built with ratatui (`Table`, `List`, `LineGauge`, `Scrollbar`, roun
 
 1. **Single-screen launcher**: centered container (max 96 cols on wide terminals), header with tagline (and `● running` badge when the background herdr session is active, plus a 1-line org cost summary only when a management token is configured), `Table` key list (accent rail `▎ `, last-used dot `●`, Unicode-width truncation, balance/usage, blocked/next-reset indicators, expiry), rounded empty-state / add-key / management-token / API-key-issuance wizard / `?` details / delete-confirmation cards, `o` console launcher, and keycap-style footer.
 2. **Unified right-side panel (`lolipoper`)**: top `GATEWAY` section pinned to exact content height (key label, `LineGauge` budget bar when limited, usage + next-reset date, expiry, optional cached project/org costs when a management token is configured, and the single active model) directly above a searchable `MODELS` `List` and a compact inline `GUIDE` section (with `o` console shortcut; auto-collapsed on narrow/short panes), plus inline `?` guide view and `q` quit confirmation modal. Never keeps raw keys in memory, never accesses the management token (reads `mgmt-cache.json` only), polls `/v1/key` at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
-3. **Guide hub (`Ctrl+B ?`), quit confirmation (`Ctrl+B q`), and model selector (`Ctrl+B m`)**: `Ctrl+B ?` opens a no-double-border guide popup with 1-key actions (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit); `Ctrl+B q` opens a confirmation popup (`y` only; `Enter` never quits) showing active workspaces/panes/harnesses before stopping the isolated herdr server. Selecting a model applies it across `claude`, `codex`, `pi`, and `dsh` strictly inside `~/.config/lolipoper/` (`models-state.json`, `pi/settings.json`, and `dsh/cordis.patch.yml`), never touching `~/.claude`, `~/.codex`, `~/.pi`, or `~/.dsh`, and offers to safely restart and resume any running harnesses.
+3. **Guide hub (`Ctrl+B ?`), quit confirmation (`Ctrl+B q`), and model selector (`Ctrl+B m`)**: `Ctrl+B ?` opens a no-double-border guide popup with 1-key actions (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit); `Ctrl+B q` opens a confirmation popup (`y` only; `Enter` never quits) showing active workspaces/panes/harnesses before stopping the isolated herdr server. Selecting a model applies it across `claude`, `codex`, `pi`, and `dsh` strictly inside `~/.config/lolipoper/` (`models-state.json`, `pi/settings.json`, and `dsh/cordis.patch.yml`), never touching `~/.claude`, `~/.codex`, `~/.pi`, or `~/.dsh`, and offers to safely restart and resume any running `claude` / `codex` / `pi`.
 
 ## Distribution
 

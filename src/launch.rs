@@ -364,7 +364,7 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
         )?;
     }
     ensure_pi_base_url(dir);
-    let _ = refresh_dsh(dir, store::load_models(dir).active.as_deref());
+    let _ = sync_dsh(dir, None);
     let exec_shell = write_shell_rc_and_exec(dir, user_shell)?;
     let shell = bin.join("shell");
     let shims_q = sq(&shims.to_string_lossy());
@@ -583,7 +583,7 @@ pub fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()>
 /// Writes `dsh/cordis.patch.yml` (`DSH_HOME` for the dsh shim). JSON is valid YAML.
 /// The home layer outranks dsh's per-profile layer, so the active model here wins
 /// over one picked in `dsh web`.
-pub fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
+fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
     let ids: Vec<_> = ids
         .iter()
         .filter(|id| gateway::is_valid_model_id(id))
@@ -612,12 +612,32 @@ pub fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()
     store::write_json(&dir.join("dsh").join("cordis.patch.yml"), &patch)
 }
 
-/// Rewrites an existing dsh patch from the cached model list (new default or base URL).
-fn refresh_dsh(dir: &Path, default: Option<&str>) -> Result<()> {
-    if !dir.join("dsh").join("cordis.patch.yml").exists() {
-        return Ok(());
-    }
-    write_dsh(dir, &store::load_models_cache(dir), default)
+/// Writes the dsh patch for the saved active model (`models-state.json`), with `ids` or,
+/// when `None`, the model list already in the patch (missing/unreadable patch: no-op).
+/// Locked so a model pick and a list refresh in another process never land out of order.
+pub fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
+    let lock = store::open_lock(dir, "dsh.lock")?;
+    lock.lock()?;
+    let ids = match ids {
+        Some(ids) => ids.to_vec(),
+        None => {
+            let path = dir.join("dsh").join("cordis.patch.yml");
+            let Some(v) = store::read_json::<serde_json::Value>(&path) else {
+                return Ok(());
+            };
+            let Some(models) = v
+                .pointer("/0/config/providers/lolipop/models")
+                .and_then(|m| m.as_array())
+            else {
+                return Ok(());
+            };
+            models
+                .iter()
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .collect()
+        }
+    };
+    write_dsh(dir, &ids, store::load_models(dir).active.as_deref())
 }
 
 /// Applies the single active model strictly inside `~/.config/lolipoper/`
@@ -632,7 +652,7 @@ pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
     store::save_models(dir, models)?;
     if let Some(id) = models.active.as_deref() {
         write_pi_default(dir, id, None)?;
-        refresh_dsh(dir, Some(id))?;
+        sync_dsh(dir, None)?;
     }
     Ok(())
 }
@@ -652,7 +672,7 @@ pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), Gatew
     };
     let _ = store::save_models(dir, &merged);
     let _ = write_pi(dir, &ids, merged.active.as_deref());
-    let _ = write_dsh(dir, &ids, merged.active.as_deref());
+    let _ = sync_dsh(dir, Some(&ids));
     Ok(())
 }
 
@@ -2828,13 +2848,33 @@ mod tests {
         write_dsh(&dir, &all, Some("gone")).unwrap();
         assert_eq!(read()[1]["config"]["model"], "a");
 
-        store::save_models_cache(&dir, &all).unwrap();
+        // A pick keeps the patch's own model list (no models cache needed).
         let m = Models {
             active: Some("b".into()),
             fetched: true,
         };
         apply_models(&dir, &m).unwrap();
         assert_eq!(read()[1]["config"]["model"], "b");
+        assert_eq!(
+            read()[0]["config"]["providers"]["lolipop"]["models"][1]["id"],
+            "b"
+        );
+
+        // A list refresh right after a pick (panel memory still on "a") keeps the pick.
+        sync_dsh(&dir, Some(&ids(&["a", "b", "c"]))).unwrap();
+        assert_eq!(read()[1]["config"]["model"], "b");
+        assert_eq!(
+            read()[0]["config"]["providers"]["lolipop"]["models"][2]["id"],
+            "c"
+        );
+
+        // An unreadable patch is left alone instead of being emptied.
+        fs::write(dir.join("dsh").join("cordis.patch.yml"), "garbage").unwrap();
+        sync_dsh(&dir, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("dsh").join("cordis.patch.yml")).unwrap(),
+            "garbage"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

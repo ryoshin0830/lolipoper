@@ -2443,11 +2443,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                                     &ids,
                                     app.models_active.active.as_deref(),
                                 );
-                                let _ = launch::write_dsh(
-                                    dir,
-                                    &ids,
-                                    app.models_active.active.as_deref(),
-                                );
+                                let _ = launch::sync_dsh(dir, Some(&ids));
                                 app.catalog = ids;
                                 app.models_error = None;
                                 app.sync_selection();
