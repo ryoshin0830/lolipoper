@@ -1453,8 +1453,8 @@ impl App {
             h_lines.push(Line::styled(
                 truncate_width(
                     self.s(
-                        "herdr 内で claude / codex / pi が自動接続 · 既存設定は変更しません",
-                        "Auto-routes claude / codex / pi in herdr · Existing configs untouched",
+                        "herdr 内で claude / codex / pi / dsh が自動接続 · 既存設定は変更しません",
+                        "Auto-routes claude / codex / pi / dsh in herdr · Existing configs untouched",
                     ),
                     area.width as usize,
                 ),

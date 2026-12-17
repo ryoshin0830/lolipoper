@@ -2,21 +2,21 @@
 
 lolipoper is an unofficial launcher made by a user of Lolipop! AI Gateway.
 It lets you pick a gateway API key, then starts [herdr](https://github.com/herdrdev/herdr)
-(a terminal workspace manager). Inside that herdr session, typing `claude`, `codex`
-or `pi` runs the CLI through the gateway.
+(a terminal workspace manager). Inside that herdr session, typing `claude`, `codex`,
+`pi` or `dsh` runs the CLI through the gateway. dsh is used as `dsh web`.
 
 ## Goals
 
 - `npx lolipoper` or `curl ... | sh`, then run `lolipoper`.
 - Single-screen full-screen launcher TUI with key picker, remaining budget/usage, expiry, and `?` details overlay.
-- Inside the herdr session, `claude` / `codex` / `pi` use the gateway with no extra setup, a single unified right-side `lolipoper` panel shows Gateway status + supported models, and selecting a model applies it to all harnesses strictly inside lolipoper (offering to restart and resume any running harnesses).
-- **Nothing outside lolipoper changes.** Using `claude`, `codex`, `pi` or herdr outside
+- Inside the herdr session, `claude` / `codex` / `pi` / `dsh` use the gateway with no extra setup, a single unified right-side `lolipoper` panel shows Gateway status + supported models, and selecting a model applies it to all harnesses strictly inside lolipoper (offering to restart and resume any running `claude` / `codex` / `pi`).
+- **Nothing outside lolipoper changes.** Using `claude`, `codex`, `pi`, `dsh` or herdr outside
   lolipoper behaves exactly as before.
 
 ## Non-goals
 
 - Forking or patching herdr.
-- Installing Claude Code, Codex or pi. If one is missing, lolipoper shows how to install it.
+- Installing Claude Code, Codex, pi or dsh. If one is missing, lolipoper shows how to install it.
 - Windows native. Other gateways. Telemetry.
 
 ## herdr
@@ -121,6 +121,36 @@ pi has no default model of its own here, so lolipoper writes `defaultModel` in
 else the first listed model. (`auto` is not used: it is not a text model in the list and
 may route a coding agent to a small model.) Other choices made with `/model` are kept.
 
+### dsh
+
+[dsh](https://github.com/deepseek-ai/deepseek-harness) (DeepSeek Harness, npm
+`@deepseek-ai/dsh`) has no in-terminal chat; it is used as `dsh web` (a local web UI) or
+`dsh headless "<task>"`. Its home directory can be moved with `DSH_HOME`; the shim points it
+at lolipoper's `dsh/`, so `~/.dsh` is not read or written. That also means sessions, skills
+and the DeepSeek account login in `~/.dsh` are not visible inside lolipoper.
+lolipoper writes `dsh/lolipoper.patch.yml` (JSON, which dsh reads as YAML) from
+`GET /v1/models`: an `llm-pi-ai` provider `lolipop` (`openai-completions` API, `apiKeyEnv:
+LOLIPOP_API_KEY`, `compat.maxTokensField: max_tokens`, `compat.supportsStore: false` as for
+pi, every model with `maxTokens: 8192`; dsh otherwise sends `max_tokens: 128000`, which
+small-context models reject) and
+`agent-default-model` set to the active model. dsh has no command form for keys, so the shim
+reads the key and passes it as `LOLIPOP_API_KEY`, and does not pass the shell's
+`DEEPSEEK_API_KEY` on to dsh. (A DeepSeek key saved later through the `dsh web` settings is
+up to the user.)
+The patch is rewritten for the saved active model under `dsh.lock`, from the fresh list on a
+model-list fetch, otherwise from the list already in the patch, so a model pick and a list
+refresh in different processes cannot roll each other back, and a missing models cache never
+empties it. An unreadable patch is an error, not a silent no-op.
+The shim passes the file as a `--patch` overlay, inserted right after the profile name
+(`dsh web` is `dsh --profile web`; before the name dsh takes the profile as an app argument).
+dsh stacks bundle layers, each profile's own `cordis.patch.yml`, the home
+`$DSH_HOME/cordis.patch.yml`, then `--patch` overlays. The `dsh web` settings editor writes
+only the profile or home patch (rewriting it as block YAML), never an overlay, so lolipoper's
+file stays its own and the model chosen in lolipoper wins over a default picked in `dsh web`
+(dsh reports settings an overlay decides as overridden). A model picked for one chat in
+`dsh web` is kept per session. Overlays are re-read on every composition, so a running
+`dsh web` is not restarted when the model changes.
+
 ## Gateway API
 
 Base URL is fixed to `https://ai-gateway.lolipop.jp`. Only debug builds read
@@ -152,14 +182,14 @@ A management token (`mgmt_<accountId>_g<gen>_<random>`) is completely optional a
 ## Models
 
 lolipoper tracks a **single active model ID** (`models-state.json`) applied across all
-three harnesses (`claude`, `codex`, `pi`). At launch lolipoper calls `GET /v1/models`
+four harnesses (`claude`, `codex`, `pi`, `dsh`). At launch lolipoper calls `GET /v1/models`
 (filtering to `output_modality == "text"` and dropping unusable entries such as
 `openai/gpt-oss-20b`). If the previous selection is still served it is kept; otherwise
 `claude-opus-5-5` (or the closest `claude-*` model, else the first listed model) is chosen.
 If listing models fails, the previous choice is kept.
 
-When the user picks a new model inside herdr, lolipoper writes `models-state.json` and
-`pi/settings.json`, then checks for running `claude` / `codex` / `pi` harnesses across
+When the user picks a new model inside herdr, lolipoper writes `models-state.json`,
+`pi/settings.json` and `dsh/lolipoper.patch.yml`, then checks for running `claude` / `codex` / `pi` harnesses across
 non-panel panes using `herdr api snapshot` / `herdr agent list` and `herdr pane process-info`.
 If any interactive harness is running (matched strictly by foreground binary name/`argv0`/`argv[0]`,
 never arbitrary command-line arguments), a confirmation modal lets the user restart checked panes
@@ -194,17 +224,18 @@ The non-secret list (key id, label) and the last used key live in
   managers (`mise`, `direnv`, `nvm`, `fnm`, `asdf`) cannot silently bypass shims.
 - **Competing provider env stripping**: Shims strip external provider keys/routing variables
   (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY`, `OPENAI_API_KEY`,
-  `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.) from child CLI environments so agents cannot
+  `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, etc.) from child CLI environments so agents cannot
   silently fall back to personal accounts.
 - **Transport security**: Production builds enforce `https_only(true)`, `max_redirects(0)`,
   2 MiB response caps, and OS certificate store verification (`platform-verifier`, honoring
   corporate proxy root CAs and `SSL_CERT_FILE`). Debug `LOLIPOPER_DEBUG_BASE_URL` is restricted
-  to loopback addresses only (`127.0.0.1`, `localhost`, `[::1]`), and `pi/models.json` `baseUrl`
-  is verified/repaired on every launch.
+  to loopback addresses only (`127.0.0.1`, `localhost`, `[::1]`), and `pi/models.json` `baseUrl` and `dsh/lolipoper.patch.yml` `baseURL`
+  are verified/repaired on every launch.
 - **Same-UID threat boundary (S-03 / S-17)**: `lolipoper token` refuses to print raw secrets to an
   interactive TTY, and pane shells never export API keys. However, Claude Code receives
   `ANTHROPIC_AUTH_TOKEN` in its process environment (because the gateway rejects duplicate auth
-  headers sent by `apiKeyHelper`), which child commands spawned by Claude Code may inherit, and
+  headers sent by `apiKeyHelper`), and dsh receives `LOLIPOP_API_KEY` (it reads keys only from
+  the environment); child commands spawned by either may inherit it, and
   any process running under the same OS user can invoke `lolipoper token` over a pipe or access
   user key storage. When running coding agents against untrusted repositories, always configure a
   spending limit and expiration date on the gateway API key.
@@ -215,7 +246,7 @@ Full-screen, built with ratatui (`Table`, `List`, `LineGauge`, `Scrollbar`, roun
 
 1. **Single-screen launcher**: centered container (max 96 cols on wide terminals), header with tagline (and `● running` badge when the background herdr session is active, plus a 1-line org cost summary only when a management token is configured), `Table` key list (accent rail `▎ `, last-used dot `●`, Unicode-width truncation, balance/usage, blocked/next-reset indicators, expiry), rounded empty-state / add-key / management-token / API-key-issuance wizard / `?` details / delete-confirmation cards, `o` console launcher, and keycap-style footer.
 2. **Unified right-side panel (`lolipoper`)**: top `GATEWAY` section pinned to exact content height (key label, `LineGauge` budget bar when limited, usage + next-reset date, expiry, optional cached project/org costs when a management token is configured, and the single active model) directly above a searchable `MODELS` `List` and a compact inline `GUIDE` section (with `o` console shortcut; auto-collapsed on narrow/short panes), plus inline `?` guide view and `q` quit confirmation modal. Never keeps raw keys in memory, never accesses the management token (reads `mgmt-cache.json` only), polls `/v1/key` at 60s ±20% jitter, pauses when detached, stops on 401/403, and backs off on errors while preserving stale data.
-3. **Guide hub (`Ctrl+B ?`), quit confirmation (`Ctrl+B q`), and model selector (`Ctrl+B m`)**: `Ctrl+B ?` opens a no-double-border guide popup with 1-key actions (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit); `Ctrl+B q` opens a confirmation popup (`y` only; `Enter` never quits) showing active workspaces/panes/harnesses before stopping the isolated herdr server. Selecting a model applies it across `claude`, `codex`, and `pi` strictly inside `~/.config/lolipoper/` (`models-state.json` and `pi/settings.json`), never touching `~/.claude`, `~/.codex`, or `~/.pi`, and offers to safely restart and resume any running harnesses.
+3. **Guide hub (`Ctrl+B ?`), quit confirmation (`Ctrl+B q`), and model selector (`Ctrl+B m`)**: `Ctrl+B ?` opens a no-double-border guide popup with 1-key actions (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit); `Ctrl+B q` opens a confirmation popup (`y` only; `Enter` never quits) showing active workspaces/panes/harnesses before stopping the isolated herdr server. Selecting a model applies it across `claude`, `codex`, `pi`, and `dsh` strictly inside `~/.config/lolipoper/` (`models-state.json`, `pi/settings.json`, and `dsh/lolipoper.patch.yml`), never touching `~/.claude`, `~/.codex`, `~/.pi`, or `~/.dsh`, and offers to safely restart and resume any running `claude` / `codex` / `pi`.
 
 ## Distribution
 

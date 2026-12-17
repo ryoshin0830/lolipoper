@@ -1384,8 +1384,8 @@ impl PanelApp {
     fn render_inline_guide(&self, f: &mut Frame, area: Rect) {
         let w = area.width as usize;
         let row1 = self.s(
-            "左で claude / codex / pi を実行",
-            "Run claude / codex / pi left",
+            "左で claude/codex/pi/dsh を実行",
+            "Run claude/codex/pi/dsh left",
         );
         let row2 = self.s(
             "o 開く  ^B i パネル  ^B m モデル",
@@ -1542,8 +1542,8 @@ impl PanelApp {
             format!(
                 "{indent}{}",
                 self.s(
-                    "左の端末で claude / codex / pi をそのまま実行できます。",
-                    "Run claude / codex / pi directly in the left terminal.",
+                    "左の端末で claude / codex / pi / dsh をそのまま実行できます（dsh は dsh web で開きます）。",
+                    "Run claude / codex / pi / dsh directly in the left terminal (open dsh with dsh web).",
                 )
             ),
             self.theme.text_primary,
@@ -2443,6 +2443,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                                     &ids,
                                     app.models_active.active.as_deref(),
                                 );
+                                let _ = launch::sync_dsh(dir, Some(&ids));
                                 app.catalog = ids;
                                 app.models_error = None;
                                 app.sync_selection();
@@ -2938,7 +2939,7 @@ mod tests {
         // Wide/tall (38x34 -> inner 34x32): shows inline GUIDE and `?`/`q` footer.
         let tall = render_panel(&mut app, 38, 34);
         assert!(tall.contains("── 使い方"), "{tall}");
-        assert!(tall.contains("左で claude / codex / pi を実行"), "{tall}");
+        assert!(tall.contains("左で claude/codex/pi/dsh を実行"), "{tall}");
         assert!(tall.contains("?  詳") && tall.contains("q  終了"), "{tall}");
         let wider = render_panel(&mut app, 46, 34);
         assert!(

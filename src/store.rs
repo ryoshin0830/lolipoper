@@ -87,7 +87,9 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
 /// Tightens `~/.config/lolipoper` and all managed subdirectories to `0700` (S-05).
 pub fn harden_dir_tree(dir: &Path) -> Result<()> {
     ensure_private_dir(dir)?;
-    for sub in ["keys", "bin", "shims", "herdr", "pi", "codex", "state"] {
+    for sub in [
+        "keys", "bin", "shims", "herdr", "pi", "codex", "dsh", "state",
+    ] {
         let p = dir.join(sub);
         if p.exists() {
             let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));

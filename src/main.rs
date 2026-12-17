@@ -112,8 +112,8 @@ fn print_help() {
         "lolipoper {}\n\n{}\n\nUsage:\n  lolipoper [--dir <abs-path>] [--cwd <path>]\n  lolipoper [--dir <abs-path>] stop\n  lolipoper -V | --version\n  lolipoper -h | --help",
         env!("CARGO_PKG_VERSION"),
         t(
-            "ロリポップ！AIゲートウェイ利用者による非公式ランチャー (herdr 内で claude / codex / pi を自動接続)",
-            "Unofficial Lolipop! AI Gateway launcher (auto-routes claude / codex / pi inside herdr)"
+            "ロリポップ！AIゲートウェイ利用者による非公式ランチャー (herdr 内で claude / codex / pi / dsh を自動接続)",
+            "Unofficial Lolipop! AI Gateway launcher (auto-routes claude / codex / pi / dsh inside herdr)"
         )
     );
 }
