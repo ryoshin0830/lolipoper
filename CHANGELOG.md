@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/ryoshin0830/lolipoper/compare/v0.4.0...v0.4.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **ui:** drop operator-affiliation wording from launcher header ([#18](https://github.com/ryoshin0830/lolipoper/issues/18)) ([57aabb8](https://github.com/ryoshin0830/lolipoper/commit/57aabb8c7b86a3a2e7b2acc3b502141d34e6f07a))
+
 ## [0.4.0](https://github.com/ryoshin0830/lolipoper/compare/v0.3.0...v0.4.0) (2026-12-11)
 
 
