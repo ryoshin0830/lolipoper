@@ -220,8 +220,14 @@ response header `X-AIGateway-Served-Provider` names the provider that served a r
   patch, set as the default. Entries with two or more `/` are lolipoper's own and are
   dropped when those lists are read back (gateway IDs have at most one).
 - **Catalog fetch**: the panel fetches `/api/models` right after each successful
-  `/v1/models` fetch and caches it in `providers-cache.json`. The launch path does not fetch
-  it (about 0.45 s more on every launch).
+  `/v1/models` fetch (the model list is shown first, so a slow catalog never holds it back)
+  and caches it in `providers-cache.json`, which only fills the panel until that fetch ends.
+  A failed fetch hides every provider choice; a saved pin still shows in GATEWAY and is still
+  sent, and only a fresh catalog can drop it. The launch path does not fetch it (about
+  0.45 s more on every launch).
+- **A pick lands everywhere or nowhere**: `apply_models` keeps the bytes of
+  `models-state.json`, `pi/models.json`, `pi/settings.json` and the dsh patch, and puts them
+  back if any write fails, so Claude Code and Codex never move to a pair pi and dsh lack.
 
 **Panel**: a model one provider serves shows that provider, muted, at the right of its row,
 only when the full ID still fits. A model with two or more providers shows `自動` / `auto`
@@ -232,8 +238,8 @@ that provider. The `●` goes on the provider row when pinned. The footer's Ente
 also matches provider names. GATEWAY gets a `経由` / `Via` row under the model (the
 provider, `自動 (2社)`, or `deepinfra 固定`), drawn only when there is something to say; the
 compact layout instead appends ` · <provider>` to the model line when pinned, and the
-`Ctrl+B m` header reads `現在: <model> · <via>`. When the catalog changes, the cursor stays on
-the same model.
+`Ctrl+B m` header reads `現在: <model> · <via>`. When the model list or the catalog changes,
+the cursor stays on the same model and provider (on the model's row if the provider is gone).
 
 When the user picks a new model inside herdr, lolipoper writes `models-state.json`,
 `pi/settings.json` and `dsh/lolipoper.patch.yml`, then checks for running `claude` / `codex` / `pi` harnesses across

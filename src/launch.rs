@@ -710,6 +710,27 @@ pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
     }
     // Fail before saving anything, so a pick is never applied to only some harnesses.
     dsh_patch_ids(dir)?;
+    // A write that fails halfway puts every file back, so no harness moves on alone.
+    let files = [
+        dir.join("models-state.json"),
+        dir.join("pi").join("models.json"),
+        dir.join("pi").join("settings.json"),
+        dsh_patch_path(dir),
+    ];
+    let before: Vec<Option<Vec<u8>>> = files.iter().map(|f| fs::read(f).ok()).collect();
+    let res = write_models(dir, models);
+    if res.is_err() {
+        for (f, b) in files.iter().zip(before) {
+            let _ = match b {
+                Some(b) => store::atomic_write(f, &b, 0o600),
+                None => fs::remove_file(f).map_err(Into::into),
+            };
+        }
+    }
+    res
+}
+
+fn write_models(dir: &Path, models: &Models) -> Result<()> {
     store::save_models(dir, models)?;
     if let Some(id) = models.routed() {
         if let Some(ids) = pi_model_ids(dir) {
@@ -2638,6 +2659,25 @@ mod tests {
         sync_dsh(&dir, Some(&all)).unwrap();
         assert_eq!(pi_ids(), with);
         assert_eq!(pi_default()["defaultModel"], routed);
+
+        // pi's settings cannot be written (after models-state.json and pi/models.json were):
+        // everything is put back, so Claude Code and Codex stay on the pair pi and dsh use.
+        let settings = dir.join("pi").join("settings.json");
+        let aside = dir.join("pi").join("settings.aside");
+        fs::rename(&settings, &aside).unwrap();
+        fs::create_dir(&settings).unwrap();
+        let other = Models {
+            active: Some("openai/gpt-5-4".into()),
+            provider: Some("bedrock".into()),
+            fetched: true,
+        };
+        let failed = apply_models(&dir, &other);
+        fs::remove_dir(&settings).unwrap();
+        fs::rename(&aside, &settings).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(store::load_models(&dir), vertex);
+        assert_eq!(pi_ids(), with);
+        assert_eq!(dsh_default(), routed);
 
         apply_models(&dir, &pick("claude-opus-5-5")).unwrap();
         assert_eq!(pi_ids(), all);

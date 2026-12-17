@@ -363,22 +363,55 @@ impl PanelApp {
         }
     }
 
-    /// Replaces the provider catalog without moving the cursor to another model when rows
-    /// appear or vanish above it.
-    pub fn set_providers(&mut self, p: gateway::Providers) {
-        let keep = self.selected_row();
-        self.providers = p;
+    /// The model and provider under the cursor, to find the same row again after the
+    /// list changes.
+    fn cursor_key(&self) -> Option<(String, Option<String>)> {
+        self.selected_row().map(|r| match r {
+            ModelRow::Model(m) => (m, None),
+            ModelRow::Provider {
+                model, provider, ..
+            } => (model, Some(provider)),
+        })
+    }
+
+    /// Puts the cursor back on `key`'s row; on its model's row if the provider is gone.
+    fn restore_cursor(&mut self, key: Option<(String, Option<String>)>) {
         let rows = self.rows();
-        let at = keep.and_then(|k| {
-            rows.iter().position(|r| *r == k).or_else(|| {
-                rows.iter()
-                    .position(|r| *r == ModelRow::Model(k.model().into()))
-            })
+        let at = key.and_then(|(m, p)| {
+            rows.iter()
+                .position(|r| {
+                    matches!(r, ModelRow::Provider { model, provider, .. }
+                        if *model == m && Some(provider) == p.as_ref())
+                })
+                .or_else(|| rows.iter().position(|r| *r == ModelRow::Model(m.clone())))
         });
         match at {
             Some(i) => self.list.select(Some(i)),
             None => self.sync_selection(),
         }
+    }
+
+    /// Replaces the model list; the cursor stays on the same model when rows move.
+    pub fn set_catalog(&mut self, ids: Vec<String>) {
+        let key = self.cursor_key();
+        self.catalog = ids;
+        self.restore_cursor(key);
+    }
+
+    /// Replaces the provider catalog; the cursor stays on the same row when rows move.
+    pub fn set_providers(&mut self, p: gateway::Providers) {
+        let key = self.cursor_key();
+        self.providers = p;
+        self.restore_cursor(key);
+    }
+
+    /// Takes the result of a catalog fetch. A failed fetch hides every provider choice
+    /// (a saved pin still shows in GATEWAY and is still sent). Only a fresh catalog can
+    /// drop a pin: the returned pair, when its provider no longer serves the model.
+    pub fn on_providers(&mut self, p: Option<gateway::Providers>) -> Option<Models> {
+        let fresh = p.is_some();
+        self.set_providers(p.unwrap_or_default());
+        fresh.then(|| self.unpinned_if_gone()).flatten()
     }
 
     fn sync_selection(&mut self) {
@@ -1180,16 +1213,9 @@ impl PanelApp {
             } else {
                 Line::styled("-", self.theme.text_muted)
             };
-            f.render_widget(
-                Paragraph::new(
-                    [
-                        vec![header, key_row, st_line, model_row],
-                        Vec::from_iter(via_row),
-                    ]
-                    .concat(),
-                ),
-                area,
-            );
+            let mut lines = vec![header, key_row, st_line, model_row];
+            lines.extend(via_row);
+            f.render_widget(Paragraph::new(lines), area);
             return;
         };
 
@@ -2382,11 +2408,9 @@ impl PanelApp {
 
 enum PanelMsg {
     KeyResult(String, std::result::Result<KeyInfo, GatewayError>),
-    /// The model list, and the provider catalog when it loaded too.
-    ModelsResult(
-        std::result::Result<Vec<String>, GatewayError>,
-        Option<gateway::Providers>,
-    ),
+    ModelsResult(std::result::Result<Vec<String>, GatewayError>),
+    /// The provider catalog fetched after the model list (`None`: not available).
+    ProvidersResult(Option<gateway::Providers>),
     HarnessesDetected {
         model: String,
         harnesses: Vec<RunningHarness>,
@@ -2417,11 +2441,13 @@ fn spawn_fetch_models(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) 
     std::thread::spawn(move || {
         let res = store::get_secret_gateway(&dir, &key_id)
             .and_then(|s| gateway::models(&gateway::base_url(), &s));
-        let providers = res
-            .is_ok()
+        let ok = res.is_ok();
+        // The list goes out first, so a slow catalog never holds it back.
+        let _ = tx.send(PanelMsg::ModelsResult(res));
+        let providers = ok
             .then(|| gateway::providers(&gateway::base_url()).ok())
             .flatten();
-        let _ = tx.send(PanelMsg::ModelsResult(res, providers));
+        let _ = tx.send(PanelMsg::ProvidersResult(providers));
     });
 }
 
@@ -2660,38 +2686,36 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                             }
                         }
                     }
-                    PanelMsg::ModelsResult(res, providers) => {
-                        app.models_fetching = false;
-                        if let Some(p) = providers {
-                            let _ = store::save_providers_cache(dir, &p);
-                            app.set_providers(p);
-                            // A pinned provider that no longer serves the model falls back to auto.
-                            if let Some(next) = app.unpinned_if_gone()
-                                && launch::apply_models(dir, &next).is_ok()
-                            {
-                                let gone = app.models_active.provider.take().unwrap_or_default();
-                                app.notice = Some((
-                                    if ja {
-                                        format!(
-                                            "経由 {gone} が一覧から消えたため、自動に戻しました"
-                                        )
-                                    } else {
-                                        format!("{gone} no longer serves this model; back to auto")
-                                    },
-                                    true,
-                                ));
-                                app.models_active = next;
-                                last_models_mtime = store::file_mtime(&models_path);
-                            }
+                    PanelMsg::ProvidersResult(providers) => {
+                        if let Some(p) = &providers {
+                            let _ = store::save_providers_cache(dir, p);
                         }
+                        // A pinned provider that no longer serves the model falls back to auto.
+                        if let Some(next) = app.on_providers(providers)
+                            && launch::apply_models(dir, &next).is_ok()
+                        {
+                            let gone = app.models_active.provider.take().unwrap_or_default();
+                            app.notice = Some((
+                                if ja {
+                                    format!("経由 {gone} が一覧から消えたため、自動に戻しました")
+                                } else {
+                                    format!("{gone} no longer serves this model; back to auto")
+                                },
+                                true,
+                            ));
+                            app.models_active = next;
+                            last_models_mtime = store::file_mtime(&models_path);
+                        }
+                    }
+                    PanelMsg::ModelsResult(res) => {
+                        app.models_fetching = false;
                         match res {
                             Ok(ids) => {
                                 let _ = store::save_models_cache(dir, &ids);
                                 let _ = launch::write_pi(dir, &ids, &app.models_active);
                                 let _ = launch::sync_dsh(dir, Some(&ids));
-                                app.catalog = ids;
+                                app.set_catalog(ids);
                                 app.models_error = None;
-                                app.sync_selection();
                                 sched.on_models_done(Instant::now(), true, seed);
                             }
                             Err(e) => {
@@ -3072,6 +3096,71 @@ mod tests {
         // The catalog drops the pinned provider: back to auto.
         app.providers.insert(ds.into(), vec!["alibaba".into()]);
         assert_eq!(app.unpinned_if_gone().unwrap().provider, None);
+    }
+
+    #[test]
+    fn refreshes_keep_the_cursor_and_a_failed_catalog_hides_choices_but_keeps_the_pin() {
+        let ds = "deepseek/deepseek-v4-1-flash-1214";
+        let cat = |ms: &[(&str, &[&str])]| -> gateway::Providers {
+            ms.iter()
+                .map(|(m, ps)| (m.to_string(), ps.iter().map(|p| p.to_string()).collect()))
+                .collect()
+        };
+        let mut app = PanelApp::new(
+            true,
+            Theme::light(),
+            PanelMode::ModelsPopup,
+            &State::default(),
+            Models {
+                active: Some(ds.into()),
+                provider: Some("deepinfra".into()),
+                fetched: true,
+            },
+            None,
+            vec!["x/a".into(), "x/b".into(), ds.into()],
+        );
+        // As at startup: the cached catalog arrives after the panel is built.
+        app.providers = cat(&[(ds, &["alibaba", "deepinfra"])]);
+        app.select_active();
+        assert_eq!(
+            app.cursor_key(),
+            Some((ds.into(), Some("deepinfra".into())))
+        );
+
+        // A model list that gains a row above the cursor keeps it on the same model.
+        app.list.select(Some(1));
+        app.set_catalog(vec!["x/a".into(), "x/new".into(), "x/b".into(), ds.into()]);
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            PanelAction::SelectModel("x/b".into(), None)
+        );
+
+        // A provider that moves from last to the middle keeps the cursor on its row.
+        app.select_active();
+        app.set_providers(cat(&[(ds, &["alibaba", "deepinfra", "vertex"])]));
+        assert_eq!(
+            app.cursor_key(),
+            Some((ds.into(), Some("deepinfra".into())))
+        );
+
+        // The catalog fetch fails: no provider choices, but the pin still shows and stays.
+        assert_eq!(app.on_providers(None), None);
+        assert_eq!(app.rows().len(), 4, "no child rows");
+        assert_eq!(app.cursor_key(), Some((ds.into(), None)));
+        assert!(app.is_row_active(&ModelRow::Model(ds.into())));
+        assert_eq!(app.via().unwrap().0, "deepinfra 固定");
+        let out = render_panel(&mut app, 60, 22);
+        assert!(!out.contains("├") && !out.contains("自動"), "{out}");
+        assert!(out.contains("deepinfra 固定"), "{out}");
+
+        // A fresh catalog that still lists it keeps the pin; one that dropped it unpins.
+        assert_eq!(
+            app.on_providers(Some(cat(&[(ds, &["alibaba", "deepinfra"])]))),
+            None
+        );
+        assert_eq!(app.cursor_key(), Some((ds.into(), None)));
+        let unpinned = app.on_providers(Some(cat(&[(ds, &["alibaba", "vertex"])])));
+        assert_eq!(unpinned.unwrap().provider, None);
     }
 
     #[test]
