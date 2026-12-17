@@ -1,6 +1,8 @@
-//! Lolipop! AI Gateway client. Only `GET /v1/key` and `GET /v1/models`.
+//! Lolipop! AI Gateway client. Only `GET /v1/key`, `GET /v1/models`, and the public
+//! catalog `GET /api/models` (for which providers serve each model).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -396,6 +398,93 @@ pub fn models(base: &str, key: &str) -> std::result::Result<Vec<String>, Gateway
         .collect())
 }
 
+/// Which providers serve each model with no key of the user's own: model name ->
+/// provider names, in catalog order (the order the gateway tries them in).
+pub type Providers = BTreeMap<String, Vec<String>>;
+
+#[derive(Deserialize)]
+struct Catalog {
+    models: Vec<CatalogModel>,
+}
+
+#[derive(Deserialize)]
+struct CatalogModel {
+    name: String,
+    #[serde(default)]
+    deployments: Vec<Deployment>,
+}
+
+#[derive(Deserialize)]
+struct Deployment {
+    provider: String,
+    #[serde(rename = "credentialMode")]
+    credential_mode: Option<String>,
+}
+
+/// A provider name we can put in front of a model ID (`vertex`, `deepinfra`, ...).
+pub fn is_valid_provider(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 32
+        && p.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `/v1/models` lists Claude by short IDs (`claude-opus-5-5`); the catalog and a provider
+/// prefix need the full `anthropic/claude-opus-5-5`.
+pub fn canonical_model_id(id: &str) -> String {
+    if !id.contains('/') && id.to_ascii_lowercase().starts_with("claude-") {
+        format!("anthropic/{id}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// `<provider>/<vendor>/<model>`, which pins the request to that provider.
+pub fn routed_model_id(id: &str, provider: &str) -> String {
+    format!("{provider}/{}", canonical_model_id(id))
+}
+
+/// The providers serving `id` (a `/v1/models` ID); empty when the catalog does not list it.
+pub fn providers_for<'a>(providers: &'a Providers, id: &str) -> &'a [String] {
+    providers
+        .get(id)
+        .or_else(|| providers.get(&canonical_model_id(id)))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Unauthenticated `GET /api/models`, keeping only `credentialMode: platform` deployments
+/// (BYOK-only providers would fail with 403 without the user's own provider key).
+pub fn providers(base: &str) -> std::result::Result<Providers, GatewayError> {
+    let res = shared_agent()
+        .get(format!("{base}/api/models"))
+        .header(
+            "User-Agent",
+            concat!("lolipoper/", env!("CARGO_PKG_VERSION")),
+        )
+        .call();
+    let bytes = read_response_bytes(res).map_err(|(e, _)| e)?;
+    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| GatewayError::Http(0))?;
+    let mut out = Providers::new();
+    for m in catalog.models {
+        if !is_valid_model_id(&m.name) {
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for d in m.deployments {
+            if d.credential_mode.as_deref() == Some("platform")
+                && is_valid_provider(&d.provider)
+                && !names.contains(&d.provider)
+            {
+                names.push(d.provider);
+            }
+        }
+        if !names.is_empty() {
+            out.insert(m.name, names);
+        }
+    }
+    Ok(out)
+}
+
 const JST: UtcOffset = match UtcOffset::from_hms(9, 0, 0) {
     Ok(offset) => offset,
     Err(_) => unreachable!(),
@@ -645,6 +734,45 @@ mod tests {
         assert!(!is_valid_model_id("--dangerously-skip-permissions"));
         assert!(!is_valid_model_id("-m"));
         assert!(is_valid_model_id("openai/gpt-6-sol"));
+    }
+
+    #[test]
+    fn providers_keep_platform_only_in_catalog_order() {
+        let (base, rx) = mock::serve(
+            1,
+            200,
+            r#"{"models":[
+              {"name":"anthropic/claude-opus-5-5","providers":["anthropic","vertex"],"deployments":[
+                {"provider":"vertex","credentialMode":"platform"},
+                {"provider":"anthropic","credentialMode":"project"},
+                {"provider":"vertex","credentialMode":"project"}]},
+              {"name":"deepseek/deepseek-v4-1-flash-1214","deployments":[
+                {"provider":"alibaba","credentialMode":"platform"},
+                {"provider":"deepinfra","credentialMode":"platform"}]},
+              {"name":"openai/gpt-5-4","deployments":[{"provider":"openai","credentialMode":"project"}]},
+              {"name":"x/bad","deployments":[{"provider":"Bad/Name","credentialMode":"platform"}]}
+            ],"aliases":[]}"#,
+        );
+        let p = providers(&base).unwrap();
+        assert_eq!(rx.recv().unwrap(), "", "no Authorization header");
+        assert_eq!(providers_for(&p, "claude-opus-5-5"), ["vertex"]);
+        assert_eq!(
+            providers_for(&p, "deepseek/deepseek-v4-1-flash-1214"),
+            ["alibaba", "deepinfra"]
+        );
+        assert!(providers_for(&p, "openai/gpt-5-4").is_empty(), "BYOK only");
+        assert!(providers_for(&p, "x/bad").is_empty());
+        assert_eq!(
+            routed_model_id("claude-opus-5-5", "vertex"),
+            "vertex/anthropic/claude-opus-5-5"
+        );
+        assert_eq!(
+            routed_model_id("openai/gpt-5-4", "bedrock"),
+            "bedrock/openai/gpt-5-4"
+        );
+
+        let (base, _rx) = mock::serve(1, 200, r#"{"unexpected":true}"#);
+        assert_eq!(providers(&base), Err(GatewayError::Http(0)));
     }
 
     #[test]

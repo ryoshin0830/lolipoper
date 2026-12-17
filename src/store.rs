@@ -3,7 +3,7 @@
 //! Model choices live in `models-state.json`, caches in `*-cache.json`.
 //! Secrets live in the macOS Keychain or, elsewhere, in a 0600 file.
 
-use crate::gateway::{GatewayError, KeyInfo};
+use crate::gateway::{self, GatewayError, KeyInfo, Providers};
 use crate::{Result, SecretString, t};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -298,9 +298,25 @@ pub struct Models {
     /// Reads legacy `claude` field from pre-v2 `models-state.json` transparently.
     #[serde(default, alias = "claude")]
     pub active: Option<String>,
+    /// Provider pinned for `active` (`None`: the gateway picks, as before). Only one
+    /// (model, provider) pair is kept: picking another model clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// True once `/v1/models` has succeeded at least once for the current setup.
     #[serde(default)]
     pub fetched: bool,
+}
+
+impl Models {
+    /// The model ID handed to the harnesses: `active`, or `<provider>/<vendor>/<model>`
+    /// when a provider is pinned.
+    pub fn routed(&self) -> Option<String> {
+        let id = self.active.as_deref()?;
+        Some(match self.provider.as_deref() {
+            Some(p) if gateway::is_valid_provider(p) => gateway::routed_model_id(id, p),
+            _ => id.to_string(),
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -542,6 +558,14 @@ pub fn load_models_cache(dir: &Path) -> Vec<String> {
 
 pub fn save_models_cache(dir: &Path, models: &[String]) -> Result<()> {
     write_json(&dir.join("models-cache.json"), models)
+}
+
+pub fn load_providers_cache(dir: &Path) -> Providers {
+    read_json(&dir.join("providers-cache.json")).unwrap_or_default()
+}
+
+pub fn save_providers_cache(dir: &Path, p: &Providers) -> Result<()> {
+    write_json(&dir.join("providers-cache.json"), p)
 }
 
 pub fn load_status_cache(dir: &Path) -> Option<StatusCache> {
@@ -1075,6 +1099,7 @@ pub mod tests {
 
         let m = Models {
             active: Some("claude-opus-5-5".into()),
+            provider: None,
             fetched: true,
         };
         save_models(&dir, &m).unwrap();
@@ -1090,6 +1115,7 @@ pub mod tests {
             load_models(&dir),
             Models {
                 active: Some("claude-sonnet-5-5".into()),
+                provider: None,
                 fetched: true,
             }
         );
