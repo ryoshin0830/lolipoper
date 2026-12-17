@@ -78,10 +78,12 @@ struct PollSchedule {
 }
 
 impl PollSchedule {
-    fn new(now: Instant, has_cached_models: bool) -> Self {
+    /// Providers only come with the models fetch, so a missing providers cache fetches now
+    /// even when the launcher just wrote `models-cache.json`.
+    fn new(now: Instant, has_cached_models: bool, has_cached_providers: bool) -> Self {
         Self {
             next_key_at: now,
-            next_models_at: if has_cached_models {
+            next_models_at: if has_cached_models && has_cached_providers {
                 now + Duration::from_secs(600)
             } else {
                 now
@@ -2543,7 +2545,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let mut last_mgmt_mtime: Option<SystemTime> = store::file_mtime(&mgmt_cache_path);
 
     let (tx, rx) = mpsc::channel::<PanelMsg>();
-    let mut sched = PollSchedule::new(Instant::now(), has_cached_models);
+    let mut sched = PollSchedule::new(Instant::now(), has_cached_models, !app.providers.is_empty());
     if fresh_status {
         sched.next_key_at = Instant::now() + jittered(60, store::now_unix());
     }
@@ -2859,9 +2861,20 @@ mod tests {
     }
 
     #[test]
+    fn poll_schedule_fetches_models_now_unless_both_caches_exist() {
+        let now = Instant::now();
+        assert_eq!(
+            PollSchedule::new(now, true, true).next_models_at,
+            now + Duration::from_secs(600)
+        );
+        assert_eq!(PollSchedule::new(now, true, false).next_models_at, now);
+        assert_eq!(PollSchedule::new(now, false, true).next_models_at, now);
+    }
+
+    #[test]
     fn poll_schedule_stops_on_auth_and_backs_off() {
         let now = Instant::now();
-        let mut s = PollSchedule::new(now, true);
+        let mut s = PollSchedule::new(now, true, true);
         s.on_key_err(now, &GatewayError::Network(false), 42);
         assert!((48..=72).contains(&s.next_key_at.duration_since(now).as_secs()));
         s.on_key_err(now, &GatewayError::Network(false), 42);
