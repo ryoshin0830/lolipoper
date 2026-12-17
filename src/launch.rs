@@ -37,7 +37,7 @@ const CLAUDE_MODEL_VARS: [&str; 5] = [
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
 ];
 
-pub const CLIS: [&str; 3] = ["claude", "codex", "pi"];
+pub const CLIS: [&str; 4] = ["claude", "codex", "pi", "dsh"];
 const PANEL_SIDEBAR_LABEL: &str = "lolipoper";
 /// Legacy v1 pane labels kept solely so upgrading from v1 replaces old panes cleanly.
 const LEGACY_PANEL_LABELS: [&str; 2] = ["Gateway", "Models"];
@@ -364,6 +364,7 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
         )?;
     }
     ensure_pi_base_url(dir);
+    let _ = refresh_dsh(dir, store::load_models(dir).active.as_deref());
     let exec_shell = write_shell_rc_and_exec(dir, user_shell)?;
     let shell = bin.join("shell");
     let shims_q = sq(&shims.to_string_lossy());
@@ -579,8 +580,49 @@ pub fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()>
     Ok(())
 }
 
+/// Writes `dsh/cordis.patch.yml` (`DSH_HOME` for the dsh shim). JSON is valid YAML.
+/// The home layer outranks dsh's per-profile layer, so the active model here wins
+/// over one picked in `dsh web`.
+pub fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
+    let ids: Vec<_> = ids
+        .iter()
+        .filter(|id| gateway::is_valid_model_id(id))
+        .collect();
+    let models: Vec<_> = ids
+        .iter()
+        .map(|id| serde_json::json!({ "id": id, "maxTokens": 8192 }))
+        .collect();
+    let mut patch = vec![
+        serde_json::json!({ "id": "llm-pi-ai", "config": { "providers": { "lolipop": {
+            "displayName": "Lolipop! AI Gateway",
+            "apiKeyEnv": "LOLIPOP_API_KEY",
+            "api": "openai-completions",
+            "baseURL": format!("{}/v1", gateway::base_url()),
+            "compat": { "maxTokensField": "max_tokens" },
+            "models": models,
+        }}}}),
+    ];
+    if let Some(m) = default
+        .filter(|m| ids.iter().any(|i| i == m))
+        .or(ids.first().map(|s| s.as_str()))
+    {
+        patch.push(serde_json::json!({ "id": "agent-default-model",
+            "config": { "provider": "lolipop", "model": m } }));
+    }
+    store::write_json(&dir.join("dsh").join("cordis.patch.yml"), &patch)
+}
+
+/// Rewrites an existing dsh patch from the cached model list (new default or base URL).
+fn refresh_dsh(dir: &Path, default: Option<&str>) -> Result<()> {
+    if !dir.join("dsh").join("cordis.patch.yml").exists() {
+        return Ok(());
+    }
+    write_dsh(dir, &store::load_models_cache(dir), default)
+}
+
 /// Applies the single active model strictly inside `~/.config/lolipoper/`
-/// (`models-state.json` + `pi/settings.json`). Never touches `~/.claude`, `~/.codex`, `~/.pi`, or `state.json`.
+/// (`models-state.json`, `pi/settings.json`, `dsh/cordis.patch.yml`).
+/// Never touches `~/.claude`, `~/.codex`, `~/.pi`, `~/.dsh`, or `state.json`.
 pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
     if let Some(id) = models.active.as_deref()
         && !gateway::is_valid_model_id(id)
@@ -590,6 +632,7 @@ pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
     store::save_models(dir, models)?;
     if let Some(id) = models.active.as_deref() {
         write_pi_default(dir, id, None)?;
+        refresh_dsh(dir, Some(id))?;
     }
     Ok(())
 }
@@ -609,6 +652,7 @@ pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), Gatew
     };
     let _ = store::save_models(dir, &merged);
     let _ = write_pi(dir, &ids, merged.active.as_deref());
+    let _ = write_dsh(dir, &ids, merged.active.as_deref());
     Ok(())
 }
 
@@ -1712,6 +1756,7 @@ fn install_hint(cli: &str) -> String {
     let how = match cli {
         "claude" => "curl -fsSL https://claude.ai/install.sh | bash",
         "codex" => "npm install -g @openai/codex",
+        "dsh" => "npm install -g @deepseek-ai/dsh",
         _ => "curl -fsSL https://pi.dev/install.sh | sh",
     };
     if is_ja() {
@@ -2056,6 +2101,12 @@ fn shim_command(
                 );
             }
         }
+        "dsh" => {
+            // Keep a personal DeepSeek account out of the gateway session.
+            cmd.env_remove("DEEPSEEK_API_KEY")
+                .env("DSH_HOME", dir.join("dsh"))
+                .env("LOLIPOP_API_KEY", key);
+        }
         "codex" => {
             for var in CODEX_STRIP_ENVS {
                 cmd.env_remove(var);
@@ -2149,6 +2200,7 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
             warn_claude_settings_conflict();
             store::get_secret(dir, id)?
         }
+        "dsh" => store::get_secret(dir, id)?,
         _ => SecretString::default(),
     };
     let mut cmd = shim_command(cli, &real, dir, &key, &models, args, |k| {
@@ -2534,6 +2586,29 @@ mod tests {
             |_| None,
         );
         assert_eq!(pi_sub.get_args().count(), 0);
+
+        let dsh = shim_command(
+            "dsh",
+            Path::new("/bin/dsh"),
+            Path::new("/d"),
+            "k",
+            &m,
+            &["web".into()],
+            |_| None,
+        );
+        let dsh_envs: Vec<_> = dsh
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(dsh_envs.contains(&("DEEPSEEK_API_KEY".into(), None)));
+        assert!(dsh_envs.contains(&("DSH_HOME".into(), Some("/d/dsh".into()))));
+        assert!(dsh_envs.contains(&("LOLIPOP_API_KEY".into(), Some("k".into()))));
+        assert_eq!(dsh.get_args().count(), 0);
     }
 
     #[test]
@@ -2722,6 +2797,43 @@ mod tests {
             prepare_codex_catalog(&fake, &dir, "claude-opus-5-5", CODEX_PROBE_TIMEOUT).is_none()
         );
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dsh_patch_lists_models_and_follows_active_model() {
+        let dir = store::tests::tmpdir("dsh");
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(dir.join("dsh").join("cordis.patch.yml")).unwrap())
+                .unwrap()
+        };
+        let all = ids(&["a", "b", "bad id"]);
+        write_dsh(&dir, &all, Some("b")).unwrap();
+        let p = read();
+        let prov = &p[0]["config"]["providers"]["lolipop"];
+        assert_eq!(p[0]["id"], "llm-pi-ai");
+        assert_eq!(prov["apiKeyEnv"], "LOLIPOP_API_KEY");
+        assert_eq!(prov["api"], "openai-completions");
+        assert_eq!(prov["baseURL"], format!("{}/v1", gateway::base_url()));
+        assert_eq!(prov["compat"]["maxTokensField"], "max_tokens");
+        assert_eq!(
+            prov["models"],
+            serde_json::json!([{"id":"a","maxTokens":8192},{"id":"b","maxTokens":8192}])
+        );
+        assert_eq!(
+            p[1],
+            serde_json::json!({"id":"agent-default-model","config":{"provider":"lolipop","model":"b"}})
+        );
+        write_dsh(&dir, &all, Some("gone")).unwrap();
+        assert_eq!(read()[1]["config"]["model"], "a");
+
+        store::save_models_cache(&dir, &all).unwrap();
+        let m = Models {
+            active: Some("b".into()),
+            fetched: true,
+        };
+        apply_models(&dir, &m).unwrap();
+        assert_eq!(read()[1]["config"]["model"], "b");
         fs::remove_dir_all(dir).unwrap();
     }
 
