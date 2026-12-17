@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/ryoshin0830/lolipoper/compare/v0.4.1...v0.5.0) (2026-12-17)
+
+
+### Features
+
+* **dsh:** route DeepSeek Harness (dsh) through the gateway ([#21](https://github.com/ryoshin0830/lolipoper/issues/21)) ([ef59d6a](https://github.com/ryoshin0830/lolipoper/commit/ef59d6a8c72dab3575117586edb3c2c63eb03a3b)), closes [#19](https://github.com/ryoshin0830/lolipoper/issues/19)
+
 ## [0.4.1](https://github.com/ryoshin0830/lolipoper/compare/v0.4.0...v0.4.1) (2026-12-17)
 
 
