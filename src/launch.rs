@@ -580,9 +580,14 @@ pub fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()>
     Ok(())
 }
 
-/// Writes `dsh/cordis.patch.yml` (`DSH_HOME` for the dsh shim). JSON is valid YAML.
-/// The home layer outranks dsh's per-profile layer, so the active model here wins
-/// over one picked in `dsh web`.
+/// lolipoper's dsh patch, passed by the shim as a `--patch` overlay. dsh never writes
+/// overlays (its web settings write the profile or `$DSH_HOME/cordis.patch.yml`, as YAML),
+/// and overlays outrank both, so this file stays lolipoper's own JSON (valid YAML).
+fn dsh_patch_path(dir: &Path) -> PathBuf {
+    dir.join("dsh").join("lolipoper.patch.yml")
+}
+
+/// Writes the dsh patch: every gateway model and the active one as the default.
 fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
     let ids: Vec<_> = ids
         .iter()
@@ -609,11 +614,11 @@ fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
         patch.push(serde_json::json!({ "id": "agent-default-model",
             "config": { "provider": "lolipop", "model": m } }));
     }
-    store::write_json(&dir.join("dsh").join("cordis.patch.yml"), &patch)
+    store::write_json(&dsh_patch_path(dir), &patch)
 }
 
 /// Writes the dsh patch for the saved active model (`models-state.json`), with `ids` or,
-/// when `None`, the model list already in the patch (missing/unreadable patch: no-op).
+/// when `None`, the model list already in the patch (no patch yet: no-op; unreadable: error).
 /// Locked so a model pick and a list refresh in another process never land out of order.
 pub fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
     let lock = store::open_lock(dir, "dsh.lock")?;
@@ -621,17 +626,15 @@ pub fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
     let ids = match ids {
         Some(ids) => ids.to_vec(),
         None => {
-            let path = dir.join("dsh").join("cordis.patch.yml");
-            let Some(v) = store::read_json::<serde_json::Value>(&path) else {
+            let path = dsh_patch_path(dir);
+            if !path.exists() {
                 return Ok(());
-            };
-            let Some(models) = v
-                .pointer("/0/config/providers/lolipop/models")
+            }
+            store::read_json::<serde_json::Value>(&path)
+                .as_ref()
+                .and_then(|v| v.pointer("/0/config/providers/lolipop/models"))
                 .and_then(|m| m.as_array())
-            else {
-                return Ok(());
-            };
-            models
+                .ok_or_else(|| format!("unreadable dsh patch: {}", path.display()))?
                 .iter()
                 .filter_map(|m| m["id"].as_str().map(String::from))
                 .collect()
@@ -641,7 +644,7 @@ pub fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
 }
 
 /// Applies the single active model strictly inside `~/.config/lolipoper/`
-/// (`models-state.json`, `pi/settings.json`, `dsh/cordis.patch.yml`).
+/// (`models-state.json`, `pi/settings.json`, `dsh/lolipoper.patch.yml`).
 /// Never touches `~/.claude`, `~/.codex`, `~/.pi`, `~/.dsh`, or `state.json`.
 pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
     if let Some(id) = models.active.as_deref()
@@ -2196,6 +2199,23 @@ fn shim_command(
     cmd
 }
 
+/// Inserts `--patch <patch>` right after dsh's profile name (`dsh web` = `dsh --profile web`);
+/// before it dsh would read the profile as an app argument, after it as the app's option.
+fn dsh_args(patch: &Path, args: &[String]) -> Vec<String> {
+    let at = match args.first().map(String::as_str) {
+        Some("--profile") if args.len() > 1 => 2,
+        Some(a) if a.starts_with("--profile=") => 1,
+        Some(a) if !a.starts_with('-') && a != "plugin" => 1,
+        _ => return args.to_vec(),
+    };
+    let mut out = args.to_vec();
+    out.splice(
+        at..at,
+        ["--patch".into(), patch.to_string_lossy().into_owned()],
+    );
+    out
+}
+
 pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
     let Some(real) = find_real(cli, dir) else {
         eprintln!("{}", install_hint(cli));
@@ -2222,6 +2242,12 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
         }
         "dsh" => store::get_secret(dir, id)?,
         _ => SecretString::default(),
+    };
+    let patch = dsh_patch_path(dir);
+    let args = &if cli == "dsh" && patch.exists() {
+        dsh_args(&patch, args)
+    } else {
+        args.to_vec()
     };
     let mut cmd = shim_command(cli, &real, dir, &key, &models, args, |k| {
         std::env::var(k).ok()
@@ -2629,6 +2655,29 @@ mod tests {
         assert!(dsh_envs.contains(&("DSH_HOME".into(), Some("/d/dsh".into()))));
         assert!(dsh_envs.contains(&("LOLIPOP_API_KEY".into(), Some("k".into()))));
         assert_eq!(dsh.get_args().count(), 0);
+
+        let p = Path::new("/d/dsh/lolipoper.patch.yml");
+        let a = |v: &[&str]| dsh_args(p, &ids(v));
+        let pp = "/d/dsh/lolipoper.patch.yml";
+        assert_eq!(
+            a(&["web", "--no-open"]),
+            ids(&["web", "--patch", pp, "--no-open"])
+        );
+        assert_eq!(
+            a(&["--profile", "headless", "hi"]),
+            ids(&["--profile", "headless", "--patch", pp, "hi"])
+        );
+        assert_eq!(
+            a(&["--profile=web"]),
+            ids(&["--profile=web", "--patch", pp])
+        );
+        for keep in [
+            &[][..],
+            &["--version"],
+            &["plugin", "--profile", "web", "add", "x"],
+        ] {
+            assert_eq!(a(keep), ids(keep));
+        }
     }
 
     #[test]
@@ -2824,8 +2873,7 @@ mod tests {
     fn dsh_patch_lists_models_and_follows_active_model() {
         let dir = store::tests::tmpdir("dsh");
         let read = || -> serde_json::Value {
-            serde_json::from_slice(&fs::read(dir.join("dsh").join("cordis.patch.yml")).unwrap())
-                .unwrap()
+            serde_json::from_slice(&fs::read(dsh_patch_path(&dir)).unwrap()).unwrap()
         };
         let all = ids(&["a", "b", "bad id"]);
         write_dsh(&dir, &all, Some("b")).unwrap();
@@ -2868,13 +2916,24 @@ mod tests {
             "c"
         );
 
-        // An unreadable patch is left alone instead of being emptied.
-        fs::write(dir.join("dsh").join("cordis.patch.yml"), "garbage").unwrap();
-        sync_dsh(&dir, None).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.join("dsh").join("cordis.patch.yml")).unwrap(),
-            "garbage"
-        );
+        // `dsh web` saved settings: it rewrites its home patch as block YAML. A later pick
+        // still updates lolipoper's overlay, and the home patch is left as dsh wrote it.
+        let home = dir.join("dsh").join("cordis.patch.yml");
+        let web = "- id: agent-default-model\n  config:\n    provider: lolipop\n    model: a\n";
+        fs::write(&home, web).unwrap();
+        let m = Models {
+            active: Some("c".into()),
+            fetched: true,
+        };
+        apply_models(&dir, &m).unwrap();
+        assert_eq!(read()[1]["config"]["model"], "c");
+        assert_eq!(fs::read_to_string(&home).unwrap(), web);
+
+        // An unreadable overlay is an error, not a silent no-op, and is left alone.
+        fs::write(dsh_patch_path(&dir), "garbage").unwrap();
+        assert!(sync_dsh(&dir, None).is_err());
+        assert!(apply_models(&dir, &m).is_err());
+        assert_eq!(fs::read_to_string(dsh_patch_path(&dir)).unwrap(), "garbage");
         fs::remove_dir_all(dir).unwrap();
     }
 
