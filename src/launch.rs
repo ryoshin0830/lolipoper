@@ -1862,7 +1862,7 @@ fn install_hint(cli: &str) -> String {
     let how = match cli {
         "claude" => "curl -fsSL https://claude.ai/install.sh | bash",
         "codex" => "npm install -g @openai/codex",
-        "dsh" => "npm install -g @deepseek-ai/dsh",
+        "dsh" => "npm install -g @deepseek-ai/dsh@latest",
         _ => "curl -fsSL https://pi.dev/install.sh | sh",
     };
     if is_ja() {
