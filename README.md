@@ -2,9 +2,9 @@
 
 > ロリポップ！AIゲートウェイの利用者による非公式ツールです。 / An unofficial tool made by a Lolipop! AI Gateway user.
 
-lolipoper は、ロリポップ！AIゲートウェイの API キーを選んで、端末ワークスペース管理ツール [herdr](https://github.com/herdrdev/herdr) を起動するランチャーです。その中で `claude` / `codex` / `pi` / `dsh` を打つと、自動でゲートウェイ経由になります。`dsh` は `dsh web` で使います。
+lolipoper は、ロリポップ！AIゲートウェイの API キーを選んで、端末ワークスペース管理ツール [herdr](https://github.com/herdrdev/herdr) を起動するランチャーです。その中で `claude` / `codex` / `pi` / `dsh` を打つと、自動でゲートウェイ経由になります。`dsh` は `dsh web` で使います。ゲートウェイの設定と既定のモデルは lolipoper が決めるので、`dsh web` の設定画面では変えられません。既定のモデルは `Ctrl+B m` で選びます。会話ごとのモデルは画面で選べます。
 
-lolipoper is a launcher: pick a Lolipop! AI Gateway API key, and it opens [herdr](https://github.com/herdrdev/herdr). Inside it, `claude`, `codex`, `pi` and `dsh` talk to the gateway automatically. Use dsh as `dsh web`.
+lolipoper is a launcher: pick a Lolipop! AI Gateway API key, and it opens [herdr](https://github.com/herdrdev/herdr). Inside it, `claude`, `codex`, `pi` and `dsh` talk to the gateway automatically. Use dsh as `dsh web`. lolipoper sets the gateway provider and default model, so the `dsh web` settings cannot change them; pick the default with `Ctrl+B m`. You can still pick a model per chat in the web UI.
 
 ## Install
 
