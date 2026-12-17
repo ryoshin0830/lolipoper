@@ -1,8 +1,6 @@
 # lolipoper
 
-> **ロリポップ！AIゲートウェイの利用者による非公式ツールです。** 運営会社とは関係がなく、公式のサポートはありません。
->
-> **An unofficial tool made by a user of Lolipop! AI Gateway.** It is not affiliated with or supported by the gateway's operator.
+> ロリポップ！AIゲートウェイの利用者による非公式ツールです。 / An unofficial tool made by a Lolipop! AI Gateway user.
 
 lolipoper は、ロリポップ！AIゲートウェイの API キーを選んで、端末ワークスペース管理ツール [herdr](https://github.com/herdrdev/herdr) を起動するランチャーです。その中で `claude` / `codex` / `pi` を打つと、自動でゲートウェイ経由になります。
 
