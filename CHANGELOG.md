@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/ryoshin0830/lolipoper/compare/v0.5.0...v0.6.0) (2026-12-18)
+
+
+### Features
+
+* **models:** pick which gateway provider serves the active model ([#24](https://github.com/ryoshin0830/lolipoper/issues/24)) ([d78f4d0](https://github.com/ryoshin0830/lolipoper/commit/d78f4d0f9cd69e64ddd6633626402dbab31c586c))
+
 ## [0.5.0](https://github.com/ryoshin0830/lolipoper/compare/v0.4.1...v0.5.0) (2026-12-17)
 
 
