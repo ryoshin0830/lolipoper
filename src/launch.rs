@@ -68,13 +68,42 @@ pub fn pick_models(ids: &[String]) -> Models {
     let active = choose(CLAUDE_DEFAULT, "claude-", ids).or_else(|| ids.first().cloned());
     Models {
         active,
+        provider: None,
         fetched: !ids.is_empty(),
     }
 }
 
+/// Also true with a provider in front (`vertex/anthropic/claude-opus-5-5`).
 pub fn is_claude_model(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
-    lower.starts_with("claude-") || lower.starts_with("anthropic/")
+    lower.starts_with("claude-") || lower.split('/').any(|s| s == "anthropic")
+}
+
+/// Model IDs to list for pi and dsh: the gateway's, plus the routed active ID right after
+/// its model (a pinned provider makes an ID the gateway does not list).
+fn harness_ids(ids: &[String], m: &Models) -> Vec<String> {
+    let mut out: Vec<String> = ids
+        .iter()
+        .filter(|id| gateway::is_valid_model_id(id))
+        .cloned()
+        .collect();
+    if let Some(r) = m.routed().filter(|r| gateway::is_valid_model_id(r))
+        && !out.contains(&r)
+        && let Some(at) = m
+            .active
+            .as_deref()
+            .and_then(|a| out.iter().position(|i| i == a))
+    {
+        out.insert(at + 1, r);
+    }
+    out
+}
+
+/// True for IDs lolipoper routed itself. ponytail: gateway IDs have at most one `/`
+/// (`vendor/model`), so a second one is a provider prefix; read the list from
+/// `models-cache.json` instead if the gateway ever lists deeper IDs.
+fn is_routed(id: &str) -> bool {
+    id.matches('/').count() >= 2
 }
 
 fn hash_stream(
@@ -552,12 +581,38 @@ fn write_pi_default(dir: &Path, model: &str, served_ids: Option<&[String]>) -> R
 
 /// Writes `pi/models.json` (with `maxTokens: 8192`, P1-7) and ensures `pi/settings.json`
 /// has a valid default model.
-pub fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
+pub fn write_pi(dir: &Path, ids: &[String], m: &Models) -> Result<()> {
+    let ids = harness_ids(ids, m);
+    write_pi_models(dir, &ids)?;
+    if let Some(d) = m
+        .routed()
+        .filter(|d| gateway::is_valid_model_id(d))
+        .or(ids.first().cloned())
+    {
+        write_pi_default(dir, &d, Some(&ids))?;
+    }
+    Ok(())
+}
+
+/// The gateway model IDs in `pi/models.json` (`None` if there is none yet).
+fn pi_model_ids(dir: &Path) -> Option<Vec<String>> {
+    let v = store::read_json::<serde_json::Value>(&dir.join("pi").join("models.json"))?;
+    let ids = v
+        .pointer("/providers/lolipop/models")?
+        .as_array()?
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| !is_routed(id))
+        .map(String::from)
+        .collect();
+    Some(ids)
+}
+
+fn write_pi_models(dir: &Path, ids: &[String]) -> Result<()> {
     let pi = dir.join("pi");
     let me = dir.join("bin").join("lolipoper");
     let models: Vec<_> = ids
         .iter()
-        .filter(|id| gateway::is_valid_model_id(id))
         .map(|id| serde_json::json!({ "id": id, "maxTokens": 8192 }))
         .collect();
     let json = serde_json::json!({
@@ -570,14 +625,7 @@ pub fn write_pi(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()>
             "models": models,
         }}
     });
-    store::write_json(&pi.join("models.json"), &json)?;
-    if let Some(m) = default
-        .filter(|m| gateway::is_valid_model_id(m))
-        .or(ids.first().map(String::as_str))
-    {
-        write_pi_default(dir, m, Some(ids))?;
-    }
-    Ok(())
+    store::write_json(&pi.join("models.json"), &json)
 }
 
 /// lolipoper's dsh patch, passed by the shim as a `--patch` overlay. dsh never writes
@@ -588,11 +636,9 @@ fn dsh_patch_path(dir: &Path) -> PathBuf {
 }
 
 /// Writes the dsh patch: every gateway model and the active one as the default.
-fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
-    let ids: Vec<_> = ids
-        .iter()
-        .filter(|id| gateway::is_valid_model_id(id))
-        .collect();
+fn write_dsh(dir: &Path, ids: &[String], m: &Models) -> Result<()> {
+    let ids = harness_ids(ids, m);
+    let default = m.routed();
     let models: Vec<_> = ids
         .iter()
         .map(|id| serde_json::json!({ "id": id, "maxTokens": 8192 }))
@@ -608,6 +654,7 @@ fn write_dsh(dir: &Path, ids: &[String], default: Option<&str>) -> Result<()> {
         }}}}),
     ];
     if let Some(m) = default
+        .as_deref()
         .filter(|m| ids.iter().any(|i| i == m))
         .or(ids.first().map(|s| s.as_str()))
     {
@@ -630,7 +677,7 @@ pub fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
             None => return Ok(()),
         },
     };
-    write_dsh(dir, &ids, store::load_models(dir).active.as_deref())
+    write_dsh(dir, &ids, &store::load_models(dir))
 }
 
 /// The model list in the dsh patch: `None` if there is no patch yet, an error if unreadable.
@@ -645,7 +692,9 @@ fn dsh_patch_ids(dir: &Path) -> Result<Option<Vec<String>>> {
         .and_then(|m| m.as_array())
         .ok_or_else(|| format!("unreadable dsh patch: {}", path.display()))?
         .iter()
-        .filter_map(|m| m["id"].as_str().map(String::from))
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| !is_routed(id))
+        .map(String::from)
         .collect();
     Ok(Some(ids))
 }
@@ -654,16 +703,40 @@ fn dsh_patch_ids(dir: &Path) -> Result<Option<Vec<String>>> {
 /// (`models-state.json`, `pi/settings.json`, `dsh/lolipoper.patch.yml`).
 /// Never touches `~/.claude`, `~/.codex`, `~/.pi`, `~/.dsh`, or `state.json`.
 pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
-    if let Some(id) = models.active.as_deref()
-        && !gateway::is_valid_model_id(id)
+    if let Some(id) = models.routed()
+        && !gateway::is_valid_model_id(&id)
     {
         return Err(format!("invalid model id: {id}").into());
     }
     // Fail before saving anything, so a pick is never applied to only some harnesses.
     dsh_patch_ids(dir)?;
+    // A write that fails halfway puts every file back, so no harness moves on alone.
+    let files = [
+        dir.join("models-state.json"),
+        dir.join("pi").join("models.json"),
+        dir.join("pi").join("settings.json"),
+        dsh_patch_path(dir),
+    ];
+    let before: Vec<Option<Vec<u8>>> = files.iter().map(|f| fs::read(f).ok()).collect();
+    let res = write_models(dir, models);
+    if res.is_err() {
+        for (f, b) in files.iter().zip(before) {
+            let _ = match b {
+                Some(b) => store::atomic_write(f, &b, 0o600),
+                None => fs::remove_file(f).map_err(Into::into),
+            };
+        }
+    }
+    res
+}
+
+fn write_models(dir: &Path, models: &Models) -> Result<()> {
     store::save_models(dir, models)?;
-    if let Some(id) = models.active.as_deref() {
-        write_pi_default(dir, id, None)?;
+    if let Some(id) = models.routed() {
+        if let Some(ids) = pi_model_ids(dir) {
+            write_pi_models(dir, &harness_ids(&ids, models))?;
+        }
+        write_pi_default(dir, &id, None)?;
         sync_dsh(dir, None)?;
     }
     Ok(())
@@ -679,11 +752,12 @@ pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), Gatew
         .active
         .filter(|m| gateway::is_valid_model_id(m) && ids.iter().any(|x| x == m));
     let merged = Models {
+        provider: kept.is_some().then_some(prev.provider).flatten(),
         active: kept.or(picked.active),
         fetched: !ids.is_empty(),
     };
     let _ = store::save_models(dir, &merged);
-    let _ = write_pi(dir, &ids, merged.active.as_deref());
+    let _ = write_pi(dir, &ids, &merged);
     let _ = sync_dsh(dir, Some(&ids));
     Ok(())
 }
@@ -1788,7 +1862,7 @@ fn install_hint(cli: &str) -> String {
     let how = match cli {
         "claude" => "curl -fsSL https://claude.ai/install.sh | bash",
         "codex" => "npm install -g @openai/codex",
-        "dsh" => "npm install -g @deepseek-ai/dsh",
+        "dsh" => "npm install -g @deepseek-ai/dsh@latest",
         _ => "curl -fsSL https://pi.dev/install.sh | sh",
     };
     if is_ja() {
@@ -2093,10 +2167,8 @@ fn shim_command(
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Command {
     let mut cmd = Command::new(real);
-    let active = m
-        .active
-        .as_deref()
-        .filter(|s| gateway::is_valid_model_id(s));
+    let routed = m.routed().filter(|s| gateway::is_valid_model_id(s));
+    let active = routed.as_deref();
     match cli {
         "claude" => {
             // Clear competing provider/auth env vars so Claude Code never bypasses
@@ -2283,8 +2355,9 @@ pub fn shim(dir: &Path, cli: &str, args: &[String]) -> Result<()> {
     if cli == "codex"
         && let Some(cat) = explicit_model(args, true)
             .filter(|s| !s.is_empty())
-            .or(models.active.as_deref())
-            .and_then(|m| prepare_codex_catalog(&real, dir, m, CODEX_PROBE_TIMEOUT))
+            .map(String::from)
+            .or(models.routed())
+            .and_then(|m| prepare_codex_catalog(&real, dir, &m, CODEX_PROBE_TIMEOUT))
         && let Some(cat_str) = cat.to_str()
     {
         cmd.args(["-c", &format!("model_catalog_json={}", toml_str(cat_str))]);
@@ -2391,6 +2464,14 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    fn pick(id: &str) -> Models {
+        Models {
+            active: Some(id.into()),
+            provider: None,
+            fetched: true,
+        }
+    }
+
     fn sha256_hex(b: &[u8]) -> String {
         crate::hex_encode(&Sha256::digest(b))
     }
@@ -2494,9 +2575,123 @@ mod tests {
     }
 
     #[test]
+    fn pinned_provider_reaches_every_harness_and_auto_restores_plain_ids() {
+        let vertex = Models {
+            active: Some("claude-opus-5-5".into()),
+            provider: Some("vertex".into()),
+            fetched: true,
+        };
+        let routed = "vertex/anthropic/claude-opus-5-5";
+        assert_eq!(vertex.routed().as_deref(), Some(routed));
+        assert!(is_claude_model(routed));
+        assert!(!is_claude_model("bedrock/openai/gpt-5-4"));
+        let args = |cli: &str| -> Vec<String> {
+            shim_command(
+                cli,
+                Path::new("/bin/x"),
+                Path::new("/d"),
+                "tk",
+                &vertex,
+                &[],
+                |_| None,
+            )
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+        };
+        assert!(args("claude").contains(&format!("--model={routed}")));
+        let codex = args("codex");
+        assert!(codex.contains(&format!("--model={routed}")));
+        assert!(codex.contains(&"web_search=\"disabled\"".to_string()));
+        assert!(args("pi").ends_with(&["--model".into(), routed.into()]));
+        let env = shim_command(
+            "claude",
+            Path::new("/bin/x"),
+            Path::new("/d"),
+            "tk",
+            &vertex,
+            &[],
+            |_| None,
+        )
+        .get_envs()
+        .any(|(k, v)| k == "ANTHROPIC_MODEL" && v.is_some_and(|v| v == routed));
+        assert!(env);
+
+        // pi and dsh list the routed ID right after its model, and a pick back to auto drops it.
+        let dir = store::tests::tmpdir("pin");
+        let all = ids(&["a", "claude-opus-5-5", "openai/gpt-5-4"]);
+        write_pi(&dir, &all, &pick("a")).unwrap();
+        sync_dsh(&dir, Some(&all)).unwrap();
+        apply_models(&dir, &vertex).unwrap();
+        let listed = |path: PathBuf, ptr: &str| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            v.pointer(ptr)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let pi_ids = || {
+            listed(
+                dir.join("pi").join("models.json"),
+                "/providers/lolipop/models",
+            )
+        };
+        let dsh_ids = || listed(dsh_patch_path(&dir), "/0/config/providers/lolipop/models");
+        let with = ids(&["a", "claude-opus-5-5", routed, "openai/gpt-5-4"]);
+        assert_eq!(pi_ids(), with);
+        assert_eq!(dsh_ids(), with);
+        let pi_default = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(dir.join("pi").join("settings.json")).unwrap())
+                .unwrap()
+        };
+        assert_eq!(pi_default()["defaultModel"], routed);
+        let dsh_default = || -> serde_json::Value {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(dsh_patch_path(&dir)).unwrap())
+                .unwrap()[1]["config"]["model"]
+                .clone()
+        };
+        assert_eq!(dsh_default(), routed);
+        // A list refresh keeps the pinned pair.
+        write_pi(&dir, &all, &vertex).unwrap();
+        sync_dsh(&dir, Some(&all)).unwrap();
+        assert_eq!(pi_ids(), with);
+        assert_eq!(pi_default()["defaultModel"], routed);
+
+        // pi's settings cannot be written (after models-state.json and pi/models.json were):
+        // everything is put back, so Claude Code and Codex stay on the pair pi and dsh use.
+        let settings = dir.join("pi").join("settings.json");
+        let aside = dir.join("pi").join("settings.aside");
+        fs::rename(&settings, &aside).unwrap();
+        fs::create_dir(&settings).unwrap();
+        let other = Models {
+            active: Some("openai/gpt-5-4".into()),
+            provider: Some("bedrock".into()),
+            fetched: true,
+        };
+        let failed = apply_models(&dir, &other);
+        fs::remove_dir(&settings).unwrap();
+        fs::rename(&aside, &settings).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(store::load_models(&dir), vertex);
+        assert_eq!(pi_ids(), with);
+        assert_eq!(dsh_default(), routed);
+
+        apply_models(&dir, &pick("claude-opus-5-5")).unwrap();
+        assert_eq!(pi_ids(), all);
+        assert_eq!(dsh_ids(), all);
+        assert_eq!(pi_default()["defaultModel"], "claude-opus-5-5");
+        assert_eq!(dsh_default(), "claude-opus-5-5");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn shims_apply_unified_model_and_strip_competing_envs() {
         let m = Models {
             active: Some("claude-sonnet-5-5".into()),
+            provider: None,
             fetched: true,
         };
         let c = shim_command(
@@ -2597,6 +2792,7 @@ mod tests {
         // Codex with non-Claude model passes raw `/v1/models` ID without disabling web_search.
         let m_oa = Models {
             active: Some("openai/gpt-6-sol".into()),
+            provider: None,
             fetched: true,
         };
         let cx_oa = shim_command(
@@ -2931,7 +3127,7 @@ mod tests {
             serde_json::from_slice(&fs::read(dsh_patch_path(&dir)).unwrap()).unwrap()
         };
         let all = ids(&["a", "b", "bad id"]);
-        write_dsh(&dir, &all, Some("b")).unwrap();
+        write_dsh(&dir, &all, &pick("b")).unwrap();
         let p = read();
         let prov = &p[0]["config"]["providers"]["lolipop"];
         assert_eq!(p[0]["id"], "llm-pi-ai");
@@ -2948,12 +3144,13 @@ mod tests {
             p[1],
             serde_json::json!({"id":"agent-default-model","config":{"provider":"lolipop","model":"b"}})
         );
-        write_dsh(&dir, &all, Some("gone")).unwrap();
+        write_dsh(&dir, &all, &pick("gone")).unwrap();
         assert_eq!(read()[1]["config"]["model"], "a");
 
         // A pick keeps the patch's own model list (no models cache needed).
         let m = Models {
             active: Some("b".into()),
+            provider: None,
             fetched: true,
         };
         apply_models(&dir, &m).unwrap();
@@ -2978,6 +3175,7 @@ mod tests {
         fs::write(&home, web).unwrap();
         let m = Models {
             active: Some("c".into()),
+            provider: None,
             fetched: true,
         };
         apply_models(&dir, &m).unwrap();
@@ -2990,6 +3188,7 @@ mod tests {
         assert!(sync_dsh(&dir, None).is_err());
         let other = Models {
             active: Some("a".into()),
+            provider: None,
             fetched: true,
         };
         assert!(apply_models(&dir, &other).is_err());
@@ -3008,7 +3207,12 @@ mod tests {
         let read = |f: &str| -> serde_json::Value {
             serde_json::from_slice(&fs::read(dir.join("pi").join(f)).unwrap()).unwrap()
         };
-        write_pi(&dir, &ids(&["a", "claude-a", "claude-b"]), Some("claude-a")).unwrap();
+        write_pi(
+            &dir,
+            &ids(&["a", "claude-a", "claude-b"]),
+            &pick("claude-a"),
+        )
+        .unwrap();
         assert_eq!(read("settings.json")["defaultModel"], "claude-a");
         assert_eq!(
             read("models.json")["providers"]["lolipop"]["models"][0]["maxTokens"],
@@ -3027,6 +3231,7 @@ mod tests {
 
         let m = Models {
             active: Some("claude-b".into()),
+            provider: None,
             fetched: true,
         };
         apply_models(&dir, &m).unwrap();
@@ -3038,6 +3243,7 @@ mod tests {
                 &dir,
                 &Models {
                     active: Some("gpt\ninjected".into()),
+                    provider: None,
                     fetched: true,
                 }
             )

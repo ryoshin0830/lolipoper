@@ -78,10 +78,12 @@ struct PollSchedule {
 }
 
 impl PollSchedule {
-    fn new(now: Instant, has_cached_models: bool) -> Self {
+    /// Providers only come with the models fetch, so a missing providers cache fetches now
+    /// even when the launcher just wrote `models-cache.json`.
+    fn new(now: Instant, has_cached_models: bool, has_cached_providers: bool) -> Self {
         Self {
             next_key_at: now,
-            next_models_at: if has_cached_models {
+            next_models_at: if has_cached_models && has_cached_providers {
                 now + Duration::from_secs(600)
             } else {
                 now
@@ -144,9 +146,41 @@ fn smart_case_contains(haystack: &str, needle: &str) -> bool {
     }
 }
 
+/// `main · suffix` in `width` cells, shortening `main` so the suffix stays readable.
+fn with_suffix(main: &str, suffix: Option<&str>, width: usize) -> String {
+    match suffix {
+        Some(suf) => {
+            let suf = format!(" · {suf}");
+            let main = truncate_width(main, width.saturating_sub(suf.width()).max(4));
+            truncate_width(&format!("{main}{suf}"), width)
+        }
+        None => truncate_width(main, width),
+    }
+}
+
 fn pad_col(s: &str, width: usize) -> String {
     let shown = truncate_width(s, width);
     format!("{shown}{}", " ".repeat(width.saturating_sub(shown.width())))
+}
+
+/// A line of the model list: a model (Enter: provider left to the gateway), or, under a
+/// model two or more providers serve, one of those providers (Enter: pinned to it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelRow {
+    Model(String),
+    Provider {
+        model: String,
+        provider: String,
+        last: bool,
+    },
+}
+
+impl ModelRow {
+    fn model(&self) -> &str {
+        match self {
+            Self::Model(m) | Self::Provider { model: m, .. } => m,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -154,7 +188,8 @@ pub enum PanelAction {
     None,
     Close,
     Refresh,
-    SelectModel(String),
+    /// A model, pinned to a provider or (`None`) left to the gateway.
+    SelectModel(String, Option<String>),
     StartRestart(Vec<(usize, RunningHarness)>),
     OpenQuit,
     ConfirmQuit,
@@ -178,6 +213,9 @@ pub struct PanelApp {
     pub key_fetching: bool,
     pub models_active: Models,
     pub catalog: Vec<String>,
+    /// Providers per model from the public catalog; empty when it could not be loaded,
+    /// and then the panel looks and works as it did before providers existed.
+    pub providers: gateway::Providers,
     pub models_error: Option<GatewayError>,
     pub models_fetching: bool,
     pub search: String,
@@ -240,6 +278,7 @@ impl PanelApp {
             key_fetching: false,
             models_active,
             catalog,
+            providers: gateway::Providers::new(),
             models_error: None,
             models_fetching: false,
             search: String::new(),
@@ -255,16 +294,7 @@ impl PanelApp {
             tick: 0,
         };
         // Position cursor on the active model on startup without reordering the list (M3).
-        let init_idx = app.models_active.active.as_deref().and_then(|act| {
-            app.filtered_models()
-                .iter()
-                .position(|id| id.as_str() == act)
-        });
-        if init_idx.is_some() {
-            app.list.select(init_idx);
-        } else {
-            app.sync_selection();
-        }
+        app.select_active();
         app
     }
 
@@ -285,11 +315,18 @@ impl PanelApp {
 
     /// Stable provider ordering (Claude -> OpenAI -> others, preserving gateway order within
     /// each tier). Keeps row positions fixed when switching models so cursor never jumps (M3).
+    /// Search also matches provider names (`/deepinfra`).
     pub fn filtered_models(&self) -> Vec<&String> {
         let mut items: Vec<&String> = self
             .catalog
             .iter()
-            .filter(|id| smart_case_contains(id, &self.search))
+            .filter(|id| {
+                smart_case_contains(id, &self.search)
+                    || self
+                        .providers_of(id)
+                        .iter()
+                        .any(|p| smart_case_contains(p, &self.search))
+            })
             .collect();
         items.sort_by_key(|id| {
             if launch::is_claude_model(id) {
@@ -303,22 +340,176 @@ impl PanelApp {
         items
     }
 
+    /// The visible list: each model, with its providers under it when it has a choice.
+    pub fn rows(&self) -> Vec<ModelRow> {
+        let mut rows = Vec::new();
+        for id in self.filtered_models() {
+            rows.push(ModelRow::Model(id.clone()));
+            if self.has_choice(id) {
+                let ps = self.providers_of(id);
+                rows.extend(ps.iter().enumerate().map(|(i, p)| ModelRow::Provider {
+                    model: id.clone(),
+                    provider: p.clone(),
+                    last: i + 1 == ps.len(),
+                }));
+            }
+        }
+        rows
+    }
+
+    /// Puts the cursor on the active row (the pinned provider's row when there is one).
+    fn select_active(&mut self) {
+        match self.rows().iter().position(|r| self.is_row_active(r)) {
+            Some(i) => self.list.select(Some(i)),
+            None => self.sync_selection(),
+        }
+    }
+
+    /// The model and provider under the cursor, to find the same row again after the
+    /// list changes.
+    fn cursor_key(&self) -> Option<(String, Option<String>)> {
+        self.selected_row().map(|r| match r {
+            ModelRow::Model(m) => (m, None),
+            ModelRow::Provider {
+                model, provider, ..
+            } => (model, Some(provider)),
+        })
+    }
+
+    /// Puts the cursor back on `key`'s row; on its model's row if the provider is gone.
+    fn restore_cursor(&mut self, key: Option<(String, Option<String>)>) {
+        let rows = self.rows();
+        let at = key.and_then(|(m, p)| {
+            rows.iter()
+                .position(|r| {
+                    matches!(r, ModelRow::Provider { model, provider, .. }
+                        if *model == m && Some(provider) == p.as_ref())
+                })
+                .or_else(|| rows.iter().position(|r| *r == ModelRow::Model(m.clone())))
+        });
+        match at {
+            Some(i) => self.list.select(Some(i)),
+            None => self.sync_selection(),
+        }
+    }
+
+    /// Replaces the model list; the cursor stays on the same model when rows move.
+    pub fn set_catalog(&mut self, ids: Vec<String>) {
+        let key = self.cursor_key();
+        self.catalog = ids;
+        self.restore_cursor(key);
+    }
+
+    /// Replaces the provider catalog; the cursor stays on the same row when rows move.
+    pub fn set_providers(&mut self, p: gateway::Providers) {
+        let key = self.cursor_key();
+        self.providers = p;
+        self.restore_cursor(key);
+    }
+
+    /// Takes the result of a catalog fetch. A failed fetch hides every provider choice
+    /// (a saved pin still shows in GATEWAY and is still sent). Only a fresh catalog can
+    /// drop a pin: the returned pair, when its provider no longer serves the model.
+    pub fn on_providers(&mut self, p: Option<gateway::Providers>) -> Option<Models> {
+        let fresh = p.is_some();
+        self.set_providers(p.unwrap_or_default());
+        fresh.then(|| self.unpinned_if_gone()).flatten()
+    }
+
     fn sync_selection(&mut self) {
-        let n = self.filtered_models().len();
+        let n = self.rows().len();
+        // Scroll back to the top when the list changes (a search narrows it); the list
+        // scrolls down again by itself to keep the cursor in view.
+        *self.list.offset_mut() = 0;
         self.list
             .select((n > 0).then(|| self.list.selected().unwrap_or(0).min(n - 1)));
     }
 
-    fn selected_model(&self) -> Option<String> {
-        let items = self.filtered_models();
+    fn selected_row(&self) -> Option<ModelRow> {
         self.list
             .selected()
-            .and_then(|i| items.get(i).copied())
-            .cloned()
+            .and_then(|i| self.rows().into_iter().nth(i))
     }
 
-    fn is_model_active(&self, id: &str) -> bool {
-        self.models_active.active.as_deref() == Some(id)
+    /// Two or more providers to choose from (one is no choice: nothing extra is shown).
+    fn has_choice(&self, id: &str) -> bool {
+        self.providers_of(id).len() >= 2
+    }
+
+    /// The row the `●` goes on: the pinned provider's row, else the model's own row.
+    fn is_row_active(&self, row: &ModelRow) -> bool {
+        let m = &self.models_active;
+        if m.active.as_deref() != Some(row.model()) {
+            return false;
+        }
+        let pinned = m.provider.as_deref().filter(|p| {
+            self.has_choice(row.model()) && self.providers_of(row.model()).iter().any(|x| x == p)
+        });
+        match row {
+            ModelRow::Model(_) => pinned.is_none(),
+            ModelRow::Provider { provider, .. } => pinned == Some(provider.as_str()),
+        }
+    }
+
+    /// Muted label at the right of a model row: its one provider, or auto when it has a choice.
+    fn row_label(&self, id: &str) -> Option<String> {
+        match self.providers_of(id) {
+            [] => None,
+            [p] => Some(p.clone()),
+            _ => Some(self.s("自動", "auto").into()),
+        }
+    }
+
+    /// GATEWAY `経由` value for the active model, `None` when there is nothing to say
+    /// (no catalog and nothing pinned: the panel then looks as it did before).
+    fn via(&self) -> Option<(String, Style)> {
+        let m = &self.models_active;
+        let id = m.active.as_deref()?;
+        if let Some(p) = m.provider.as_deref() {
+            let txt = if self.ja {
+                format!("{p} 固定")
+            } else {
+                format!("{p} pinned")
+            };
+            return Some((txt, self.theme.accent_brand));
+        }
+        match self.providers_of(id) {
+            [] => None,
+            [p] => Some((p.clone(), self.theme.text_muted)),
+            ps => Some((
+                if self.ja {
+                    format!("自動 ({}社)", ps.len())
+                } else {
+                    format!("auto ({})", ps.len())
+                },
+                self.theme.text_primary,
+            )),
+        }
+    }
+
+    /// Footer label for Enter on the highlighted row.
+    fn apply_label(&self) -> &'static str {
+        match self.selected_row() {
+            Some(ModelRow::Provider { .. }) => self.s("固定", "pin"),
+            Some(ModelRow::Model(id)) if self.has_choice(&id) => self.s("自動", "auto"),
+            _ => self.s("適用", "apply"),
+        }
+    }
+
+    /// Platform providers serving `id` (empty: unknown, show nothing).
+    fn providers_of(&self, id: &str) -> &[String] {
+        gateway::providers_for(&self.providers, id)
+    }
+
+    /// The saved pair with its provider dropped, when the catalog no longer lists it.
+    fn unpinned_if_gone(&self) -> Option<Models> {
+        let m = &self.models_active;
+        let p = m.provider.as_deref()?;
+        let id = m.active.as_deref()?;
+        (!self.providers_of(id).iter().any(|x| x == p)).then(|| Models {
+            provider: None,
+            ..m.clone()
+        })
     }
 
     /// Concise toast without repeating the model ID already visible above (M4-b).
@@ -557,7 +748,7 @@ impl PanelApp {
 
         // Incremental search mode
         if self.searching {
-            let len = self.filtered_models().len();
+            let len = self.rows().len();
             if k.modifiers.contains(KeyModifiers::CONTROL) {
                 match k.code {
                     KeyCode::Char('j') => {
@@ -597,7 +788,7 @@ impl PanelApp {
             return PanelAction::None;
         }
 
-        let len = self.filtered_models().len();
+        let len = self.rows().len();
         if handle_list_nav(&mut self.list, len, k.code) {
             return PanelAction::None;
         }
@@ -607,9 +798,14 @@ impl PanelApp {
                 self.notice = None;
             }
             KeyCode::Enter => {
-                if let Some(id) = self.selected_model() {
+                if let Some(row) = self.selected_row() {
                     self.notice = None;
-                    return PanelAction::SelectModel(id);
+                    return match row {
+                        ModelRow::Model(id) => PanelAction::SelectModel(id, None),
+                        ModelRow::Provider {
+                            model, provider, ..
+                        } => PanelAction::SelectModel(model, Some(provider)),
+                    };
                 }
             }
             KeyCode::Char('r') => return PanelAction::Refresh,
@@ -741,6 +937,7 @@ impl PanelApp {
 
         let w = head_a.width as usize;
         let active = self.models_active.active.as_deref().unwrap_or("-");
+        let via = self.via().map(|(v, _)| v);
         let mut h_lines = vec![
             Line::styled(
                 truncate_width(self.s("モデルを選択", "Select Model"), w),
@@ -749,7 +946,7 @@ impl PanelApp {
             Line::from(vec![
                 Span::styled(self.s("現在: ", "Active: "), self.theme.text_muted),
                 Span::styled(
-                    truncate_width(active, w.saturating_sub(8).max(8)),
+                    with_suffix(active, via.as_deref(), w.saturating_sub(8).max(8)),
                     self.theme.accent_brand,
                 ),
             ]),
@@ -765,18 +962,19 @@ impl PanelApp {
         if compact {
             return 4;
         }
+        let via = u16::from(self.via().is_some());
         if self.matched_mgmt_key().is_some_and(|m| m.blocked)
             || self.key_error.as_ref().is_some_and(GatewayError::is_auth)
         {
-            return 5;
+            return 5 + via;
         }
         let Some(info) = &self.key_info else {
-            return 4;
+            return 4 + via;
         };
         let stale = u16::from(self.key_error.is_some());
         match info.budget_state() {
-            BudgetState::NoLimit => 5 + cost_rows + stale,
-            _ => 7 + cost_rows + stale,
+            BudgetState::NoLimit => 5 + cost_rows + stale + via,
+            _ => 7 + cost_rows + stale + via,
         }
     }
 
@@ -892,6 +1090,9 @@ impl PanelApp {
             val_w,
         );
         let model_row = self.kv_row("モデル", "Model", active, self.theme.accent_brand, val_w);
+        let via_row = self
+            .via()
+            .map(|(txt, st)| self.kv_row("経由", "Via", &txt, st, val_w));
 
         let is_blocked = self.matched_mgmt_key().is_some_and(|m| m.blocked);
 
@@ -953,7 +1154,10 @@ impl PanelApp {
                 header,
                 Line::styled(truncate_width(&summary, w), sum_st),
                 exp_line,
-                Line::styled(truncate_width(active, w), self.theme.accent_brand),
+                Line::styled(
+                    with_suffix(active, self.models_active.provider.as_deref(), w),
+                    self.theme.accent_brand,
+                ),
             ];
             f.render_widget(Paragraph::new(lines), area);
             return;
@@ -982,19 +1186,18 @@ impl PanelApp {
             None
         };
         if let Some((warning, hint)) = warning {
-            f.render_widget(
-                Paragraph::new(vec![
-                    header,
-                    key_row,
-                    Line::styled(
-                        truncate_width(warning, w),
-                        self.theme.status_error.add_modifier(Modifier::BOLD),
-                    ),
-                    Line::styled(truncate_width(hint, w), self.theme.text_muted),
-                    model_row,
-                ]),
-                area,
-            );
+            let mut lines = vec![
+                header,
+                key_row,
+                Line::styled(
+                    truncate_width(warning, w),
+                    self.theme.status_error.add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(truncate_width(hint, w), self.theme.text_muted),
+                model_row,
+            ];
+            lines.extend(via_row);
+            f.render_widget(Paragraph::new(lines), area);
             return;
         }
 
@@ -1012,10 +1215,9 @@ impl PanelApp {
             } else {
                 Line::styled("-", self.theme.text_muted)
             };
-            f.render_widget(
-                Paragraph::new(vec![header, key_row, st_line, model_row]),
-                area,
-            );
+            let mut lines = vec![header, key_row, st_line, model_row];
+            lines.extend(via_row);
+            f.render_widget(Paragraph::new(lines), area);
             return;
         };
 
@@ -1054,6 +1256,7 @@ impl PanelApp {
             ];
             lines.extend(cost_rows);
             lines.push(model_row);
+            lines.extend(via_row);
             lines.extend(offline_row);
             f.render_widget(Paragraph::new(lines), area);
             return;
@@ -1099,6 +1302,7 @@ impl PanelApp {
         ];
         bot.extend(cost_rows);
         bot.push(model_row);
+        bot.extend(via_row);
         bot.extend(offline_row);
 
         let [top_a, gauge_a, bot_a] = Layout::vertical([
@@ -1139,6 +1343,7 @@ impl PanelApp {
     ) {
         let w = area.width as usize;
         let filtered: Vec<String> = self.filtered_models().into_iter().cloned().collect();
+        let rows = self.rows();
         let notice = self.current_notice();
         let notice_h = notice.as_ref().map_or(0, |(txt, _)| notice_rows(txt, w));
         let guide_h: u16 = if show_inline_guide { 5 } else { 0 };
@@ -1253,7 +1458,7 @@ impl PanelApp {
                 list_a,
             );
         } else {
-            let overflows = filtered.len() > list_a.height as usize;
+            let overflows = rows.len() > list_a.height as usize;
             let right_pad: u16 = if overflows { 2 } else { 0 };
             let list_inner = Rect::new(
                 list_a.x,
@@ -1262,26 +1467,61 @@ impl PanelApp {
                 list_a.height,
             );
             let name_w = (list_inner.width as usize).saturating_sub(4).max(6);
-            let items: Vec<ListItem> = filtered
+            let selected = self.list.selected();
+            let items: Vec<ListItem> = rows
                 .iter()
-                .map(|id| {
-                    let active = self.is_model_active(id);
+                .enumerate()
+                .map(|(i, row)| {
+                    let active = self.is_row_active(row);
                     let mut spans = vec![if active {
                         Span::styled("● ", self.theme.accent_brand)
                     } else {
                         Span::raw("  ")
                     }];
-                    let shown = truncate_width(id, name_w);
                     let primary_st = if active {
                         self.theme.accent_brand
                     } else {
                         self.theme.text_primary
                     };
+                    let id = match row {
+                        ModelRow::Provider { provider, last, .. } => {
+                            let glyph = if *last { "└ " } else { "├ " };
+                            let glyph_st = if selected == Some(i) {
+                                primary_st
+                            } else {
+                                self.theme.border_subtle
+                            };
+                            spans.push(Span::styled(glyph, glyph_st));
+                            spans.push(Span::styled(
+                                truncate_width(provider, name_w.saturating_sub(2)),
+                                primary_st,
+                            ));
+                            return ListItem::new(Line::from(spans));
+                        }
+                        ModelRow::Model(id) => id,
+                    };
+                    let shown = truncate_width(id, name_w);
+                    // The provider goes at the right only where the whole name still fits.
+                    let label = self
+                        .row_label(id)
+                        .filter(|l| id.width() + 1 + l.width() <= name_w);
+                    let used = shown.width();
                     if let Some((prov, rest)) = shown.split_once('/') {
                         spans.push(Span::styled(format!("{prov}/"), self.theme.text_muted));
                         spans.push(Span::styled(rest.to_string(), primary_st));
                     } else {
                         spans.push(Span::styled(shown, primary_st));
+                    }
+                    if let Some(l) = label {
+                        // On the cursor row, one style across the gap and label keeps the
+                        // highlight bar whole under REVERSED (16-colour / NO_COLOR) themes.
+                        let st = if selected == Some(i) {
+                            primary_st
+                        } else {
+                            self.theme.text_muted
+                        };
+                        spans.push(Span::styled(" ".repeat(name_w - used - l.width()), st));
+                        spans.push(Span::styled(l, st));
                     }
                     ListItem::new(Line::from(spans))
                 })
@@ -1294,7 +1534,7 @@ impl PanelApp {
 
             if overflows {
                 let mut sb_state =
-                    ScrollbarState::new(filtered.len()).position(self.list.selected().unwrap_or(0));
+                    ScrollbarState::new(rows.len()).position(self.list.selected().unwrap_or(0));
                 f.render_stateful_widget(
                     Scrollbar::new(ScrollbarOrientation::VerticalRight)
                         .begin_symbol(None)
@@ -1337,29 +1577,34 @@ impl PanelApp {
                 self.s("更新", "refresh")
             };
             vec![
-                (enter_k, self.s("適用", "apply")),
+                (enter_k, self.apply_label()),
                 ("/", self.s("検索", "search")),
                 ("r", ref_v),
                 ("Esc", self.s("閉じる", "close")),
             ]
         } else if w < 26 && !self.ja {
-            vec![("↵", "use"), ("?", "?"), ("q", "quit")]
+            let apply = if self.apply_label() == "apply" {
+                "use"
+            } else {
+                self.apply_label()
+            };
+            vec![("↵", apply), ("?", "?"), ("q", "quit")]
         } else if w < 34 {
             vec![
-                ("↵", self.s("適用", "apply")),
+                ("↵", self.apply_label()),
                 ("?", self.s("詳", "help")),
                 ("q", self.s("終", "quit")),
             ]
         } else if w < 42 {
             vec![
-                ("↵", self.s("適用", "apply")),
+                ("↵", self.apply_label()),
                 ("/", self.s("検索", "find")),
                 ("?", self.s("詳", "help")),
                 ("q", self.s("終了", "quit")),
             ]
         } else {
             vec![
-                ("Enter", self.s("適用", "apply")),
+                ("Enter", self.apply_label()),
                 ("/", self.s("検索", "search")),
                 ("?", self.s("使い方", "help")),
                 ("q", self.s("終了", "quit")),
@@ -2166,6 +2411,8 @@ impl PanelApp {
 enum PanelMsg {
     KeyResult(String, std::result::Result<KeyInfo, GatewayError>),
     ModelsResult(std::result::Result<Vec<String>, GatewayError>),
+    /// The provider catalog fetched after the model list (`None`: not available).
+    ProvidersResult(Option<gateway::Providers>),
     HarnessesDetected {
         model: String,
         harnesses: Vec<RunningHarness>,
@@ -2196,7 +2443,13 @@ fn spawn_fetch_models(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) 
     std::thread::spawn(move || {
         let res = store::get_secret_gateway(&dir, &key_id)
             .and_then(|s| gateway::models(&gateway::base_url(), &s));
+        let ok = res.is_ok();
+        // The list goes out first, so a slow catalog never holds it back.
         let _ = tx.send(PanelMsg::ModelsResult(res));
+        let providers = ok
+            .then(|| gateway::providers(&gateway::base_url()).ok())
+            .flatten();
+        let _ = tx.send(PanelMsg::ProvidersResult(providers));
     });
 }
 
@@ -2281,6 +2534,8 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
         cached_models,
     );
     app.mgmt_cache = store::load_mgmt_cache(dir);
+    app.providers = store::load_providers_cache(dir);
+    app.select_active();
 
     let state_path = dir.join("state.json");
     let models_path = dir.join("models-state.json");
@@ -2290,7 +2545,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let mut last_mgmt_mtime: Option<SystemTime> = store::file_mtime(&mgmt_cache_path);
 
     let (tx, rx) = mpsc::channel::<PanelMsg>();
-    let mut sched = PollSchedule::new(Instant::now(), has_cached_models);
+    let mut sched = PollSchedule::new(Instant::now(), has_cached_models, !app.providers.is_empty());
     if fresh_status {
         sched.next_key_at = Instant::now() + jittered(60, store::now_unix());
     }
@@ -2433,20 +2688,36 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                             }
                         }
                     }
+                    PanelMsg::ProvidersResult(providers) => {
+                        if let Some(p) = &providers {
+                            let _ = store::save_providers_cache(dir, p);
+                        }
+                        // A pinned provider that no longer serves the model falls back to auto.
+                        if let Some(next) = app.on_providers(providers)
+                            && launch::apply_models(dir, &next).is_ok()
+                        {
+                            let gone = app.models_active.provider.take().unwrap_or_default();
+                            app.notice = Some((
+                                if ja {
+                                    format!("経由 {gone} が一覧から消えたため、自動に戻しました")
+                                } else {
+                                    format!("{gone} no longer serves this model; back to auto")
+                                },
+                                true,
+                            ));
+                            app.models_active = next;
+                            last_models_mtime = store::file_mtime(&models_path);
+                        }
+                    }
                     PanelMsg::ModelsResult(res) => {
                         app.models_fetching = false;
                         match res {
                             Ok(ids) => {
                                 let _ = store::save_models_cache(dir, &ids);
-                                let _ = launch::write_pi(
-                                    dir,
-                                    &ids,
-                                    app.models_active.active.as_deref(),
-                                );
+                                let _ = launch::write_pi(dir, &ids, &app.models_active);
                                 let _ = launch::sync_dsh(dir, Some(&ids));
-                                app.catalog = ids;
+                                app.set_catalog(ids);
                                 app.models_error = None;
-                                app.sync_selection();
                                 sched.on_models_done(Instant::now(), true, seed);
                             }
                             Err(e) => {
@@ -2519,9 +2790,10 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                         }
                     }
                 }
-                PanelAction::SelectModel(id) => {
+                PanelAction::SelectModel(id, provider) => {
                     let next = Models {
                         active: Some(id.clone()),
+                        provider,
                         fetched: true,
                     };
                     match launch::apply_models(dir, &next) {
@@ -2589,9 +2861,20 @@ mod tests {
     }
 
     #[test]
+    fn poll_schedule_fetches_models_now_unless_both_caches_exist() {
+        let now = Instant::now();
+        assert_eq!(
+            PollSchedule::new(now, true, true).next_models_at,
+            now + Duration::from_secs(600)
+        );
+        assert_eq!(PollSchedule::new(now, true, false).next_models_at, now);
+        assert_eq!(PollSchedule::new(now, false, true).next_models_at, now);
+    }
+
+    #[test]
     fn poll_schedule_stops_on_auth_and_backs_off() {
         let now = Instant::now();
-        let mut s = PollSchedule::new(now, true);
+        let mut s = PollSchedule::new(now, true, true);
         s.on_key_err(now, &GatewayError::Network(false), 42);
         assert!((48..=72).contains(&s.next_key_at.duration_since(now).as_secs()));
         s.on_key_err(now, &GatewayError::Network(false), 42);
@@ -2645,6 +2928,7 @@ mod tests {
             &st,
             Models {
                 active: Some("claude-sonnet-5-5".into()),
+                provider: None,
                 fetched: true,
             },
             Some(cache),
@@ -2686,10 +2970,210 @@ mod tests {
         app.on_key(key(KeyCode::Up));
         assert_eq!(
             app.on_key(key(KeyCode::Enter)),
-            PanelAction::SelectModel("claude-opus-5-5".into())
+            PanelAction::SelectModel("claude-opus-5-5".into(), None)
         );
         app.models_active.active = Some("claude-opus-5-5".into());
-        assert_eq!(app.selected_model().as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            app.selected_row().as_ref().map(ModelRow::model),
+            Some("claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn providers_show_as_labels_and_child_rows_and_vanish_without_a_catalog() {
+        let catalog: Vec<String> = [
+            "claude-opus-5-5",
+            "deepseek/deepseek-v4-1-flash-1214",
+            "x/unknown",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut app = PanelApp::new(
+            true,
+            Theme::light(),
+            PanelMode::ModelsPopup,
+            &State::default(),
+            Models {
+                active: Some("claude-opus-5-5".into()),
+                provider: None,
+                fetched: true,
+            },
+            None,
+            catalog,
+        );
+        // No catalog: the list, footer and header are what they were before providers.
+        assert_eq!(app.rows().len(), 3);
+        let plain = render_panel(&mut app, 60, 22);
+        assert!(
+            !plain.contains("vertex") && !plain.contains("経由") && !plain.contains("·"),
+            "{plain}"
+        );
+
+        app.providers = [
+            ("anthropic/claude-opus-5-5", vec!["vertex"]),
+            (
+                "deepseek/deepseek-v4-1-flash-1214",
+                vec!["alibaba", "deepinfra"],
+            ),
+        ]
+        .into_iter()
+        .map(|(m, p)| (m.to_string(), p.into_iter().map(String::from).collect()))
+        .collect();
+        let ds = "deepseek/deepseek-v4-1-flash-1214";
+        let child = |p: &str, last| ModelRow::Provider {
+            model: ds.into(),
+            provider: p.into(),
+            last,
+        };
+        assert_eq!(
+            app.rows(),
+            vec![
+                ModelRow::Model("claude-opus-5-5".into()),
+                ModelRow::Model(ds.into()),
+                child("alibaba", false),
+                child("deepinfra", true),
+                ModelRow::Model("x/unknown".into()),
+            ],
+            "one provider: no child rows"
+        );
+        let out = render_panel(&mut app, 60, 22);
+        assert!(out.contains("現在: claude-opus-5-5 · vertex"), "{out}");
+        assert!(
+            out.contains("├ alibaba") && out.contains("└ deepinfra"),
+            "{out}"
+        );
+        assert!(out.contains("自動"), "{out}");
+        assert!(out.contains("Enter  適用"), "{out}");
+
+        // Enter on the model row: auto. Enter on a provider row: pinned.
+        app.list.select(Some(1));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            PanelAction::SelectModel(ds.into(), None)
+        );
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        assert!(render_panel(&mut app, 60, 22).contains("Enter  固定"));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            PanelAction::SelectModel(ds.into(), Some("deepinfra".into()))
+        );
+
+        // Pinned: ● moves to the provider row; GATEWAY says so.
+        app.models_active = Models {
+            active: Some(ds.into()),
+            provider: Some("deepinfra".into()),
+            fetched: true,
+        };
+        let active: Vec<_> = app
+            .rows()
+            .into_iter()
+            .filter(|r| app.is_row_active(r))
+            .collect();
+        assert_eq!(active, vec![child("deepinfra", true)]);
+        assert_eq!(app.via().unwrap().0, "deepinfra 固定");
+        app.mode = PanelMode::Sidebar;
+        let side = render_panel(&mut app, 34, 34);
+        assert!(side.contains("経由      deepinfra 固定"), "{side}");
+        assert!(side.contains("▎ ● └ deepinfra"), "{side}");
+        assert_eq!(app.unpinned_if_gone(), None);
+
+        // A catalog refresh that adds or drops child rows keeps the cursor on its model.
+        app.list.select(Some(4));
+        let mut more = app.providers.clone();
+        more.insert(
+            "anthropic/claude-opus-5-5".into(),
+            vec!["vertex".into(), "bedrock".into()],
+        );
+        app.set_providers(more);
+        assert_eq!(
+            app.selected_row(),
+            Some(ModelRow::Model("x/unknown".into()))
+        );
+        app.list.select(Some(5));
+        let mut fewer = app.providers.clone();
+        fewer.insert(ds.into(), vec!["alibaba".into()]);
+        app.set_providers(fewer);
+        assert_eq!(app.selected_row(), Some(ModelRow::Model(ds.into())));
+        app.providers
+            .insert(ds.into(), vec!["alibaba".into(), "deepinfra".into()]);
+        app.providers.remove("anthropic/claude-opus-5-5");
+        app.providers
+            .insert("anthropic/claude-opus-5-5".into(), vec!["vertex".into()]);
+
+        // Search matches provider names too.
+        app.search = "deepinfra".into();
+        assert_eq!(app.filtered_models(), vec![ds]);
+        app.search.clear();
+
+        // The catalog drops the pinned provider: back to auto.
+        app.providers.insert(ds.into(), vec!["alibaba".into()]);
+        assert_eq!(app.unpinned_if_gone().unwrap().provider, None);
+    }
+
+    #[test]
+    fn refreshes_keep_the_cursor_and_a_failed_catalog_hides_choices_but_keeps_the_pin() {
+        let ds = "deepseek/deepseek-v4-1-flash-1214";
+        let cat = |ms: &[(&str, &[&str])]| -> gateway::Providers {
+            ms.iter()
+                .map(|(m, ps)| (m.to_string(), ps.iter().map(|p| p.to_string()).collect()))
+                .collect()
+        };
+        let mut app = PanelApp::new(
+            true,
+            Theme::light(),
+            PanelMode::ModelsPopup,
+            &State::default(),
+            Models {
+                active: Some(ds.into()),
+                provider: Some("deepinfra".into()),
+                fetched: true,
+            },
+            None,
+            vec!["x/a".into(), "x/b".into(), ds.into()],
+        );
+        // As at startup: the cached catalog arrives after the panel is built.
+        app.providers = cat(&[(ds, &["alibaba", "deepinfra"])]);
+        app.select_active();
+        assert_eq!(
+            app.cursor_key(),
+            Some((ds.into(), Some("deepinfra".into())))
+        );
+
+        // A model list that gains a row above the cursor keeps it on the same model.
+        app.list.select(Some(1));
+        app.set_catalog(vec!["x/a".into(), "x/new".into(), "x/b".into(), ds.into()]);
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            PanelAction::SelectModel("x/b".into(), None)
+        );
+
+        // A provider that moves from last to the middle keeps the cursor on its row.
+        app.select_active();
+        app.set_providers(cat(&[(ds, &["alibaba", "deepinfra", "vertex"])]));
+        assert_eq!(
+            app.cursor_key(),
+            Some((ds.into(), Some("deepinfra".into())))
+        );
+
+        // The catalog fetch fails: no provider choices, but the pin still shows and stays.
+        assert_eq!(app.on_providers(None), None);
+        assert_eq!(app.rows().len(), 4, "no child rows");
+        assert_eq!(app.cursor_key(), Some((ds.into(), None)));
+        assert!(app.is_row_active(&ModelRow::Model(ds.into())));
+        assert_eq!(app.via().unwrap().0, "deepinfra 固定");
+        let out = render_panel(&mut app, 60, 22);
+        assert!(!out.contains("├") && !out.contains("自動"), "{out}");
+        assert!(out.contains("deepinfra 固定"), "{out}");
+
+        // A fresh catalog that still lists it keeps the pin; one that dropped it unpins.
+        assert_eq!(
+            app.on_providers(Some(cat(&[(ds, &["alibaba", "deepinfra"])]))),
+            None
+        );
+        assert_eq!(app.cursor_key(), Some((ds.into(), None)));
+        let unpinned = app.on_providers(Some(cat(&[(ds, &["alibaba", "vertex"])])));
+        assert_eq!(unpinned.unwrap().provider, None);
     }
 
     #[test]
@@ -2702,6 +3186,7 @@ mod tests {
             &st,
             Models {
                 active: Some("claude-opus-5-5".into()),
+                provider: None,
                 fetched: true,
             },
             None,
@@ -2931,6 +3416,7 @@ mod tests {
             &st,
             Models {
                 active: Some("claude-sonnet-5-5".into()),
+                provider: None,
                 fetched: true,
             },
             None,
@@ -3039,6 +3525,7 @@ mod tests {
             &st,
             Models {
                 active: Some("claude-sonnet-5-5".into()),
+                provider: None,
                 fetched: true,
             },
             Some(status_cache),

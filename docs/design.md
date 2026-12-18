@@ -162,6 +162,14 @@ Base URL is fixed to `https://ai-gateway.lolipop.jp`. Only debug builds read
 - `GET /v1/models` — `{ object: "list", data: [{ id, object, created, owned_by,
   output_modality, byokRequired, zdr }] }`. The first entry is `auto`. lolipoper keeps
   only models with `output_modality == "text"` (this drops `auto`, image and other models).
+- `GET /api/models` (no auth, not in the
+  API reference) — `{ models: [{ name, providers, deployments: [{ provider, credentialMode,
+  ... }] }], ... }`. lolipoper keeps, per model, the providers of `credentialMode: "platform"`
+  deployments in catalog order (`project` is BYOK: without the project's own provider key the
+  gateway answers 403, so those providers are never offered). Catalog names are full
+  (`anthropic/claude-opus-5-5`); `/v1/models` lists Claude by short IDs, matched by adding
+  `anthropic/`. If the catalog cannot be fetched or a model is not in it, nothing about
+  providers is shown and the model is passed as before.
 
 ## Management API (optional)
 
@@ -187,6 +195,51 @@ four harnesses (`claude`, `codex`, `pi`, `dsh`). At launch lolipoper calls `GET 
 `openai/gpt-oss-20b`). If the previous selection is still served it is kept; otherwise
 `claude-opus-5-5` (or the closest `claude-*` model, else the first listed model) is chosen.
 If listing models fails, the previous choice is kept.
+
+### Providers
+
+The gateway may serve one model through several providers. Prefixing the model ID with a
+provider (`<provider>/<vendor>/<model>`, e.g. `deepinfra/deepseek/deepseek-v4-1-flash-1214`)
+pins the request to it; without a prefix the gateway picks ("auto"). lolipoper never sends
+`provider.only` in a body: none of the four harnesses can add body fields, but all of them
+pass the model ID through, so the prefix is the one route that reaches all four. The
+response header `X-AIGateway-Served-Provider` names the provider that served a request.
+
+- **Default is auto**: nothing is prefixed, so the IDs sent are exactly the ones sent before
+  providers existed.
+- **One pair is remembered**: `models-state.json` gets `provider` next to `active`. Picking
+  another model (or the model row itself) clears it. At launch the pair is kept only while
+  the model is still served. When a fresh catalog no longer lists the pinned provider for the
+  model, the panel falls back to auto and says so in a notice.
+- **What the harnesses get** (`Models::routed`): the active ID, or with a provider
+  `<provider>/<canonical id>`; short Claude IDs become `anthropic/<id>` first
+  (`vertex/claude-haiku-5-5` is a 404). Claude Code gets it as `--model` and the
+  `ANTHROPIC_*` model variables, Codex as `--model` and the `model_catalog_json` slug
+  (`is_claude_model` also recognises `<provider>/anthropic/...`, so `web_search` stays off),
+  pi and dsh as an extra entry right after the plain ID in `pi/models.json` and the dsh
+  patch, set as the default. Entries with two or more `/` are lolipoper's own and are
+  dropped when those lists are read back (gateway IDs have at most one).
+- **Catalog fetch**: the panel fetches `/api/models` right after each successful
+  `/v1/models` fetch (the model list is shown first, so a slow catalog never holds it back)
+  and caches it in `providers-cache.json`, which only fills the panel until that fetch ends.
+  A failed fetch hides every provider choice; a saved pin still shows in GATEWAY and is still
+  sent, and only a fresh catalog can drop it. The launch path does not fetch it (about
+  0.45 s more on every launch).
+- **A pick lands everywhere or nowhere**: `apply_models` keeps the bytes of
+  `models-state.json`, `pi/models.json`, `pi/settings.json` and the dsh patch, and puts them
+  back if any write fails, so Claude Code and Codex never move to a pair pi and dsh lack.
+
+**Panel**: a model one provider serves shows that provider, muted, at the right of its row,
+only when the full ID still fits. A model with two or more providers shows `自動` / `auto`
+there and its providers as child rows (`├ alibaba`, `└ deepinfra`) right under it. ↑↓ moves
+through all rows and Enter applies the row: the model row means auto, a provider row pins
+that provider. The `●` goes on the provider row when pinned. The footer's Enter label reads
+`固定` / `pin` on a provider row and `自動` / `auto` on a model row that has a choice. Search
+also matches provider names. GATEWAY gets a `経由` / `Via` row under the model (the
+provider, `自動 (2社)`, or `deepinfra 固定`), drawn only when there is something to say; the
+compact layout instead appends ` · <provider>` to the model line when pinned, and the
+`Ctrl+B m` header reads `現在: <model> · <via>`. When the model list or the catalog changes,
+the cursor stays on the same model and provider (on the model's row if the provider is gone).
 
 When the user picks a new model inside herdr, lolipoper writes `models-state.json`,
 `pi/settings.json` and `dsh/lolipoper.patch.yml`, then checks for running `claude` / `codex` / `pi` harnesses across
