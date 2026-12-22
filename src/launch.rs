@@ -744,8 +744,9 @@ fn write_models(dir: &Path, models: &Models) -> Result<()> {
 
 pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), GatewayError> {
     let key = store::get_secret_gateway(dir, key_id)?;
-    let ids = gateway::models(&gateway::base_url(), &key)?;
-    let _ = store::save_models_cache(dir, &ids);
+    let list = gateway::models(&gateway::base_url(), &key)?;
+    let _ = store::save_models_cache(dir, &list);
+    let ids = list.ids;
     let picked = pick_models(&ids);
     let prev = store::load_models(dir);
     let kept = prev
@@ -1959,7 +1960,7 @@ fn read_regular_catalog_file(path: &Path) -> Option<Vec<u8>> {
         .flatten()
 }
 
-fn catalog_matches_model(bytes: &[u8], model_id: &str) -> bool {
+fn catalog_matches_model(bytes: &[u8], model_id: &str, verbosity: bool) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes)
         .ok()
         .and_then(|v| {
@@ -1967,6 +1968,7 @@ fn catalog_matches_model(bytes: &[u8], model_id: &str) -> bool {
             (arr.len() == 1).then(|| {
                 arr[0].get("slug").and_then(|s| s.as_str()) == Some(model_id)
                     && arr[0].get("display_name").and_then(|s| s.as_str()) == Some(model_id)
+                    && (verbosity || arr[0]["support_verbosity"] == false)
             })
         })
         .unwrap_or(false)
@@ -2129,12 +2131,18 @@ fn prepare_codex_catalog(
     let base_path = codex_dir.join(&base_name);
     let catalog_path = codex_dir.join(&cat_name);
 
-    if read_regular_catalog_file(&catalog_path).is_some_and(|b| catalog_matches_model(&b, model_id))
+    // The catalog is copied from a GPT model, so Codex would send `verbosity` to every model,
+    // and the gateway answers 400 for the ones that don't take it.
+    let verbosity = store::load_verbosity_models(dir)
+        .iter()
+        .any(|m| m == model_id);
+    if read_regular_catalog_file(&catalog_path)
+        .is_some_and(|b| catalog_matches_model(&b, model_id, verbosity))
     {
         return Some(catalog_path);
     }
 
-    let catalog = read_regular_catalog_file(&base_path)
+    let mut catalog = read_regular_catalog_file(&base_path)
         .and_then(|b| build_codex_catalog(&b, model_id))
         .or_else(|| {
             let probe_home = codex_dir.join("probe-home");
@@ -2152,6 +2160,9 @@ fn prepare_codex_catalog(
             Some(built)
         })?;
 
+    if !verbosity {
+        catalog["models"][0]["support_verbosity"] = false.into();
+    }
     store::write_json(&catalog_path, &catalog).ok()?;
     prune_codex_dir(&codex_dir, &base_name, &cat_prefix, &cat_name);
     Some(catalog_path)
@@ -2932,6 +2943,53 @@ mod tests {
     }
 
     #[test]
+    fn codex_catalog_offers_verbosity_only_where_the_gateway_takes_it() {
+        let dir = store::tests::tmpdir("codex-verbosity");
+        let fake = dir.join("fake-codex");
+        store::atomic_write(
+            &fake,
+            br#"#!/bin/sh
+echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
+"#,
+            0o700,
+        )
+        .unwrap();
+        let supports = |model: &str| {
+            let path = prepare_codex_catalog(&fake, &dir, model, CODEX_PROBE_TIMEOUT).unwrap();
+            let catalog: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            catalog["models"][0]["support_verbosity"].clone()
+        };
+
+        // A catalog written before the model list is known, or by an older lolipoper.
+        assert_eq!(supports("sarashina/sarashina3-mini"), false);
+
+        store::save_models_cache(
+            &dir,
+            &gateway::ModelList {
+                ids: ids(&["openai/gpt-6-sol", "sarashina/sarashina3-mini"]),
+                verbosity: ids(&["openai/gpt-6-sol"]),
+            },
+        )
+        .unwrap();
+        assert_eq!(supports("openai/gpt-6-sol"), true);
+        assert_eq!(supports("sarashina/sarashina3-mini"), false);
+
+        // The gateway stops taking it: the cached catalog is rewritten.
+        store::save_models_cache(
+            &dir,
+            &gateway::ModelList {
+                ids: ids(&["openai/gpt-6-sol"]),
+                verbosity: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(supports("openai/gpt-6-sol"), false);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn codex_catalog_builds_caches_and_falls_back_on_error() {
         let sample = br#"{"models":[
             {"slug":"second","display_name":"Second","priority":2,"context_window":100},
@@ -3060,7 +3118,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
         assert!(catalog_matches_model(
             &fs::read(&p1).unwrap(),
-            "openai/gpt-6-sol"
+            "openai/gpt-6-sol",
+            false
         ));
 
         fs::remove_file(&p1).unwrap();
@@ -3075,7 +3134,8 @@ mod tests {
         );
         assert!(catalog_matches_model(
             &fs::read(&p1_unlinked).unwrap(),
-            "openai/gpt-6-sol"
+            "openai/gpt-6-sol",
+            false
         ));
 
         // 5. Binary upgraded (new inode/content) + rejects `--bundled` -> falls back to `debug models` and prunes old files.

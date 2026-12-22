@@ -3,7 +3,7 @@
 //! Model choices live in `models-state.json`, caches in `*-cache.json`.
 //! Secrets live in the macOS Keychain or, elsewhere, in a 0600 file.
 
-use crate::gateway::{self, GatewayError, KeyInfo, Providers};
+use crate::gateway::{self, GatewayError, KeyInfo, ModelList, Providers};
 use crate::{Result, SecretString, t};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -556,8 +556,14 @@ pub fn load_models_cache(dir: &Path) -> Vec<String> {
     read_json(&dir.join("models-cache.json")).unwrap_or_default()
 }
 
-pub fn save_models_cache(dir: &Path, models: &[String]) -> Result<()> {
-    write_json(&dir.join("models-cache.json"), models)
+pub fn save_models_cache(dir: &Path, models: &ModelList) -> Result<()> {
+    write_json(&dir.join("verbosity-models.json"), &models.verbosity)?;
+    write_json(&dir.join("models-cache.json"), &models.ids)
+}
+
+/// Models the gateway says accept `verbosity`; empty until the model list has been fetched.
+pub fn load_verbosity_models(dir: &Path) -> Vec<String> {
+    read_json(&dir.join("verbosity-models.json")).unwrap_or_default()
 }
 
 pub fn load_providers_cache(dir: &Path) -> Providers {
