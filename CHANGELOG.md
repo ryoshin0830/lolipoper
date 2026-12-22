@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/ryoshin0830/lolipoper/compare/v0.6.0...v0.6.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **codex:** stop sending verbosity to models that don't take it ([#28](https://github.com/ryoshin0830/lolipoper/issues/28)) ([af5e15f](https://github.com/ryoshin0830/lolipoper/commit/af5e15f0d63f8a4d27142144806d8b7f3b3d9ae4))
+
 ## [0.6.0](https://github.com/ryoshin0830/lolipoper/compare/v0.5.0...v0.6.0) (2026-12-18)
 
 
