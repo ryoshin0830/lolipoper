@@ -220,9 +220,23 @@ panes); a spinner takes its place while a fetch runs.
   `models-cache.json` and `providers-cache.json`, so a refresh in the popup, another panel, or
   the launcher (after `Ctrl+B d` and coming back, the old panel process is still there) shows
   within half a second.
-- **One writer at a time**: `save_model_list` writes `pi/models.json`, `pi/settings.json`, the
-  dsh patch and the caches under `dsh.lock`, which `apply_models` takes too, for the active model
-  saved at that moment. If a write fails, all of them are put back.
+- **One place decides what is saved**: a fetch carries its key ID and the time it began
+  (`Fetch`). Under `dsh.lock`, which every writer of these files takes, `save_model_list` drops
+  the list if another key is in use by now or a fetch that began later was already saved for the
+  same key, and otherwise writes the pi files, the dsh patch and the caches for the active model
+  saved at that moment. The last saved `Fetch` is in `models-fetch.json`; a time in the future (the
+  clock was set back) is ignored. `save_providers` takes a catalog only if the list of the same
+  fetch is the one saved last, so a list that could not be saved takes its catalog with it. The
+  launcher saves its list, and the model it picks if the one in use is gone, the same way.
+- **A list is shown only for its own key**: after a key switch the panel shows none until the new
+  key's list arrives. (The provider catalog is fetched without a key.)
+- **All files or none**: before a save, the files it may write are read. One that exists but
+  cannot be read stops the save, since it could not be put back. If a write fails, only the
+  changed files are put back, and one that cannot be is named in the error.
+- **Panels do not wait for the lock**: if another process holds it, the panel tries again in its
+  next loop (80 ms) and keeps drawing and taking keys. A model picked meanwhile is applied when the
+  lock is free; `Esc` cancels it. The save itself runs in the panel's loop (about 25 ms for 200
+  models on an Apple silicon SSD).
 - **A model in use that is no longer listed is never swapped.** The panel and the popup warn
   until another model is picked, the pinned provider is left alone, and the dsh patch keeps the
   model as its default: dsh then stops with `UNKNOWN_MODEL`, as Claude Code, Codex and pi stop
@@ -255,7 +269,8 @@ response header `X-AIGateway-Served-Provider` names the provider that served a r
 - **One pair is remembered**: `models-state.json` gets `provider` next to `active`. Picking
   another model (or the model row itself) clears it. At launch the pair is kept only while
   the model is still served. When a fresh catalog no longer lists the pinned provider for the
-  model, the panel falls back to auto and says so in a notice.
+  model, the panel falls back to auto and says so in a notice; this is judged under the lock on
+  the pair saved then, so it never undoes a pick just made in another panel.
 - **What the harnesses get** (`Models::routed`): the active ID, or with a provider
   `<provider>/<canonical id>`; short Claude IDs become `anthropic/<id>` first
   (`vertex/claude-haiku-5-5` is a 404). Claude Code gets it as `--model` and the

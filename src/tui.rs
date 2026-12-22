@@ -2813,7 +2813,7 @@ fn spawn_launch_prep(
                 } else {
                     "Failed to fetch models"
                 },
-                e.localized(ja)
+                e
             );
             let _ = tx.send(BgMsg::LaunchErr(launch_id, msg, true));
             return;

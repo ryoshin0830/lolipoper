@@ -9,7 +9,9 @@
 
 use crate::browser;
 use crate::gateway::{self, BudgetState, GatewayError, KeyInfo};
-use crate::launch::{self, HarnessStatus, RunningHarness, SessionSummary};
+use crate::launch::{
+    self, Fetch, HarnessStatus, ModelsLock, RunningHarness, Saved, SessionSummary,
+};
 use crate::mgmt;
 use crate::store::{self, MgmtCache, MgmtKeyMeta, MgmtMeta, Models, SavedKey, State, StatusCache};
 use crate::theme::{self, Theme};
@@ -29,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelMode {
@@ -222,6 +224,8 @@ pub struct PanelApp {
     /// The lists as they were when `r` was pressed, to say what changed; `None` for the
     /// panel's own polls, which stay silent.
     before_refresh: Option<(Vec<String>, gateway::Providers)>,
+    /// The model just picked, until it is saved (another process may be saving right now).
+    pending_pick: Option<Models>,
     pub search: String,
     pub searching: bool,
     pub notice: Option<(String, bool)>,
@@ -235,28 +239,37 @@ pub struct PanelApp {
     pub tick: usize,
 }
 
-/// Rows `text` takes when wrapped at spaces, as `Paragraph` does (Japanese has few, so a
-/// plain width division comes out short and cuts the last row).
-fn notice_rows(text: &str, width: usize) -> u16 {
-    let width = width.max(1);
-    let rows = |line: &str| {
-        let (mut rows, mut used) = (1, 0);
-        for word in line.split_whitespace().map(UnicodeWidthStr::width) {
-            if used > 0 && used + 1 + word > width {
-                rows += 1;
-                used = word;
-            } else {
-                used += word + usize::from(used > 0);
+/// `text` in rows of at most `width` cells: broken at spaces, and anywhere in a word longer
+/// than a row (Japanese). `Paragraph`'s own wrapping lets a wide character run over an odd
+/// width, which loses characters, and does not tell how many rows it takes.
+fn wrap_notice(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut row = String::new();
+        for word in line.split_whitespace() {
+            if !row.is_empty() {
+                // A longer word starts here if at least its first character fits.
+                let need = if word.width() > width {
+                    2
+                } else {
+                    word.width()
+                };
+                if row.width() + 1 + need > width {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.push(' ');
+                }
             }
-            // A wide character never straddles the edge, so an odd width loses a cell per row.
-            while used > width {
-                rows += 1;
-                used -= width.saturating_sub(1).max(1);
+            for c in word.chars() {
+                if !row.is_empty() && row.width() + c.width().unwrap_or(0) > width {
+                    rows.push(std::mem::take(&mut row));
+                }
+                row.push(c);
             }
         }
-        rows
-    };
-    text.lines().map(rows).sum()
+        rows.push(row);
+    }
+    rows
 }
 
 impl PanelApp {
@@ -304,6 +317,7 @@ impl PanelApp {
             models_error: None,
             models_fetching: false,
             before_refresh: None,
+            pending_pick: None,
             search: String::new(),
             searching: false,
             notice: None,
@@ -452,6 +466,65 @@ impl PanelApp {
         }
     }
 
+    /// Shows what became of a fetched model list.
+    fn on_list_saved(&mut self, dir: &Path, ids: Vec<String>, saved: Result<Saved>) {
+        match saved {
+            Ok(Saved::Yes(_)) => self.on_models(Ok(ids)),
+            Ok(Saved::Newer) => self.on_models(Ok(launch::saved_list(dir, &self.key_id))),
+            Ok(Saved::OtherKey) => {}
+            Err(e) => self.on_save_error(&*e),
+        }
+    }
+
+    /// Shows what became of a fetched catalog. One that could not be fetched (`None`) hides
+    /// every provider choice (a saved pin still shows in GATEWAY and is still sent).
+    fn on_providers_saved(
+        &mut self,
+        dir: &Path,
+        providers: Option<gateway::Providers>,
+        saved: Result<Saved>,
+    ) {
+        let gone = match saved {
+            Ok(Saved::Yes(gone)) => {
+                let ok = providers.is_some();
+                self.models_active = store::load_models(dir);
+                self.set_providers(providers.unwrap_or_default());
+                let head = self.before_refresh.is_some();
+                self.report_refresh(ok);
+                gone.map(|p| (p, head))
+            }
+            Ok(Saved::Newer) => {
+                self.set_catalog(launch::saved_list(dir, &self.key_id));
+                self.set_providers(store::load_providers_cache(dir));
+                self.report_refresh(true);
+                None
+            }
+            Ok(Saved::OtherKey) => None,
+            Err(e) => {
+                self.on_save_error(&*e);
+                None
+            }
+        };
+        if let Some((gone, refreshed)) = gone {
+            let head = self.notice.take().filter(|_| refreshed);
+            let head = head.map_or(String::new(), |(txt, _)| txt + "\n");
+            self.notice = Some((
+                if self.ja {
+                    format!("{head}経由 {gone} は一覧から消えました\n自動に戻しました")
+                } else {
+                    format!("{head}{gone} no longer serves this model\nBack to auto")
+                },
+                true,
+            ));
+        }
+    }
+
+    /// The files are as before, so what is on screen stays too.
+    fn on_save_error(&mut self, e: &dyn std::error::Error) {
+        self.before_refresh = None;
+        self.notice = Some((format!("✗ {e}"), true));
+    }
+
     /// Says what `r` changed, once the model list and the catalog have both answered.
     fn report_refresh(&mut self, catalog_ok: bool) {
         let Some((models, providers)) = self.before_refresh.take() else {
@@ -503,13 +576,14 @@ impl PanelApp {
                 .is_some_and(|m| !self.catalog.contains(m))
     }
 
-    /// Takes the result of a catalog fetch. A failed fetch hides every provider choice
-    /// (a saved pin still shows in GATEWAY and is still sent). Only a fresh catalog can
-    /// drop a pin: the returned pair, when its provider no longer serves the model.
-    pub fn on_providers(&mut self, p: Option<gateway::Providers>) -> Option<Models> {
-        let fresh = p.is_some();
-        self.set_providers(p.unwrap_or_default());
-        fresh.then(|| self.unpinned_if_gone()).flatten()
+    /// Drops a pick that is still waiting to be saved; false if there is none.
+    fn cancel_pick(&mut self) -> bool {
+        let waiting = self.pending_pick.take().is_some();
+        if waiting {
+            let text = self.s("切り替えを取り消しました", "Switch cancelled");
+            self.notice = Some((text.into(), true));
+        }
+        waiting
     }
 
     fn sync_selection(&mut self) {
@@ -597,21 +671,6 @@ impl PanelApp {
         gateway::providers_for(&self.providers, id)
     }
 
-    /// The saved pair with its provider dropped, when the catalog no longer lists it.
-    /// A model that is gone altogether keeps its pair: the user is asked to pick again.
-    fn unpinned_if_gone(&self) -> Option<Models> {
-        if self.active_missing() {
-            return None;
-        }
-        let m = &self.models_active;
-        let p = m.provider.as_deref()?;
-        let id = m.active.as_deref()?;
-        (!self.providers_of(id).iter().any(|x| x == p)).then(|| Models {
-            provider: None,
-            ..m.clone()
-        })
-    }
-
     /// Concise toast without repeating the model ID already visible above (M4-b).
     pub fn applied_toast(&self, model: &str) -> String {
         if gateway::is_small_context_model(model) {
@@ -650,6 +709,7 @@ impl PanelApp {
     pub fn is_animating(&self) -> bool {
         self.key_fetching
             || self.models_fetching
+            || self.pending_pick.is_some()
             || self.restarting
             || ((self.mode == PanelMode::QuitPopup || self.quit_confirm)
                 && self.session_summary.is_none())
@@ -682,6 +742,9 @@ impl PanelApp {
     }
 
     pub fn on_key(&mut self, k: KeyEvent) -> PanelAction {
+        if k.code == KeyCode::Esc && self.cancel_pick() {
+            return PanelAction::None;
+        }
         let is_popup = self.mode != PanelMode::Sidebar;
         let ctrl_c = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
 
@@ -1453,7 +1516,15 @@ impl PanelApp {
         let filtered: Vec<String> = self.filtered_models().into_iter().cloned().collect();
         let rows = self.rows();
         let notices = self.current_notices();
-        let notice_h = notices.iter().map(|(txt, _)| notice_rows(txt, w)).sum();
+        let notice_lines: Vec<Line> = notices
+            .iter()
+            .flat_map(|(txt, st)| {
+                wrap_notice(txt, w)
+                    .into_iter()
+                    .map(|l| Line::styled(l, *st))
+            })
+            .collect();
+        let notice_h = notice_lines.len() as u16;
         let guide_h: u16 = if show_inline_guide { 5 } else { 0 };
 
         let [
@@ -1664,14 +1735,7 @@ impl PanelApp {
             }
         }
 
-        let notice_lines: Vec<Line> = notices
-            .iter()
-            .flat_map(|(txt, st)| txt.lines().map(|l| Line::styled(l, *st)))
-            .collect();
-        f.render_widget(
-            Paragraph::new(notice_lines).wrap(Wrap { trim: true }),
-            notice_a,
-        );
+        f.render_widget(Paragraph::new(notice_lines), notice_a);
 
         if show_inline_guide {
             self.render_inline_guide(f, guide_a);
@@ -1797,12 +1861,12 @@ impl PanelApp {
     ) -> Rect {
         let w = area.width as usize;
         let notice = self.notice.as_ref();
-        let notice_h = notice.map_or(0, |(txt, _)| notice_rows(txt, w));
+        let notice_rows = notice.map_or(Vec::new(), |(txt, _)| wrap_notice(txt, w));
         let [head_a, sep1_a, body_a, notice_a, sep2_a, foot_a] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(notice_h),
+            Constraint::Length(notice_rows.len() as u16),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -1810,18 +1874,13 @@ impl PanelApp {
         f.render_widget(Paragraph::new(title), head_a);
         let rule = Line::styled("─".repeat(w), self.theme.border_subtle);
         f.render_widget(Paragraph::new(rule.clone()), sep1_a);
-        if let Some((txt, is_err)) = notice {
+        if let Some((_, is_err)) = notice {
             let st = if *is_err {
                 self.theme.status_warn
             } else {
                 self.theme.status_ok
             };
-            f.render_widget(
-                Paragraph::new(txt.as_str())
-                    .style(st)
-                    .wrap(Wrap { trim: true }),
-                notice_a,
-            );
+            f.render_widget(Paragraph::new(notice_rows.join("\n")).style(st), notice_a);
         }
         f.render_widget(Paragraph::new(rule), sep2_a);
         f.render_widget(Paragraph::new(self.theme.keycap_footer(footer, w)), foot_a);
@@ -2587,14 +2646,10 @@ impl PanelApp {
 
 enum PanelMsg {
     KeyResult(String, std::result::Result<KeyInfo, GatewayError>),
-    /// The model list, with the ID of the key it was fetched with.
-    ModelsResult(
-        String,
-        std::result::Result<gateway::ModelList, GatewayError>,
-    ),
+    ModelsResult(Fetch, std::result::Result<gateway::ModelList, GatewayError>),
     /// The provider catalog, fetched after each model list that arrived (`None`: not
     /// available).
-    ProvidersResult(String, Option<gateway::Providers>),
+    ProvidersResult(Fetch, Option<gateway::Providers>),
     HarnessesDetected {
         model: String,
         harnesses: Vec<RunningHarness>,
@@ -2622,15 +2677,16 @@ fn spawn_fetch_key(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) {
 }
 
 fn spawn_fetch_models(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) {
+    let fetch = Fetch::begin(&key_id);
     std::thread::spawn(move || {
         let res = store::get_secret_gateway(&dir, &key_id)
             .and_then(|s| gateway::models(&gateway::base_url(), &s));
         let ok = res.is_ok();
         // The list goes out first, so a slow catalog never holds it back.
-        let _ = tx.send(PanelMsg::ModelsResult(key_id.clone(), res));
+        let _ = tx.send(PanelMsg::ModelsResult(fetch.clone(), res));
         if ok {
             let providers = gateway::providers(&gateway::base_url()).ok();
-            let _ = tx.send(PanelMsg::ProvidersResult(key_id, providers));
+            let _ = tx.send(PanelMsg::ProvidersResult(fetch, providers));
         }
     });
 }
@@ -2698,7 +2754,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let state = State::load(dir)?;
     let models_active = store::load_models(dir);
     let cached_status = store::load_status_cache(dir);
-    let cached_models = store::load_models_cache(dir);
+    let cached_models = launch::saved_list(dir, state.last.as_deref().unwrap_or_default());
     let has_cached_models = !cached_models.is_empty();
     let fresh_status = cached_status.as_ref().is_some_and(|c| {
         Some(c.key_id.as_str()) == state.last.as_deref()
@@ -2732,6 +2788,8 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
 
     let (tx, rx) = mpsc::channel::<PanelMsg>();
     let mut sched = PollSchedule::new(Instant::now(), has_cached_models, !app.providers.is_empty());
+    // Fetched lists whose turn to be saved has not come: another process is saving.
+    let mut waiting: Vec<PanelMsg> = Vec::new();
     if fresh_status {
         sched.next_key_at = Instant::now() + jittered(60, store::now_unix());
     }
@@ -2786,6 +2844,8 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                                 sched.key_failures = 0;
                                 sched.next_key_at = now;
                                 sched.next_models_at = now;
+                                // The list of the key before is not this key's.
+                                app.set_catalog(launch::saved_list(dir, new_id));
                             }
                         }
                         app.mgmt = st.mgmt;
@@ -2808,7 +2868,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 let lm = store::file_mtime(&list_path);
                 if lm != last_list_mtime {
                     last_list_mtime = lm;
-                    let ids = store::load_models_cache(dir);
+                    let ids = launch::saved_list(dir, &app.key_id);
                     if !ids.is_empty() {
                         app.on_models(Ok(ids));
                         dirty = true;
@@ -2859,7 +2919,59 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 }
             }
 
-            while let Ok(msg) = rx.try_recv() {
+            if let Some(next) = app.pending_pick.take() {
+                dirty = true;
+                match ModelsLock::try_get(dir).map(|lock| launch::apply_models(&lock?, dir, &next))
+                {
+                    None => {
+                        app.notice = Some((
+                            app.s(
+                                "別の画面が保存中 · 終わりしだい切り替えます\nEsc で取り消し",
+                                "Another panel is saving · switching next\nEsc to cancel",
+                            )
+                            .into(),
+                            true,
+                        ));
+                        app.pending_pick = Some(next);
+                    }
+                    Some(Ok(())) => {
+                        let id = next.active.clone().unwrap_or_default();
+                        app.models_active = next;
+                        app.notice = None;
+                        if app.restarting {
+                            app.notice = Some((app.applied_toast(&id), false));
+                        } else {
+                            spawn_detect_harnesses(dir.to_path_buf(), id, tx.clone());
+                        }
+                    }
+                    Some(Err(e)) => app.notice = Some((format!("✗ {e}"), true)),
+                }
+            }
+
+            for msg in std::mem::take(&mut waiting)
+                .into_iter()
+                .chain(rx.try_iter())
+            {
+                // Lists are saved in the order they came, and never waited for here.
+                let needs_lock = matches!(
+                    msg,
+                    PanelMsg::ModelsResult(_, Ok(_)) | PanelMsg::ProvidersResult(..)
+                );
+                let lock = if needs_lock {
+                    match waiting
+                        .is_empty()
+                        .then(|| ModelsLock::try_get(dir))
+                        .flatten()
+                    {
+                        Some(lock) => Some(lock),
+                        None => {
+                            waiting.push(msg);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 dirty = true;
                 let seed = store::now_unix() ^ (app.tick as u64);
                 match msg {
@@ -2890,68 +3002,33 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                             }
                         }
                     }
-                    PanelMsg::ProvidersResult(id, providers) => {
+                    PanelMsg::ProvidersResult(fetch, providers) => {
                         app.models_fetching = false;
-                        if id != app.key_id {
-                            continue;
-                        }
-                        if let Some(p) = &providers {
-                            let _ = store::save_providers_cache(dir, p);
-                            last_providers_mtime = store::file_mtime(&providers_path);
-                        }
-                        let catalog_ok = providers.is_some();
-                        // Judge the pair as saved now: another panel may just have picked one.
-                        app.models_active = store::load_models(dir);
-                        let refreshed = app.before_refresh.is_some();
-                        // A pinned provider that no longer serves the model falls back to auto.
-                        let unpinned = app.on_providers(providers);
-                        app.report_refresh(catalog_ok);
-                        if let Some(next) = unpinned
-                            && launch::apply_models(dir, &next).is_ok()
-                        {
-                            let gone = app.models_active.provider.take().unwrap_or_default();
-                            let head = app.notice.take().filter(|_| refreshed);
-                            let head = head.map_or(String::new(), |(txt, _)| txt + "\n");
-                            app.notice = Some((
-                                if ja {
-                                    format!(
-                                        "{head}経由 {gone} は一覧から消えました\n自動に戻しました"
-                                    )
-                                } else {
-                                    format!(
-                                        "{head}{gone} no longer serves this model\nBack to auto"
-                                    )
-                                },
-                                true,
-                            ));
-                            app.models_active = next;
-                            last_models_mtime = store::file_mtime(&models_path);
-                        }
+                        let Some(lock) = lock else { continue };
+                        let saved = lock.and_then(|l| {
+                            launch::save_providers(&l, dir, &fetch, providers.as_ref())
+                        });
+                        app.on_providers_saved(dir, providers, saved);
                     }
-                    PanelMsg::ModelsResult(id, res) => {
-                        if id != app.key_id {
-                            // The key changed meanwhile: `next_models_at` is already due, and
-                            // the catalog of this fetch is still to come if the list arrived.
-                            app.models_fetching = res.is_ok();
+                    PanelMsg::ModelsResult(fetch, Err(e)) => {
+                        if fetch.key_id != app.key_id {
+                            // The key changed meanwhile: `next_models_at` is already due.
+                            app.models_fetching = false;
                             continue;
                         }
-                        if res.as_ref().is_err_and(GatewayError::is_auth) {
-                            sched.auth_stopped = true;
+                        sched.auth_stopped |= e.is_auth();
+                        sched.on_models_done(Instant::now(), false, seed);
+                        app.on_models(Err(e));
+                    }
+                    PanelMsg::ModelsResult(fetch, Ok(list)) => {
+                        let Some(lock) = lock else { continue };
+                        let saved =
+                            lock.and_then(|l| launch::save_model_list(&l, dir, &fetch, &list));
+                        // After a key switch the new key's fetch is due: do not put it off.
+                        if !matches!(saved, Ok(Saved::OtherKey)) {
+                            sched.on_models_done(Instant::now(), saved.is_ok(), seed);
                         }
-                        sched.on_models_done(Instant::now(), res.is_ok(), seed);
-                        let saved = match &res {
-                            Ok(list) => launch::save_model_list(dir, list),
-                            Err(_) => Ok(()),
-                        };
-                        match saved {
-                            Ok(()) => app.on_models(res.map(|l| l.ids)),
-                            // The files are as before, so the list on screen stays too.
-                            Err(e) => {
-                                app.before_refresh = None;
-                                app.notice = Some((format!("✗ {e}"), true));
-                            }
-                        }
-                        last_list_mtime = store::file_mtime(&list_path);
+                        app.on_list_saved(dir, list.ids, saved);
                     }
                     PanelMsg::HarnessesDetected { model, harnesses } => {
                         app.open_restart_confirm(model, harnesses);
@@ -2994,6 +3071,8 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
             };
             match action {
                 PanelAction::None => {}
+                // `q` in the popup: say so instead of losing the pick with the window.
+                PanelAction::Close if app.cancel_pick() => {}
                 PanelAction::Close => return Ok(()),
                 PanelAction::Refresh => {
                     let now = Instant::now();
@@ -3017,22 +3096,12 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 }
                 PanelAction::SelectModel(id, provider) => {
                     let next = Models {
-                        active: Some(id.clone()),
+                        active: Some(id),
                         provider,
                         fetched: true,
                     };
-                    match launch::apply_models(dir, &next) {
-                        Ok(()) => {
-                            app.models_active = next;
-                            last_models_mtime = store::file_mtime(&models_path);
-                            if app.restarting {
-                                app.notice = Some((app.applied_toast(&id), false));
-                            } else {
-                                spawn_detect_harnesses(dir.to_path_buf(), id, tx.clone());
-                            }
-                        }
-                        Err(e) => app.notice = Some((format!("✗ {e}"), true)),
-                    }
+                    // Saved at the top of the loop, before the next key is read.
+                    app.pending_pick = Some(next);
                 }
                 PanelAction::StartRestart(targets) => {
                     spawn_restart_harnesses(dir.to_path_buf(), targets, tx.clone());
@@ -3301,7 +3370,6 @@ mod tests {
         let side = render_panel(&mut app, 34, 34);
         assert!(side.contains("経由      deepinfra 固定"), "{side}");
         assert!(side.contains("▎ ● └ deepinfra"), "{side}");
-        assert_eq!(app.unpinned_if_gone(), None);
 
         // A catalog refresh that adds or drops child rows keeps the cursor on its model.
         app.list.select(Some(4));
@@ -3330,10 +3398,6 @@ mod tests {
         app.search = "deepinfra".into();
         assert_eq!(app.filtered_models(), vec![ds]);
         app.search.clear();
-
-        // The catalog drops the pinned provider: back to auto.
-        app.providers.insert(ds.into(), vec!["alibaba".into()]);
-        assert_eq!(app.unpinned_if_gone().unwrap().provider, None);
     }
 
     #[test]
@@ -3382,7 +3446,7 @@ mod tests {
         );
 
         // The catalog fetch fails: no provider choices, but the pin still shows and stays.
-        assert_eq!(app.on_providers(None), None);
+        app.set_providers(Default::default());
         assert_eq!(app.rows().len(), 4, "no child rows");
         assert_eq!(app.cursor_key(), Some((ds.into(), None)));
         assert!(app.is_row_active(&ModelRow::Model(ds.into())));
@@ -3390,15 +3454,6 @@ mod tests {
         let out = render_panel(&mut app, 60, 22);
         assert!(!out.contains("├") && !out.contains("自動"), "{out}");
         assert!(out.contains("deepinfra 固定"), "{out}");
-
-        // A fresh catalog that still lists it keeps the pin; one that dropped it unpins.
-        assert_eq!(
-            app.on_providers(Some(cat(&[(ds, &["alibaba", "deepinfra"])]))),
-            None
-        );
-        assert_eq!(app.cursor_key(), Some((ds.into(), None)));
-        let unpinned = app.on_providers(Some(cat(&[(ds, &["alibaba", "vertex"])])));
-        assert_eq!(unpinned.unwrap().provider, None);
     }
 
     /// A panel on `ids` with `active` in use, and the providers `x/a` runs on.
@@ -3435,7 +3490,7 @@ mod tests {
 
             // The panel's own poll: the list changes, nothing is said.
             app.on_models(list(&["x/a", "x/b", "x/c"]));
-            app.on_providers(Some(same.clone()));
+            app.set_providers(same.clone());
             app.report_refresh(true);
             assert_eq!(app.notice, None);
 
@@ -3448,7 +3503,7 @@ mod tests {
             app.on_models(list(&["x/a", "x/d", "x/e"]));
             assert!(app.models_fetching && app.notice.is_none());
             app.models_fetching = false;
-            app.on_providers(Some(same.clone()));
+            app.set_providers(same.clone());
             app.report_refresh(true);
             let out = render_panel(&mut app, 38, 40);
             assert!(out.contains("✓ 更新済 · モデル +2 −2"), "{out}");
@@ -3467,7 +3522,7 @@ mod tests {
             // The models stay, one of them runs elsewhere.
             app.begin_refresh();
             app.on_models(list(&["x/a"]));
-            app.on_providers(Some([("x/a".to_string(), vec!["p3".to_string()])].into()));
+            app.set_providers([("x/a".to_string(), vec!["p3".to_string()])].into());
             app.report_refresh(true);
             assert!(
                 app.notice
@@ -3480,7 +3535,7 @@ mod tests {
             // The list arrived but the catalog did not.
             app.begin_refresh();
             app.on_models(list(&["x/a"]));
-            app.on_providers(None);
+            app.set_providers(Default::default());
             app.report_refresh(false);
             let out = render_panel(&mut app, 38, 40);
             assert!(out.contains("✗ 経由は取得できません · r 再試行"), "{out}");
@@ -3511,17 +3566,70 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_waiting_to_be_saved_can_be_cancelled_and_keeps_the_panel_awake() {
+        for mode in [PanelMode::Sidebar, PanelMode::ModelsPopup] {
+            let mut app = refresh_app(mode, "x/a", &["x/a", "x/b"]);
+            app.pending_pick = Some(Models::default());
+            assert!(app.is_animating());
+            assert_eq!(app.on_key(key(KeyCode::Down)), PanelAction::None);
+            assert_eq!(app.list.selected(), Some(1));
+            assert_eq!(app.on_key(key(KeyCode::Esc)), PanelAction::None);
+            assert!(app.pending_pick.is_none() && !app.is_animating());
+            assert_eq!(app.notice.unwrap().0, "切り替えを取り消しました");
+        }
+    }
+
+    #[test]
+    fn what_became_of_a_save_is_what_the_panel_shows() {
+        let dir = store::tests::tmpdir("panel-saved");
+        let ids = |v: &[&str]| list(v).unwrap();
+        let cat = |p: &str| -> gateway::Providers { [("x/a".into(), vec![p.into()])].into() };
+        let mut app = refresh_app(PanelMode::Sidebar, "x/a", &["x/a"]);
+        let shown = app.providers.clone();
+
+        // The list could not be saved: an error, no "refreshed", the screen stays. So too when
+        // the catalog could not be.
+        for in_catalog in [false, true] {
+            app.begin_refresh();
+            if in_catalog {
+                app.on_providers_saved(&dir, Some(cat("p9")), Err("disk full".into()));
+            } else {
+                app.on_list_saved(&dir, ids(&["x/a", "x/b"]), Err("disk full".into()));
+                app.on_providers_saved(&dir, Some(cat("p9")), Ok(Saved::OtherKey));
+            }
+            assert_eq!(app.notice, Some(("✗ disk full".into(), true)));
+            assert_eq!((&app.catalog, &app.providers), (&ids(&["x/a"]), &shown));
+        }
+
+        // A newer list was saved by another panel: that one is shown and reported.
+        let newer = gateway::ModelList {
+            ids: ids(&["x/a", "x/new", "x/new2"]),
+            verbosity: Vec::new(),
+        };
+        store::save_models_cache(&dir, &newer).unwrap();
+        store::save_providers_cache(&dir, &cat("p2")).unwrap();
+        app.begin_refresh();
+        app.on_list_saved(&dir, ids(&["x/a", "x/old"]), Ok(Saved::Newer));
+        app.on_providers_saved(&dir, Some(cat("p1")), Ok(Saved::Newer));
+        assert_eq!((&app.catalog, &app.providers), (&newer.ids, &cat("p2")));
+        assert!(app.notice.as_ref().unwrap().0.contains("+2 −0"));
+
+        // The pinned provider is gone: said below what the refresh changed.
+        app.begin_refresh();
+        app.on_providers_saved(&dir, Some(cat("p1")), Ok(Saved::Yes(Some("p2".into()))));
+        let text = app.notice.unwrap().0;
+        assert!(text.starts_with("✓ 更新済") && text.ends_with("自動に戻しました"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_model_gone_from_the_list_is_kept_and_warned_about_until_another_is_picked() {
         for mode in [PanelMode::Sidebar, PanelMode::ModelsPopup] {
             let mut app = refresh_app(mode, "x/a", &["x/a", "x/b"]);
             app.models_active.provider = Some("p2".into());
             app.begin_refresh();
             app.on_models(list(&["x/b"]));
-            // The catalog dropped the model as well: the pair stays as the user left it.
-            assert_eq!(
-                app.on_providers(Some([("x/b".into(), vec!["p1".into()])].into())),
-                None
-            );
+            app.set_providers([("x/b".into(), vec!["p1".into()])].into());
             app.report_refresh(true);
             assert_eq!(app.models_active.active.as_deref(), Some("x/a"));
             let warning = "⚠ 使用中のモデルが一覧にありません";
@@ -3558,21 +3666,17 @@ mod tests {
                 "経由 deepinfra は一覧から消えました\n自動に戻しました",
                 "⚠ 使用中のモデルが一覧にありません\n↵ で別のモデルを選んでください",
             ] {
-                let rows = notice_rows(text, w);
-                let mut term =
-                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(w as u16, rows + 4))
-                        .unwrap();
-                term.draw(|f| {
-                    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), f.area())
-                })
-                .unwrap();
-                let out =
-                    crate::tui::tests::buf_to_string(term.backend().buffer(), w as u16, rows + 4);
-                let used = out.trim_end().lines().count();
-                assert!(
-                    used <= rows as usize,
-                    "w={w} rows={rows} used={used}\n{out}"
-                );
+                let rows = wrap_notice(text, w);
+                assert!(rows.iter().all(|r| r.width() <= w), "w={w} {rows:?}");
+                let h = rows.len() as u16;
+                let backend = ratatui::backend::TestBackend::new(w as u16, h);
+                let mut term = ratatui::Terminal::new(backend).unwrap();
+                term.draw(|f| f.render_widget(Paragraph::new(rows.join("\n")), f.area()))
+                    .unwrap();
+                // In exactly the rows reserved, every character is on screen.
+                let out = crate::tui::tests::buf_to_string(term.backend().buffer(), w as u16, h);
+                let solid = |s: &str| s.split_whitespace().collect::<String>();
+                assert_eq!(solid(&out), solid(text), "w={w}\n{out}");
             }
         }
     }
