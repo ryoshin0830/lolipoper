@@ -2410,7 +2410,7 @@ impl PanelApp {
 
 enum PanelMsg {
     KeyResult(String, std::result::Result<KeyInfo, GatewayError>),
-    ModelsResult(std::result::Result<Vec<String>, GatewayError>),
+    ModelsResult(std::result::Result<gateway::ModelList, GatewayError>),
     /// The provider catalog fetched after the model list (`None`: not available).
     ProvidersResult(Option<gateway::Providers>),
     HarnessesDetected {
@@ -2712,8 +2712,9 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     PanelMsg::ModelsResult(res) => {
                         app.models_fetching = false;
                         match res {
-                            Ok(ids) => {
-                                let _ = store::save_models_cache(dir, &ids);
+                            Ok(list) => {
+                                let _ = store::save_models_cache(dir, &list);
+                                let ids = list.ids;
                                 let _ = launch::write_pi(dir, &ids, &app.models_active);
                                 let _ = launch::sync_dsh(dir, Some(&ids));
                                 app.set_catalog(ids);

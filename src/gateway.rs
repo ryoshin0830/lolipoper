@@ -259,6 +259,15 @@ struct Data<T> {
 struct Model {
     id: String,
     output_modality: Option<String>,
+    #[serde(default)]
+    supported_parameters: Option<Vec<String>>,
+}
+
+/// The gateway's text models, and those of them that accept `verbosity`.
+#[derive(Debug, PartialEq)]
+pub struct ModelList {
+    pub ids: Vec<String>,
+    pub verbosity: Vec<String>,
 }
 
 pub(crate) fn shared_agent() -> &'static ureq::Agent {
@@ -389,13 +398,26 @@ pub fn is_small_context_model(id: &str) -> bool {
 
 /// IDs of valid text models only (`auto` has no `output_modality`, image models,
 /// excluded models, and malformed IDs are dropped).
-pub fn models(base: &str, key: &str) -> std::result::Result<Vec<String>, GatewayError> {
-    Ok(get::<Vec<Model>>(base, "/v1/models", key)?
+pub fn models(base: &str, key: &str) -> std::result::Result<ModelList, GatewayError> {
+    let models: Vec<Model> = get::<Vec<Model>>(base, "/v1/models", key)?
         .into_iter()
         .filter(|m| m.output_modality.as_deref() == Some("text"))
-        .map(|m| m.id)
-        .filter(|id| is_valid_model_id(id) && !is_excluded_model(id))
-        .collect())
+        .filter(|m| is_valid_model_id(&m.id) && !is_excluded_model(&m.id))
+        .collect();
+    let verbosity = models
+        .iter()
+        .filter(|m| {
+            m.supported_parameters
+                .iter()
+                .flatten()
+                .any(|p| p == "verbosity")
+        })
+        .map(|m| m.id.clone())
+        .collect();
+    Ok(ModelList {
+        ids: models.into_iter().map(|m| m.id).collect(),
+        verbosity,
+    })
 }
 
 /// Which providers serve each model with no key of the user's own: model name ->
@@ -722,12 +744,12 @@ mod tests {
                "byokRequired":false,"zdr":false},{"id":"claude-a","output_modality":"text"},
                {"id":"openai/gpt-oss-20b","output_modality":"text"},
                {"id":"bad\nmodel","output_modality":"text"},
-               {"id":"x/image","output_modality":"image"},{"id":"openai/gpt-6-sol","output_modality":"text"}]}"#,
+               {"id":"x/image","output_modality":"image"},{"id":"openai/gpt-6-sol","output_modality":"text",
+               "supported_parameters":["tools","verbosity"]}]}"#,
         );
-        assert_eq!(
-            models(&base, "k").unwrap(),
-            vec!["claude-a", "openai/gpt-6-sol"]
-        );
+        let list = models(&base, "k").unwrap();
+        assert_eq!(list.ids, vec!["claude-a", "openai/gpt-6-sol"]);
+        assert_eq!(list.verbosity, vec!["openai/gpt-6-sol"]);
         assert!(is_excluded_model("openai/gpt-oss-20b"));
         assert!(is_small_context_model("alibaba/qwen3-32b"));
         assert!(!is_small_context_model("claude-sonnet-5-5"));
