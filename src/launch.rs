@@ -393,7 +393,7 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
         )?;
     }
     ensure_pi_base_url(dir);
-    let _ = sync_dsh(dir, None);
+    let _ = lock_models(dir).and_then(|_lock| sync_dsh(dir, None));
     let exec_shell = write_shell_rc_and_exec(dir, user_shell)?;
     let shell = bin.join("shell");
     let shims_q = sq(&shims.to_string_lossy());
@@ -581,7 +581,7 @@ fn write_pi_default(dir: &Path, model: &str, served_ids: Option<&[String]>) -> R
 
 /// Writes `pi/models.json` (with `maxTokens: 8192`, P1-7) and ensures `pi/settings.json`
 /// has a valid default model.
-pub fn write_pi(dir: &Path, ids: &[String], m: &Models) -> Result<()> {
+fn write_pi(dir: &Path, ids: &[String], m: &Models) -> Result<()> {
     let ids = harness_ids(ids, m);
     write_pi_models(dir, &ids)?;
     if let Some(d) = m
@@ -635,7 +635,9 @@ fn dsh_patch_path(dir: &Path) -> PathBuf {
     dir.join("dsh").join("lolipoper.patch.yml")
 }
 
-/// Writes the dsh patch: every gateway model and the active one as the default.
+/// Writes the dsh patch: every gateway model and the active one as the default. An active
+/// model the gateway stopped listing stays the default: dsh then says it has no such model,
+/// where another default would answer with a model nobody picked.
 fn write_dsh(dir: &Path, ids: &[String], m: &Models) -> Result<()> {
     let ids = harness_ids(ids, m);
     let default = m.routed();
@@ -653,23 +655,25 @@ fn write_dsh(dir: &Path, ids: &[String], m: &Models) -> Result<()> {
             "models": models,
         }}}}),
     ];
-    if let Some(m) = default
-        .as_deref()
-        .filter(|m| ids.iter().any(|i| i == m))
-        .or(ids.first().map(|s| s.as_str()))
-    {
+    if let Some(m) = default.as_deref().or(ids.first().map(|s| s.as_str())) {
         patch.push(serde_json::json!({ "id": "agent-default-model",
             "config": { "provider": "lolipop", "model": m } }));
     }
     store::write_json(&dsh_patch_path(dir), &patch)
 }
 
-/// Writes the dsh patch for the saved active model (`models-state.json`), with `ids` or,
-/// when `None`, the model list already in the patch (no patch yet: no-op; unreadable: error).
-/// Locked so a model pick and a list refresh in another process never land out of order.
-pub fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
+/// Held while the model files are written, so a model pick and a list refresh in another
+/// process never land out of order.
+fn lock_models(dir: &Path) -> Result<fs::File> {
     let lock = store::open_lock(dir, "dsh.lock")?;
     lock.lock()?;
+    Ok(lock)
+}
+
+/// Writes the dsh patch for the saved active model (`models-state.json`), with `ids` or,
+/// when `None`, the model list already in the patch (no patch yet: no-op; unreadable: error).
+/// The caller holds `lock_models`.
+fn sync_dsh(dir: &Path, ids: Option<&[String]>) -> Result<()> {
     let ids = match ids {
         Some(ids) => ids.to_vec(),
         None => match dsh_patch_ids(dir)? {
@@ -708,17 +712,36 @@ pub fn apply_models(dir: &Path, models: &Models) -> Result<()> {
     {
         return Err(format!("invalid model id: {id}").into());
     }
+    let _lock = lock_models(dir)?;
     // Fail before saving anything, so a pick is never applied to only some harnesses.
     dsh_patch_ids(dir)?;
-    // A write that fails halfway puts every file back, so no harness moves on alone.
+    all_or_nothing(dir, || write_models(dir, models))
+}
+
+/// Saves a fetched model list for the panels and hands it to pi and dsh, with the active
+/// model as saved right now (a pick made during the fetch wins).
+pub fn save_model_list(dir: &Path, list: &gateway::ModelList) -> Result<()> {
+    let _lock = lock_models(dir)?;
+    all_or_nothing(dir, || {
+        write_pi(dir, &list.ids, &store::load_models(dir))?;
+        sync_dsh(dir, Some(&list.ids))?;
+        store::save_models_cache(dir, list)
+    })
+}
+
+/// Runs `write`; if it fails halfway every model file is put back, so no harness moves on
+/// alone. The caller holds `lock_models`.
+fn all_or_nothing(dir: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
     let files = [
         dir.join("models-state.json"),
+        dir.join("models-cache.json"),
+        dir.join("verbosity-models.json"),
         dir.join("pi").join("models.json"),
         dir.join("pi").join("settings.json"),
         dsh_patch_path(dir),
     ];
     let before: Vec<Option<Vec<u8>>> = files.iter().map(|f| fs::read(f).ok()).collect();
-    let res = write_models(dir, models);
+    let res = write();
     if res.is_err() {
         for (f, b) in files.iter().zip(before) {
             let _ = match b {
@@ -745,9 +768,8 @@ fn write_models(dir: &Path, models: &Models) -> Result<()> {
 pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), GatewayError> {
     let key = store::get_secret_gateway(dir, key_id)?;
     let list = gateway::models(&gateway::base_url(), &key)?;
-    let _ = store::save_models_cache(dir, &list);
-    let ids = list.ids;
-    let picked = pick_models(&ids);
+    let ids = &list.ids;
+    let picked = pick_models(ids);
     let prev = store::load_models(dir);
     let kept = prev
         .active
@@ -758,8 +780,7 @@ pub fn prepare_models(dir: &Path, key_id: &str) -> std::result::Result<(), Gatew
         fetched: !ids.is_empty(),
     };
     let _ = store::save_models(dir, &merged);
-    let _ = write_pi(dir, &ids, &merged);
-    let _ = sync_dsh(dir, Some(&ids));
+    let _ = save_model_list(dir, &list);
     Ok(())
 }
 
@@ -3181,6 +3202,56 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
     }
 
     #[test]
+    fn a_fetched_list_reaches_pi_and_dsh_without_switching_the_model() {
+        let dir = store::tests::tmpdir("save-list");
+        let list = |v: &[&str]| gateway::ModelList {
+            ids: ids(v),
+            verbosity: ids(&["b"]),
+        };
+        let dsh_default = || {
+            store::read_json::<serde_json::Value>(&dsh_patch_path(&dir)).unwrap()[1]["config"]
+                ["model"]
+                .clone()
+        };
+        store::save_models(&dir, &pick("a")).unwrap();
+        save_model_list(&dir, &list(&["a", "b"])).unwrap();
+
+        // Grew by one, lost the model in use: both lists follow, the choice stays.
+        save_model_list(&dir, &list(&["b", "c"])).unwrap();
+        assert_eq!(store::load_models_cache(&dir), ids(&["b", "c"]));
+        assert_eq!(store::load_verbosity_models(&dir), ids(&["b"]));
+        assert_eq!(pi_model_ids(&dir).unwrap(), ids(&["b", "c"]));
+        assert_eq!(dsh_patch_ids(&dir).unwrap().unwrap(), ids(&["b", "c"]));
+        assert_eq!(store::load_models(&dir).active.as_deref(), Some("a"));
+        assert_eq!(dsh_default(), "a");
+
+        // Panels refreshing at once, with a pick in between, leave every file whole and equal.
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let dir = &dir;
+                s.spawn(move || {
+                    if i == 4 {
+                        apply_models(dir, &pick("c")).unwrap();
+                    } else {
+                        save_model_list(dir, &list(&["b", "c", "d"])).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(pi_model_ids(&dir).unwrap(), ids(&["b", "c", "d"]));
+        assert_eq!(dsh_patch_ids(&dir).unwrap().unwrap(), ids(&["b", "c", "d"]));
+        assert_eq!(dsh_default(), "c");
+
+        // A write that fails halfway (a directory where the dsh patch goes) changes nothing.
+        fs::remove_file(dsh_patch_path(&dir)).unwrap();
+        fs::create_dir(dsh_patch_path(&dir)).unwrap();
+        assert!(save_model_list(&dir, &list(&["z"])).is_err());
+        assert_eq!(pi_model_ids(&dir).unwrap(), ids(&["b", "c", "d"]));
+        assert_eq!(store::load_models_cache(&dir), ids(&["b", "c", "d"]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dsh_patch_lists_models_and_follows_active_model() {
         let dir = store::tests::tmpdir("dsh");
         let read = || -> serde_json::Value {
@@ -3204,8 +3275,10 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
             p[1],
             serde_json::json!({"id":"agent-default-model","config":{"provider":"lolipop","model":"b"}})
         );
+        // A model the gateway dropped stays the default: dsh reports it instead of quietly
+        // running another one.
         write_dsh(&dir, &all, &pick("gone")).unwrap();
-        assert_eq!(read()[1]["config"]["model"], "a");
+        assert_eq!(read()[1]["config"]["model"], "gone");
 
         // A pick keeps the patch's own model list (no models cache needed).
         let m = Models {
