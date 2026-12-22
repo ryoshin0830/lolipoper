@@ -10,7 +10,7 @@
 use crate::browser;
 use crate::gateway::{self, BudgetState, GatewayError, KeyInfo};
 use crate::launch::{
-    self, Fetch, HarnessStatus, ModelsLock, RunningHarness, Saved, SessionSummary,
+    self, Fetch, HarnessStatus, ModelsLock, Pick, RunningHarness, Saved, SessionSummary,
 };
 use crate::mgmt;
 use crate::store::{self, MgmtCache, MgmtKeyMeta, MgmtMeta, Models, SavedKey, State, StatusCache};
@@ -225,7 +225,7 @@ pub struct PanelApp {
     /// panel's own polls, which stay silent.
     before_refresh: Option<(Vec<String>, gateway::Providers)>,
     /// The model just picked, until it is saved (another process may be saving right now).
-    pending_pick: Option<Models>,
+    pending_pick: Option<Pick>,
     pub search: String,
     pub searching: bool,
     pub notice: Option<(String, bool)>,
@@ -496,7 +496,10 @@ impl PanelApp {
             Ok(Saved::Newer) => {
                 self.set_catalog(launch::saved_list(dir, &self.key_id));
                 self.set_providers(store::load_providers_cache(dir));
-                self.report_refresh(true);
+                // A catalog is only ever saved after its own list. If the one there is older,
+                // the newer fetch's is still to come, or never will.
+                let mtime = |f: &str| store::file_mtime(&dir.join(f));
+                self.report_refresh(mtime("providers-cache.json") > mtime("models-cache.json"));
                 None
             }
             Ok(Saved::OtherKey) => None,
@@ -2919,10 +2922,9 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 }
             }
 
-            if let Some(next) = app.pending_pick.take() {
+            if let Some(pick) = app.pending_pick.take() {
                 dirty = true;
-                match ModelsLock::try_get(dir).map(|lock| launch::apply_models(&lock?, dir, &next))
-                {
+                match ModelsLock::try_get(dir).map(|lock| pick.apply(&lock?, dir)) {
                     None => {
                         app.notice = Some((
                             app.s(
@@ -2932,11 +2934,22 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                             .into(),
                             true,
                         ));
-                        app.pending_pick = Some(next);
+                        app.pending_pick = Some(pick);
                     }
-                    Some(Ok(())) => {
-                        let id = next.active.clone().unwrap_or_default();
-                        app.models_active = next;
+                    Some(Ok(false)) => {
+                        app.models_active = store::load_models(dir);
+                        app.notice = Some((
+                            app.s(
+                                "モデルかキーが先に変わりました\n切り替えていません",
+                                "Model or key changed elsewhere\nNot switched",
+                            )
+                            .into(),
+                            true,
+                        ));
+                    }
+                    Some(Ok(true)) => {
+                        let id = pick.models.active.clone().unwrap_or_default();
+                        app.models_active = pick.models;
                         app.notice = None;
                         if app.restarting {
                             app.notice = Some((app.applied_toast(&id), false));
@@ -3101,7 +3114,10 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                         fetched: true,
                     };
                     // Saved at the top of the loop, before the next key is read.
-                    app.pending_pick = Some(next);
+                    match Pick::new(dir, next) {
+                        Ok(pick) => app.pending_pick = Some(pick),
+                        Err(e) => app.notice = Some((format!("✗ {e}"), true)),
+                    }
                 }
                 PanelAction::StartRestart(targets) => {
                     spawn_restart_harnesses(dir.to_path_buf(), targets, tx.clone());
@@ -3569,7 +3585,7 @@ mod tests {
     fn a_pick_waiting_to_be_saved_can_be_cancelled_and_keeps_the_panel_awake() {
         for mode in [PanelMode::Sidebar, PanelMode::ModelsPopup] {
             let mut app = refresh_app(mode, "x/a", &["x/a", "x/b"]);
-            app.pending_pick = Some(Models::default());
+            app.pending_pick = Some(Pick::default());
             assert!(app.is_animating());
             assert_eq!(app.on_key(key(KeyCode::Down)), PanelAction::None);
             assert_eq!(app.list.selected(), Some(1));
@@ -3601,18 +3617,28 @@ mod tests {
             assert_eq!((&app.catalog, &app.providers), (&ids(&["x/a"]), &shown));
         }
 
-        // A newer list was saved by another panel: that one is shown and reported.
-        let newer = gateway::ModelList {
-            ids: ids(&["x/a", "x/new", "x/new2"]),
-            verbosity: Vec::new(),
-        };
-        store::save_models_cache(&dir, &newer).unwrap();
+        // A newer list was saved by another panel: that one is shown and reported. Its catalog
+        // is not there yet at first, and may never be, so only the list counts as refreshed.
+        let newer = ids(&["x/a", "x/new", "x/new2"]);
         store::save_providers_cache(&dir, &cat("p2")).unwrap();
-        app.begin_refresh();
-        app.on_list_saved(&dir, ids(&["x/a", "x/old"]), Ok(Saved::Newer));
-        app.on_providers_saved(&dir, Some(cat("p1")), Ok(Saved::Newer));
-        assert_eq!((&app.catalog, &app.providers), (&newer.ids, &cat("p2")));
-        assert!(app.notice.as_ref().unwrap().0.contains("+2 −0"));
+        for (file, head) in [
+            ("models-cache.json", "一覧だけ更新済 · モデル +2 −0"),
+            ("providers-cache.json", "✓ 更新済 · モデル +2 −0"),
+        ] {
+            std::thread::sleep(Duration::from_millis(20));
+            if file == "models-cache.json" {
+                store::write_json(&dir.join(file), &newer).unwrap();
+            } else {
+                store::save_providers_cache(&dir, &cat("p2")).unwrap();
+            }
+            app.catalog = ids(&["x/a"]);
+            app.begin_refresh();
+            app.on_list_saved(&dir, ids(&["x/a", "x/old"]), Ok(Saved::Newer));
+            app.on_providers_saved(&dir, Some(cat("p1")), Ok(Saved::Newer));
+            assert_eq!((&app.catalog, &app.providers), (&newer, &cat("p2")));
+            let text = &app.notice.as_ref().unwrap().0;
+            assert!(text.starts_with(head), "{text}");
+        }
 
         // The pinned provider is gone: said below what the refresh changed.
         app.begin_refresh();

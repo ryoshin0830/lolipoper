@@ -224,18 +224,25 @@ panes); a spinner takes its place while a fetch runs.
   (`Fetch`). Under `dsh.lock`, which every writer of these files takes, `save_model_list` drops
   the list if another key is in use by now or a fetch that began later was already saved for the
   same key, and otherwise writes the pi files, the dsh patch and the caches for the active model
-  saved at that moment. The last saved `Fetch` is in `models-fetch.json`; a time in the future (the
-  clock was set back) is ignored. `save_providers` takes a catalog only if the list of the same
-  fetch is the one saved last, so a list that could not be saved takes its catalog with it. The
-  launcher saves its list, and the model it picks if the one in use is gone, the same way.
-- **A list is shown only for its own key**: after a key switch the panel shows none until the new
-  key's list arrives. (The provider catalog is fetched without a key.)
+  saved at that moment. A time in the future (the clock was set back) is ignored.
+  `save_providers` takes a catalog only if the list of the same fetch is the one saved last, so a
+  list that could not be saved takes its catalog with it. The launcher saves its list, and the
+  model it picks if the one in use is gone, the same way.
+- **A list is shown only for its own key**: `models-cache.json` holds the list, the models that
+  take `verbosity` and the `Fetch` they came from, so no reader pairs one key with another's list.
+  After a key switch the panel shows none until the new key's list arrives. The plain array 0.6.1
+  wrote does not name its key: it is used until the user switches keys, which removes it.
+  `switch_key` takes the same lock, so the key never changes in the middle of a save. (The provider
+  catalog is fetched without a key.)
+- **"Refreshed" covers what was saved**: if a later fetch overtook this one, its list is shown, and
+  the notice says only the list was refreshed unless that fetch's catalog is saved too, which is
+  when `providers-cache.json` is newer than `models-cache.json`.
 - **All files or none**: before a save, the files it may write are read. One that exists but
   cannot be read stops the save, since it could not be put back. If a write fails, only the
   changed files are put back, and one that cannot be is named in the error.
 - **Panels do not wait for the lock**: if another process holds it, the panel tries again in its
   next loop (80 ms) and keeps drawing and taking keys. A model picked meanwhile is applied when the
-  lock is free; `Esc` cancels it. The save itself runs in the panel's loop (about 25 ms for 200
+  lock is free, unless the key or the saved choice changed since the pick; `Esc` cancels it. The save itself runs in the panel's loop (about 25 ms for 200
   models on an Apple silicon SSD).
 - **A model in use that is no longer listed is never swapped.** The panel and the popup warn
   until another model is picked, the pinned provider is left alone, and the dsh patch keeps the

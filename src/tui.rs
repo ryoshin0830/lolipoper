@@ -3167,8 +3167,7 @@ pub fn run(dir: &Path) -> Result<bool> {
                     allow_no_models,
                 } => {
                     launch_gen += 1;
-                    app.state.last = Some(id.clone());
-                    app.state.save(dir)?;
+                    launch::switch_key(dir, &mut app.state, &id)?;
                     spawn_launch_prep(
                         launch_gen,
                         dir.to_path_buf(),

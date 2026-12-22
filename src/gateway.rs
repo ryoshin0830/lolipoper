@@ -264,7 +264,7 @@ struct Model {
 }
 
 /// The gateway's text models, and those of them that accept `verbosity`.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelList {
     pub ids: Vec<String>,
     pub verbosity: Vec<String>,
