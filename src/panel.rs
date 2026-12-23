@@ -81,7 +81,7 @@ struct PollSchedule {
 
 impl PollSchedule {
     /// Providers only come with the models fetch, so a missing providers cache fetches now
-    /// even when the launcher just wrote `models-cache.json`.
+    /// even when the launcher just wrote the list.
     fn new(now: Instant, has_cached_models: bool, has_cached_providers: bool) -> Self {
         Self {
             next_key_at: now,
@@ -499,7 +499,7 @@ impl PanelApp {
                 // A catalog is only ever saved after its own list. If the one there is older,
                 // the newer fetch's is still to come, or never will.
                 let mtime = |f: &str| store::file_mtime(&dir.join(f));
-                self.report_refresh(mtime("providers-cache.json") > mtime("models-cache.json"));
+                self.report_refresh(mtime("providers-cache.json") > mtime(launch::LIST_FILE));
                 None
             }
             Ok(Saved::OtherKey) => None,
@@ -2781,7 +2781,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let state_path = dir.join("state.json");
     let models_path = dir.join("models-state.json");
     let mgmt_cache_path = dir.join("mgmt-cache.json");
-    let list_path = dir.join("models-cache.json");
+    let list_path = dir.join(launch::LIST_FILE);
     let providers_path = dir.join("providers-cache.json");
     let mut last_state_mtime: Option<SystemTime> = store::file_mtime(&state_path);
     let mut last_models_mtime: Option<SystemTime> = store::file_mtime(&models_path);
@@ -3114,10 +3114,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                         fetched: true,
                     };
                     // Saved at the top of the loop, before the next key is read.
-                    match Pick::new(dir, next) {
-                        Ok(pick) => app.pending_pick = Some(pick),
-                        Err(e) => app.notice = Some((format!("✗ {e}"), true)),
-                    }
+                    app.pending_pick = Some(Pick::new(dir, &app.key_id, next));
                 }
                 PanelAction::StartRestart(targets) => {
                     spawn_restart_harnesses(dir.to_path_buf(), targets, tx.clone());
@@ -3622,12 +3619,13 @@ mod tests {
         let newer = ids(&["x/a", "x/new", "x/new2"]);
         store::save_providers_cache(&dir, &cat("p2")).unwrap();
         for (file, head) in [
-            ("models-cache.json", "一覧だけ更新済 · モデル +2 −0"),
+            (launch::LIST_FILE, "一覧だけ更新済 · モデル +2 −0"),
             ("providers-cache.json", "✓ 更新済 · モデル +2 −0"),
         ] {
             std::thread::sleep(Duration::from_millis(20));
-            if file == "models-cache.json" {
-                store::write_json(&dir.join(file), &newer).unwrap();
+            if file == launch::LIST_FILE {
+                let list = serde_json::json!({ "ids": newer, "verbosity": [] });
+                store::write_json(&dir.join(file), &serde_json::json!({ "list": list })).unwrap();
             } else {
                 store::save_providers_cache(&dir, &cat("p2")).unwrap();
             }

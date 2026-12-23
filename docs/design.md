@@ -217,7 +217,7 @@ panes); a spinner takes its place while a fetch runs.
   until a fetch succeeds. If only the catalog fails, the models are updated and provider choices
   are hidden (see Providers).
 - **Every view shows the newest list**: panels also watch the modification times of
-  `models-cache.json` and `providers-cache.json`, so a refresh in the popup, another panel, or
+  `model-list.json` and `providers-cache.json`, so a refresh in the popup, another panel, or
   the launcher (after `Ctrl+B d` and coming back, the old panel process is still there) shows
   within half a second.
 - **One place decides what is saved**: a fetch carries its key ID and the time it began
@@ -228,15 +228,17 @@ panes); a spinner takes its place while a fetch runs.
   `save_providers` takes a catalog only if the list of the same fetch is the one saved last, so a
   list that could not be saved takes its catalog with it. The launcher saves its list, and the
   model it picks if the one in use is gone, the same way.
-- **A list is shown only for its own key**: `models-cache.json` holds the list, the models that
+- **A list is shown only for its own key**: `model-list.json` holds the list, the models that
   take `verbosity` and the `Fetch` they came from, so no reader pairs one key with another's list.
-  After a key switch the panel shows none until the new key's list arrives. The plain array 0.6.1
-  wrote does not name its key: it is used until the user switches keys, which removes it.
+  After a key switch the panel shows none until the new key's list arrives. The plain arrays
+  0.6.1 reads (`models-cache.json`, `verbosity-models.json`) are written in the same save, so going
+  back to it works while the gateway is down. They do not name their key: this version reads them
+  only until `model-list.json` exists, and a key switch ends that too.
   `switch_key` takes the same lock, so the key never changes in the middle of a save. (The provider
   catalog is fetched without a key.)
 - **"Refreshed" covers what was saved**: if a later fetch overtook this one, its list is shown, and
   the notice says only the list was refreshed unless that fetch's catalog is saved too, which is
-  when `providers-cache.json` is newer than `models-cache.json`.
+  when `providers-cache.json` is newer than `model-list.json`.
 - **All files or none**: before a save, the files it may write are read. One that exists but
   cannot be read stops the save, since it could not be put back. If a write fails, only the
   changed files are put back, and one that cannot be is named in the error.

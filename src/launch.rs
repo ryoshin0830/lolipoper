@@ -718,9 +718,12 @@ fn now_ns() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-const LIST_FILE: &str = "models-cache.json";
+pub const LIST_FILE: &str = "model-list.json";
+/// The same list as 0.6.1 reads it, model IDs and those that take `verbosity`: still written,
+/// so that going back to it works offline, but only read here until `LIST_FILE` exists.
+const OLD_LIST_FILES: [&str; 2] = ["models-cache.json", "verbosity-models.json"];
 
-/// `models-cache.json`: the last saved list with the fetch it came from, in one file so that
+/// `model-list.json`: the last saved list with the fetch it came from, in one file so that
 /// nobody reads one without the other.
 #[derive(Default, Serialize, Deserialize)]
 struct SavedList {
@@ -732,13 +735,15 @@ struct SavedList {
 impl SavedList {
     fn load(dir: &Path) -> Self {
         let path = dir.join(LIST_FILE);
-        store::read_json(&path).unwrap_or_else(|| Self {
+        if path.exists() {
+            return store::read_json(&path).unwrap_or_default();
+        }
+        let [ids, verbosity] =
+            OLD_LIST_FILES.map(|f| store::read_json(&dir.join(f)).unwrap_or_default());
+        Self {
             fetch: None,
-            list: gateway::ModelList {
-                ids: store::read_json(&path).unwrap_or_default(),
-                verbosity: store::read_json(&dir.join("verbosity-models.json")).unwrap_or_default(),
-            },
-        })
+            list: gateway::ModelList { ids, verbosity },
+        }
     }
 }
 
@@ -753,11 +758,13 @@ pub fn saved_list(dir: &Path, key_id: &str) -> Vec<String> {
 }
 
 /// Makes `id` the key in use, never in the middle of a save. A list that does not say which
-/// key it is from cannot be taken for the new key's, so it goes.
+/// key it is from cannot be taken for the new key's, so it is not used any more.
 pub fn switch_key(dir: &Path, state: &mut State, id: &str) -> Result<()> {
     let _lock = ModelsLock::wait(dir)?;
-    if state.last.as_deref() != Some(id) && SavedList::load(dir).fetch.is_none() {
-        let _ = fs::remove_file(dir.join(LIST_FILE));
+    let mut saved = SavedList::load(dir);
+    if state.last.as_deref() != Some(id) && saved.fetch.is_none() {
+        saved.list.ids.clear();
+        store::write_json(&dir.join(LIST_FILE), &saved)?;
     }
     state.last = Some(id.into());
     state.save(dir)
@@ -825,23 +832,21 @@ pub fn apply_models(_: &ModelsLock, dir: &Path, models: &Models) -> Result<()> {
 #[derive(Default)]
 pub struct Pick {
     pub models: Models,
-    over: (Option<String>, Models),
+    over: (String, Models),
 }
 
 impl Pick {
-    pub fn new(dir: &Path, models: Models) -> Result<Self> {
-        let over = Self::in_use(dir)?;
-        Ok(Self { models, over })
-    }
-
-    fn in_use(dir: &Path) -> Result<(Option<String>, Models)> {
-        Ok((State::load(dir)?.last, store::load_models(dir)))
+    /// `key_id` is the key whose list was on screen, which may lag behind the one in use.
+    pub fn new(dir: &Path, key_id: &str, models: Models) -> Self {
+        let over = (key_id.into(), store::load_models(dir));
+        Self { models, over }
     }
 
     /// False, and nothing is written, if the key or the choice changed since the pick (it may
     /// have waited for the lock).
     pub fn apply(&self, lock: &ModelsLock, dir: &Path) -> Result<bool> {
-        if Self::in_use(dir)? != self.over {
+        let key_id = State::load(dir)?.last.unwrap_or_default();
+        if (key_id, store::load_models(dir)) != self.over {
             return Ok(false);
         }
         apply_models(lock, dir, &self.models).map(|()| true)
@@ -875,7 +880,7 @@ fn save_list(
     }) {
         return Ok(Saved::Newer);
     }
-    let files = [&PICK_FILES[..], &[LIST_FILE]].concat();
+    let files = [&PICK_FILES[..], &OLD_LIST_FILES, &[LIST_FILE]].concat();
     all_or_nothing(dir, &files, || {
         let saved = store::load_models(dir);
         let models = active(saved.clone());
@@ -884,6 +889,9 @@ fn save_list(
         }
         write_pi(dir, &list.ids, &models)?;
         sync_dsh(dir, Some(&list.ids))?;
+        for (f, ids) in OLD_LIST_FILES.iter().zip([&list.ids, &list.verbosity]) {
+            store::write_json(&dir.join(f), ids)?;
+        }
         let saved = SavedList {
             fetch: Some(fetch.clone()),
             list: list.clone(),
@@ -3464,6 +3472,7 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
     fn snapshot(dir: &Path) -> Vec<Option<Vec<u8>>> {
         PICK_FILES
             .iter()
+            .chain(&OLD_LIST_FILES)
             .chain(&[LIST_FILE, "providers-cache.json"])
             .map(|f| fs::read(dir.join(f)).ok())
             .collect()
@@ -3530,7 +3539,7 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
         store::save_models(&dir, &pick("a")).unwrap();
         let lock = ModelsLock::wait(&dir).unwrap();
         // Written by a version without the record: taken as it is.
-        store::write_json(&dir.join(LIST_FILE), &["a"]).unwrap();
+        store::write_json(&dir.join("models-cache.json"), &["a"]).unwrap();
         assert_eq!(saved_list(&dir, "k1"), ids(&["a"]));
 
         let first = Fetch::begin("k1");
@@ -3566,7 +3575,7 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
         let mut state = State::load(&dir).unwrap();
 
         // 0.6.1 wrote a plain array: shown until the user switches keys, and only until then.
-        store::write_json(&dir.join(LIST_FILE), &["old/a"]).unwrap();
+        store::write_json(&dir.join("models-cache.json"), &["old/a"]).unwrap();
         store::write_json(&dir.join("verbosity-models.json"), &["old/a"]).unwrap();
         assert_eq!(SavedList::load(&dir).list.verbosity, ids(&["old/a"]));
         switch_key(&dir, &mut state, "k1").unwrap();
@@ -3606,34 +3615,50 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
     }
 
     #[test]
+    fn going_back_to_0_6_1_finds_the_list_of_this_version() {
+        let dir = store::tests::tmpdir("back-to-061");
+        use_key(&dir, "k1");
+        let list = gateway::ModelList {
+            ids: ids(&["a", "b"]),
+            verbosity: ids(&["b"]),
+        };
+        let lock = ModelsLock::wait(&dir).unwrap();
+        save_model_list(&lock, &dir, &Fetch::begin("k1"), &list).unwrap();
+        // As `load_models_cache` and `load_verbosity_models` of 0.6.1 do.
+        let read_061 = |f: &str| -> Vec<String> {
+            serde_json::from_slice(&fs::read(dir.join(f)).unwrap_or_default()).unwrap_or_default()
+        };
+        assert_eq!(read_061("models-cache.json"), list.ids);
+        assert_eq!(read_061("verbosity-models.json"), list.verbosity);
+
+        // What 0.6.1 leaves there does not count once this version has its own file.
+        store::write_json(&dir.join("models-cache.json"), &["c"]).unwrap();
+        assert_eq!(saved_list(&dir, "k1"), list.ids);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_pick_that_waited_gives_way_to_a_later_pick_or_key() {
         let dir = store::tests::tmpdir("late-pick");
         use_key(&dir, "k1");
         store::save_models(&dir, &pick("a")).unwrap();
         // The panel picks x and has to wait; the popup's y is saved first.
-        let x = Pick::new(&dir, pick("x")).unwrap();
+        let x = Pick::new(&dir, "k1", pick("x"));
         let lock = ModelsLock::wait(&dir).unwrap();
-        assert!(
-            Pick::new(&dir, pick("y"))
-                .unwrap()
-                .apply(&lock, &dir)
-                .unwrap()
-        );
+        assert!(Pick::new(&dir, "k1", pick("y")).apply(&lock, &dir).unwrap());
         assert!(!x.apply(&lock, &dir).unwrap());
         assert_eq!(store::load_models(&dir), pick("y"));
 
-        let x = Pick::new(&dir, pick("x")).unwrap();
+        let x = Pick::new(&dir, "k1", pick("x"));
         use_key(&dir, "k2");
         assert!(!x.apply(&lock, &dir).unwrap());
         assert_eq!(store::load_models(&dir), pick("y"));
 
+        // The panel has not noticed the switch yet: x comes from the list of k1.
+        assert!(!Pick::new(&dir, "k1", pick("x")).apply(&lock, &dir).unwrap());
+
         // Nothing changed while it waited.
-        assert!(
-            Pick::new(&dir, pick("x"))
-                .unwrap()
-                .apply(&lock, &dir)
-                .unwrap()
-        );
+        assert!(Pick::new(&dir, "k2", pick("x")).apply(&lock, &dir).unwrap());
         assert_eq!(store::load_models(&dir), pick("x"));
         fs::remove_dir_all(dir).unwrap();
     }
