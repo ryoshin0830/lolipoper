@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/ryoshin0830/lolipoper/compare/v0.6.1...v0.7.0) (2026-12-23)
+
+
+### Features
+
+* **panel:** refresh models and status without restarting lolipoper ([#31](https://github.com/ryoshin0830/lolipoper/issues/31)) ([33e8598](https://github.com/ryoshin0830/lolipoper/commit/33e85988ab0ab2bff2109f9144383765c6da7b25))
+
 ## [0.6.1](https://github.com/ryoshin0830/lolipoper/compare/v0.6.0...v0.6.1) (2026-12-22)
 
 
