@@ -133,7 +133,7 @@ lolipoper writes `dsh/lolipoper.patch.yml` (JSON, which dsh reads as YAML) from
 LOLIPOP_API_KEY`, `compat.maxTokensField: max_tokens`, `compat.supportsStore: false` as for
 pi, every model with `maxTokens: 8192`; dsh otherwise sends `max_tokens: 128000`, which
 small-context models reject) and
-`agent-default-model` set to the active model. dsh has no command form for keys, so the shim
+`agent-default-model` set to the active model (also when the gateway no longer lists it). dsh has no command form for keys, so the shim
 reads the key and passes it as `LOLIPOP_API_KEY`, and does not pass the shell's
 `DEEPSEEK_API_KEY` on to dsh. (A DeepSeek key saved later through the `dsh web` settings is
 up to the user.)
@@ -162,6 +162,8 @@ Base URL is fixed to `https://ai-gateway.lolipop.jp`. Only debug builds read
 - `GET /v1/models` — `{ object: "list", data: [{ id, object, created, owned_by,
   output_modality, byokRequired, zdr }] }`. The first entry is `auto`. lolipoper keeps
   only models with `output_modality == "text"` (this drops `auto`, image and other models).
+  An answer with no usable model counts as a failure, so it never replaces a list that works;
+  the same goes for an empty provider catalog.
 - `GET /api/models` (no auth, not in the
   API reference) — `{ models: [{ name, providers, deployments: [{ provider, credentialMode,
   ... }] }], ... }`. lolipoper keeps, per model, the providers of `credentialMode: "platform"`
@@ -196,6 +198,72 @@ four harnesses (`claude`, `codex`, `pi`, `dsh`). At launch lolipoper calls `GET 
 `claude-opus-5-5` (or the closest `claude-*` model, else the first listed model) is chosen.
 If listing models fails, the previous choice is kept.
 
+### Refreshing without a restart
+
+`r` in the right-side panel or in the `Ctrl+B m` popup fetches everything lolipoper reads from
+the gateway again: the model list, which models take `verbosity`, and the provider catalog. In
+the panel it also fetches the key status and starts `mgmt-refresh`. (Prices and context lengths
+are not read by lolipoper at all.) The key was already used by the popup footer and the error
+texts, so no new one was added. The panel names it at the right end of the `MODELS` rule, which
+is drawn at every height (the footer is full at 34 columns, and `GUIDE` is dropped on short
+panes); a spinner takes its place while a fetch runs.
+
+- **Fetching is on a thread**, so the panel keeps taking keys. A fetch counts as running until
+  the catalog has answered too; `r` during a fetch waits for that one, and presses within five
+  seconds of the last are ignored.
+- **The result is said only after `r`**, not after the panel's own polls: how many models came
+  and went against the list on screen when `r` was pressed, and whether providers changed.
+- **A failure keeps the list and the providers on screen** and every file, and shows the reason
+  until a fetch succeeds. If only the catalog fails, the models are updated and provider choices
+  are hidden (see Providers).
+- **Every view shows the newest list**: panels also watch the modification times of
+  `model-list.json` and `providers-cache.json`, so a refresh in the popup, another panel, or
+  the launcher (after `Ctrl+B d` and coming back, the old panel process is still there) shows
+  within half a second.
+- **One place decides what is saved**: a fetch carries its key ID and the time it began
+  (`Fetch`). Under `dsh.lock`, which every writer of these files takes, `save_model_list` drops
+  the list if another key is in use by now or a fetch that began later was already saved for the
+  same key, and otherwise writes the pi files, the dsh patch and the caches for the active model
+  saved at that moment. A time in the future (the clock was set back) is ignored.
+  `save_providers` takes a catalog only if the list of the same fetch is the one saved last, so a
+  list that could not be saved takes its catalog with it. The launcher saves its list, and the
+  model it picks if the one in use is gone, the same way.
+- **A list is shown only for its own key**: `model-list.json` holds the list, the models that
+  take `verbosity` and the `Fetch` they came from, so no reader pairs one key with another's list.
+  After a key switch the panel shows none until the new key's list arrives. The plain arrays
+  0.6.1 reads (`models-cache.json`, `verbosity-models.json`) are written in the same save, so going
+  back to it works while the gateway is down. They do not name their key: this version reads them
+  only until `model-list.json` exists, and a key switch ends that too.
+  `switch_key` takes the same lock, so the key never changes in the middle of a save. (The provider
+  catalog is fetched without a key.)
+- **"Refreshed" covers what was saved**: if a later fetch overtook this one, its list is shown, and
+  the notice says only the list was refreshed unless that fetch's catalog is saved too, which is
+  when `providers-cache.json` is newer than `model-list.json`.
+- **All files or none**: before a save, the files it may write are read. One that exists but
+  cannot be read stops the save, since it could not be put back. If a write fails, only the
+  changed files are put back, and one that cannot be is named in the error.
+- **Panels do not wait for the lock**: if another process holds it, the panel tries again in its
+  next loop (80 ms) and keeps drawing and taking keys. A model picked meanwhile is applied when the
+  lock is free, unless the key or the saved choice changed since the pick; `Esc` cancels it. The save itself runs in the panel's loop (about 25 ms for 200
+  models on an Apple silicon SSD).
+- **A model in use that is no longer listed is never swapped.** The panel and the popup warn
+  until another model is picked, the pinned provider is left alone, and the dsh patch keeps the
+  model as its default: dsh then stops with `UNKNOWN_MODEL`, as Claude Code, Codex and pi stop
+  with the gateway's 404. (Starting lolipoper again still picks a served model, as above.)
+
+How far a refresh reaches CLIs that are already running (checked with Claude Code 2.1.354,
+Codex 0.177.4, pi 1.5.2, dsh 0.3.0-rc.4):
+
+| CLI | New models can be picked | Why |
+|---|---|---|
+| pi | right away | `/model` reads `models.json` each time it opens |
+| `dsh web` | right away, on the open page | overlays are re-read when the patch changes |
+| Claude Code | after a restart | the model comes from `--model` and `ANTHROPIC_*` at start; `/model <id>` typed by hand works at once, but Claude Code saves it in `~/.claude/settings.json` |
+| Codex | after a restart | `model_catalog_json` lists only the active model and is read at start |
+
+For Claude Code and Codex the panel says to pick the model there, which leads to the restart
+confirmation below. lolipoper never restarts a CLI without that confirmation.
+
 ### Providers
 
 The gateway may serve one model through several providers. Prefixing the model ID with a
@@ -210,7 +278,8 @@ response header `X-AIGateway-Served-Provider` names the provider that served a r
 - **One pair is remembered**: `models-state.json` gets `provider` next to `active`. Picking
   another model (or the model row itself) clears it. At launch the pair is kept only while
   the model is still served. When a fresh catalog no longer lists the pinned provider for the
-  model, the panel falls back to auto and says so in a notice.
+  model, the panel falls back to auto and says so in a notice; this is judged under the lock on
+  the pair saved then, so it never undoes a pick just made in another panel.
 - **What the harnesses get** (`Models::routed`): the active ID, or with a provider
   `<provider>/<canonical id>`; short Claude IDs become `anthropic/<id>` first
   (`vertex/claude-haiku-5-5` is a 404). Claude Code gets it as `--model` and the
@@ -222,8 +291,9 @@ response header `X-AIGateway-Served-Provider` names the provider that served a r
 - **Catalog fetch**: the panel fetches `/api/models` right after each successful
   `/v1/models` fetch (the model list is shown first, so a slow catalog never holds it back)
   and caches it in `providers-cache.json`, which only fills the panel until that fetch ends.
-  A failed fetch hides every provider choice; a saved pin still shows in GATEWAY and is still
-  sent, and only a fresh catalog can drop it. The launch path does not fetch it (about
+  A failed catalog fetch hides every provider choice; a saved pin still shows in GATEWAY and is
+  still sent, and only a fresh catalog can drop it. When `/v1/models` itself fails, the catalog
+  is not fetched and the providers on screen stay. The launch path does not fetch it (about
   0.45 s more on every launch).
 - **A pick lands everywhere or nowhere**: `apply_models` keeps the bytes of
   `models-state.json`, `pi/models.json`, `pi/settings.json` and the dsh patch, and puts them

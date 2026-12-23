@@ -22,6 +22,42 @@ The installer puts `lolipoper` in `~/.local/bin` and adds it to `PATH` in your s
 
 Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 
+## Refresh models without restarting / 終了せずに最新にする
+
+ゲートウェイのモデルなどが更新されたら、右側のパネルか `Ctrl+B m` の画面で `r` を押します。lolipoper を終了する必要はありません。右側のパネルへは `Ctrl+B l` で移れます。
+
+- 取り直すもの：モデル一覧とプロバイダー。右側のパネルで押すと、キーの残高・利用額・期限も裏で取り直します。管理トークンを登録してあれば、その費用も取り直します。どれも、取得の途中で押したときは、新しい取得は始めずにそれを待ちます。
+- モデル一覧とプロバイダーが終わると、増えた数と減った数が出ます（例：`✓ 更新済 · モデル +2 −1`）。残高や費用は、この表示より後に変わることがあります。
+- 失敗したときは理由が出ます。一覧は前のまま使えます。もう一度 `r` を押してください。
+- 使っているモデルが一覧から消えても、lolipoper は勝手に別のモデルに替えません。画面に知らせが出るので、`Enter` で選び直してください。
+
+すでに起動しているツールで、新しいモデルを選べるようになる時は次のとおりです。
+
+| ツール | いつ | やること |
+|---|---|---|
+| `pi` | すぐ | `/model` を開く |
+| `dsh web` | すぐ | 開いているページのモデル選択を開く |
+| `claude` / `codex` | 起動し直したあと | パネルか `Ctrl+B m` でモデルを選ぶ。確認の画面で `Enter` を押すと、会話を続けたまま起動し直す |
+
+`claude` の中で `/model <モデル名>` と打ってもすぐ使えますが、Claude Code がその名前を `~/.claude/settings.json` に保存するので、lolipoper の外にも影響します。
+
+When the gateway's models change, press `r` in the right-side panel (`Ctrl+B l` moves there) or in the `Ctrl+B m` popup. There is no need to quit lolipoper.
+
+- What is fetched again: the model list and providers. In the right-side panel, also the key's balance, usage and expiry and, if a management token is registered, its costs, both in the background. Pressing `r` while one of these is being fetched waits for that fetch instead of starting another.
+- When the model list and providers are done, the panel says how many models came and went (e.g. `✓ Refreshed · models +2 −1`). The balance and costs may change a little after that.
+- If it fails, the panel says why and keeps the previous list. Press `r` again to retry.
+- If the model you are using is no longer listed, lolipoper does not switch to another one. It shows a warning; pick another model with `Enter`.
+
+When tools that are already running can use a new model:
+
+| Tool | When | What to do |
+|---|---|---|
+| `pi` | right away | open `/model` |
+| `dsh web` | right away | open the model picker on the page you have open |
+| `claude` / `codex` | after a restart | pick the model in the panel or `Ctrl+B m`, then press `Enter` in the confirmation to restart and continue the conversation |
+
+Typing `/model <id>` inside `claude` also works at once, but Claude Code saves that name in `~/.claude/settings.json`, which affects it outside lolipoper too.
+
 ## What it changes, and what it does not
 
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, `~/.dsh`, or your usual herdr config and sessions.
@@ -30,6 +66,7 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
   - When the gateway serves a model through more than one provider, the provider rows under it let you pin one (Enter on the model row leaves the choice to the gateway, as before). The panel also shows which provider each model runs on.
   - `Ctrl+B ?`: open the lolipoper guide & pane recovery hub (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit)
   - `Ctrl+B m`: open the model selector popup anywhere
+  - `r` (in the panel or the model selector): get the latest models and status from the gateway ([details](#refresh-models-without-restarting--終了せずに最新にする))
   - `Ctrl+B i`: toggle or restore the right-side `lolipoper` panel (restores a shell pane if the panel is alone)
   - `Ctrl+B q`: quit lolipoper completely with confirmation (stops the background herdr server)
   - `Ctrl+B d`: detach and keep running in the background (reattach with `lolipoper`, or stop with `lolipoper stop`)

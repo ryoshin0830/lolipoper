@@ -264,7 +264,7 @@ struct Model {
 }
 
 /// The gateway's text models, and those of them that accept `verbosity`.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelList {
     pub ids: Vec<String>,
     pub verbosity: Vec<String>,
@@ -397,13 +397,17 @@ pub fn is_small_context_model(id: &str) -> bool {
 }
 
 /// IDs of valid text models only (`auto` has no `output_modality`, image models,
-/// excluded models, and malformed IDs are dropped).
+/// excluded models, and malformed IDs are dropped). A list with none left is an error, so
+/// an empty answer never replaces a list that works.
 pub fn models(base: &str, key: &str) -> std::result::Result<ModelList, GatewayError> {
     let models: Vec<Model> = get::<Vec<Model>>(base, "/v1/models", key)?
         .into_iter()
         .filter(|m| m.output_modality.as_deref() == Some("text"))
         .filter(|m| is_valid_model_id(&m.id) && !is_excluded_model(&m.id))
         .collect();
+    if models.is_empty() {
+        return Err(GatewayError::Http(0));
+    }
     let verbosity = models
         .iter()
         .filter(|m| {
@@ -476,6 +480,7 @@ pub fn providers_for<'a>(providers: &'a Providers, id: &str) -> &'a [String] {
 
 /// Unauthenticated `GET /api/models`, keeping only `credentialMode: platform` deployments
 /// (BYOK-only providers would fail with 403 without the user's own provider key).
+/// A catalog with nothing usable is an error, like an empty model list.
 pub fn providers(base: &str) -> std::result::Result<Providers, GatewayError> {
     let res = shared_agent()
         .get(format!("{base}/api/models"))
@@ -503,6 +508,9 @@ pub fn providers(base: &str) -> std::result::Result<Providers, GatewayError> {
         if !names.is_empty() {
             out.insert(m.name, names);
         }
+    }
+    if out.is_empty() {
+        return Err(GatewayError::Http(0));
     }
     Ok(out)
 }
@@ -793,8 +801,24 @@ mod tests {
             "bedrock/openai/gpt-5-4"
         );
 
-        let (base, _rx) = mock::serve(1, 200, r#"{"unexpected":true}"#);
-        assert_eq!(providers(&base), Err(GatewayError::Http(0)));
+        for body in [r#"{"unexpected":true}"#, r#"{"models":[]}"#] {
+            let (base, _rx) = mock::serve(1, 200, body);
+            assert_eq!(providers(&base), Err(GatewayError::Http(0)), "{body}");
+        }
+    }
+
+    #[test]
+    fn empty_or_broken_model_lists_are_errors() {
+        for body in [
+            r#"{"data":[]}"#,
+            r#"{"data":[{"id":"auto"},{"id":"x/image","output_modality":"image"}]}"#,
+            r#"{"data":[{"id":"claude-a","output_mod"#,
+            r#"{}"#,
+            "",
+        ] {
+            let (base, _rx) = mock::serve(1, 200, body);
+            assert_eq!(models(&base, "k"), Err(GatewayError::Http(0)), "{body}");
+        }
     }
 
     #[test]
