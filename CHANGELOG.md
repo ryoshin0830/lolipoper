@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/ryoshin0830/lolipoper/compare/v0.7.0...v0.7.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **sidebar:** keep the lolipoper panel in every tab and workspace ([#33](https://github.com/ryoshin0830/lolipoper/issues/33)) ([ca4437b](https://github.com/ryoshin0830/lolipoper/commit/ca4437b8060b3fa56645a976d528a0d0804536dd))
+
 ## [0.7.0](https://github.com/ryoshin0830/lolipoper/compare/v0.6.1...v0.7.0) (2026-12-23)
 
 
