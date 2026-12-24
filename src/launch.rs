@@ -359,11 +359,12 @@ fn write_shell_rc_and_exec(dir: &Path, user_shell: &str) -> Result<String> {
 /// route (e.g. after upgrading from an older lolipoper that offered it). `store::load_models`
 /// already drops the pin, so this only has to put the plain model back into pi and dsh.
 fn repair_excluded_pin(dir: &Path) {
-    let raw = store::read_json::<Models>(&dir.join("models-state.json"));
-    let pinned_excluded = raw
-        .and_then(|m| m.provider)
-        .is_some_and(|p| gateway::is_excluded_provider(&p));
-    if pinned_excluded {
+    let raw = store::load_models_raw(dir);
+    if raw
+        .provider
+        .as_deref()
+        .is_some_and(gateway::is_excluded_provider)
+    {
         let _ = write_models(dir, &store::load_models(dir));
     }
 }
@@ -985,7 +986,7 @@ pub fn save_providers(
         return Ok(Saved::Yes(None));
     };
     store::save_providers_cache(dir, &providers)?;
-    let saved = store::load_models(dir);
+    let saved = store::load_models_raw(dir);
     let Some(auto) = without_gone_provider(&saved, &last.list.ids, &providers) else {
         return Ok(Saved::Yes(None));
     };
@@ -3903,12 +3904,27 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
         let gone = pinned("m/z", "p1");
         assert_eq!(without_gone_provider(&gone, &ids(&["m/x"]), &now), None);
 
-        // An unroutable provider is dropped even if an old catalog still lists it.
+        // An unroutable provider is dropped even if an old catalog still lists it, and
+        // save_providers clears the pin from the stored models and harness files.
         let blocked = pinned("m/x", "deepinfra");
         let old = catalog("m/x", &["alibaba", "deepinfra"]);
         assert_eq!(
             without_gone_provider(&blocked, &ids(&["m/x"]), &old),
             Some(pick("m/x"))
+        );
+        store::save_models(&dir, &pinned("m/x", "alibaba")).unwrap();
+        fs::write(
+            dir.join("models-state.json"),
+            r#"{"active":"m/x","provider":"deepinfra","fetched":true}"#,
+        )
+        .unwrap();
+        let saved = save_providers(&lock, &dir, &fetch, Some(&old)).unwrap();
+        assert_eq!(saved, Saved::Yes(Some("deepinfra".into())));
+        assert_eq!(store::load_models(&dir), pick("m/x"));
+        let raw = store::read_json::<serde_json::Value>(&dir.join("models-state.json"));
+        assert_eq!(
+            raw,
+            Some(serde_json::json!({"active":"m/x","fetched":true}))
         );
         fs::remove_dir_all(dir).unwrap();
     }

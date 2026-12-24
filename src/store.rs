@@ -558,10 +558,19 @@ impl State {
     }
 }
 
+fn read_models_state(dir: &Path) -> Models {
+    read_json(&dir.join("models-state.json"))
+        .unwrap_or_else(|| State::load(dir).map(|s| s.models).unwrap_or_default())
+}
+
 pub fn load_models(dir: &Path) -> Models {
-    let m: Models = read_json(&dir.join("models-state.json"))
-        .unwrap_or_else(|| State::load(dir).map(|s| s.models).unwrap_or_default());
-    m.sanitized()
+    read_models_state(dir).sanitized()
+}
+
+/// The stored models before `sanitized()` drops an excluded provider pin, for migrations
+/// that need to know a pin was there.
+pub fn load_models_raw(dir: &Path) -> Models {
+    read_models_state(dir)
 }
 
 pub fn save_models(dir: &Path, m: &Models) -> Result<()> {
