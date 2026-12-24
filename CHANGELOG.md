@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.2](https://github.com/ryoshin0830/lolipoper/compare/v0.7.1...v0.7.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **providers:** clear stored excluded pins and repair harness files ([b62a9de](https://github.com/ryoshin0830/lolipoper/commit/b62a9de2f796ef8bc0ae19e9eddf22c9a8a94bf1))
+* **providers:** stop offering gateway providers that reject pins ([e35b708](https://github.com/ryoshin0830/lolipoper/commit/e35b708a0f9d31f70500763d65e3ccf04b8b9ee3))
+* **providers:** stop offering gateway providers that reject pins ([b67f9a2](https://github.com/ryoshin0830/lolipoper/commit/b67f9a29ec00909bc41b684b2b8fce9390993cf2))
+
 ## [0.7.1](https://github.com/ryoshin0830/lolipoper/compare/v0.7.0...v0.7.1) (2026-12-24)
 
 
