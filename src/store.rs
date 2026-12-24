@@ -313,9 +313,23 @@ impl Models {
     pub fn routed(&self) -> Option<String> {
         let id = self.active.as_deref()?;
         Some(match self.provider.as_deref() {
-            Some(p) if gateway::is_valid_provider(p) => gateway::routed_model_id(id, p),
+            Some(p) if gateway::is_valid_provider(p) && !gateway::is_excluded_provider(p) => {
+                gateway::routed_model_id(id, p)
+            }
             _ => id.to_string(),
         })
+    }
+
+    /// Drops a pin to a provider the gateway cannot route.
+    pub fn sanitized(mut self) -> Self {
+        if self
+            .provider
+            .as_deref()
+            .is_some_and(gateway::is_excluded_provider)
+        {
+            self.provider = None;
+        }
+        self
     }
 }
 
@@ -423,6 +437,7 @@ impl State {
             }
             m.display_name = crate::gateway::sanitize_text(&m.display_name, 128);
         }
+        st.models = st.models.sanitized();
         Ok(st)
     }
 
@@ -543,21 +558,36 @@ impl State {
     }
 }
 
-pub fn load_models(dir: &Path) -> Models {
+fn read_models_state(dir: &Path) -> Models {
     read_json(&dir.join("models-state.json"))
         .unwrap_or_else(|| State::load(dir).map(|s| s.models).unwrap_or_default())
 }
 
+pub fn load_models(dir: &Path) -> Models {
+    read_models_state(dir).sanitized()
+}
+
+/// The stored models before `sanitized()` drops an excluded provider pin, for migrations
+/// that need to know a pin was there.
+pub fn load_models_raw(dir: &Path) -> Models {
+    read_models_state(dir)
+}
+
 pub fn save_models(dir: &Path, m: &Models) -> Result<()> {
-    write_json(&dir.join("models-state.json"), m)
+    write_json(&dir.join("models-state.json"), &m.clone().sanitized())
 }
 
 pub fn load_providers_cache(dir: &Path) -> Providers {
-    read_json(&dir.join("providers-cache.json")).unwrap_or_default()
+    read_json(&dir.join("providers-cache.json"))
+        .map(gateway::sanitize_providers)
+        .unwrap_or_default()
 }
 
 pub fn save_providers_cache(dir: &Path, p: &Providers) -> Result<()> {
-    write_json(&dir.join("providers-cache.json"), p)
+    write_json(
+        &dir.join("providers-cache.json"),
+        &gateway::sanitize_providers(p.clone()),
+    )
 }
 
 pub fn load_status_cache(dir: &Path) -> Option<StatusCache> {
@@ -1110,6 +1140,41 @@ pub mod tests {
                 provider: None,
                 fetched: true,
             }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn excluded_provider_is_dropped_from_models_and_provider_cache() {
+        let dir = tmpdir("excluded-provider");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("models-state.json"),
+            r#"{"active":"m/x","provider":"deepinfra","fetched":true}"#,
+        )
+        .unwrap();
+        let loaded = load_models(&dir);
+        assert_eq!(loaded.provider, None);
+        assert_eq!(loaded.routed().as_deref(), Some("m/x"));
+
+        let pinned = Models {
+            active: Some("m/x".into()),
+            provider: Some("deepinfra".into()),
+            fetched: true,
+        };
+        assert_eq!(pinned.routed().as_deref(), Some("m/x"));
+        save_models(&dir, &pinned).unwrap();
+        assert_eq!(load_models(&dir).provider, None);
+
+        let p: Providers = [
+            ("m/x".into(), vec!["alibaba".into(), "deepinfra".into()]),
+            ("m/y".into(), vec!["deepinfra".into()]),
+        ]
+        .into();
+        save_providers_cache(&dir, &p).unwrap();
+        assert_eq!(
+            load_providers_cache(&dir),
+            [("m/x".to_string(), vec!["alibaba".to_string()])].into()
         );
         fs::remove_dir_all(dir).unwrap();
     }

@@ -355,6 +355,20 @@ fn write_shell_rc_and_exec(dir: &Path, user_shell: &str) -> Result<String> {
     }
 }
 
+/// Rewrites harness files when `models-state.json` still pins a provider the gateway cannot
+/// route (e.g. after upgrading from an older lolipoper that offered it). `store::load_models`
+/// already drops the pin, so this only has to put the plain model back into pi and dsh.
+fn repair_excluded_pin(dir: &Path) {
+    let raw = store::load_models_raw(dir);
+    if raw
+        .provider
+        .as_deref()
+        .is_some_and(gateway::is_excluded_provider)
+    {
+        let _ = write_models(dir, &store::load_models(dir));
+    }
+}
+
 /// Ensures an existing `pi/models.json` always points at the current `gateway::base_url()`,
 /// preventing stale debug URLs from persisting into release launches (S-12).
 fn ensure_pi_base_url(dir: &Path) {
@@ -396,6 +410,7 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
     }
     {
         let _lock = ModelsLock::wait(dir)?;
+        repair_excluded_pin(dir);
         ensure_pi_base_url(dir);
         let _ = sync_dsh(dir, None);
     }
@@ -967,12 +982,12 @@ pub fn save_providers(
     if last.fetch.as_ref() != Some(fetch) {
         return Ok(Saved::Newer);
     }
-    let Some(providers) = providers else {
+    let Some(providers) = providers.cloned().map(gateway::sanitize_providers) else {
         return Ok(Saved::Yes(None));
     };
-    store::save_providers_cache(dir, providers)?;
-    let saved = store::load_models(dir);
-    let Some(auto) = without_gone_provider(&saved, &last.list.ids, providers) else {
+    store::save_providers_cache(dir, &providers)?;
+    let saved = store::load_models_raw(dir);
+    let Some(auto) = without_gone_provider(&saved, &last.list.ids, &providers) else {
         return Ok(Saved::Yes(None));
     };
     apply_models(lock, dir, &auto)?;
@@ -987,7 +1002,9 @@ pub fn without_gone_provider(
     providers: &gateway::Providers,
 ) -> Option<Models> {
     let (id, p) = (m.active.as_ref()?, m.provider.as_ref()?);
-    (ids.contains(id) && !gateway::providers_for(providers, id).contains(p)).then(|| Models {
+    (ids.contains(id)
+        && (gateway::is_excluded_provider(p) || !gateway::providers_for(providers, id).contains(p)))
+    .then(|| Models {
         provider: None,
         ..m.clone()
     })
@@ -1065,6 +1082,7 @@ fn launch_pick(prev: Models, ids: &[String]) -> Models {
         active: kept.or(pick_models(ids).active),
         fetched: !ids.is_empty(),
     }
+    .sanitized()
 }
 
 pub fn prepare_session(dir: &Path) -> Result<()> {
@@ -3885,6 +3903,29 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
         // A model that is gone altogether keeps its pair: the user picks.
         let gone = pinned("m/z", "p1");
         assert_eq!(without_gone_provider(&gone, &ids(&["m/x"]), &now), None);
+
+        // An unroutable provider is dropped even if an old catalog still lists it, and
+        // save_providers clears the pin from the stored models and harness files.
+        let blocked = pinned("m/x", "deepinfra");
+        let old = catalog("m/x", &["alibaba", "deepinfra"]);
+        assert_eq!(
+            without_gone_provider(&blocked, &ids(&["m/x"]), &old),
+            Some(pick("m/x"))
+        );
+        store::save_models(&dir, &pinned("m/x", "alibaba")).unwrap();
+        fs::write(
+            dir.join("models-state.json"),
+            r#"{"active":"m/x","provider":"deepinfra","fetched":true}"#,
+        )
+        .unwrap();
+        let saved = save_providers(&lock, &dir, &fetch, Some(&old)).unwrap();
+        assert_eq!(saved, Saved::Yes(Some("deepinfra".into())));
+        assert_eq!(store::load_models(&dir), pick("m/x"));
+        let raw = store::read_json::<serde_json::Value>(&dir.join("models-state.json"));
+        assert_eq!(
+            raw,
+            Some(serde_json::json!({"active":"m/x","fetched":true}))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4174,6 +4215,58 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
             )
             .is_err()
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_excluded_pin_is_repaired_in_pi_and_dsh_files() {
+        let dir = store::tests::tmpdir("repair-excluded-pin");
+        fs::create_dir_all(dir.join("pi")).unwrap();
+        fs::create_dir_all(dir.join("dsh")).unwrap();
+        fs::write(
+            dir.join("models-state.json"),
+            r#"{"active":"m/x","provider":"deepinfra","fetched":true}"#,
+        )
+        .unwrap();
+        store::write_json(
+            &dir.join("pi/models.json"),
+            &serde_json::json!({"providers":{"lolipop":{"models":[
+                {"id":"m/x"},{"id":"deepinfra/m/x"}
+            ]}}}),
+        )
+        .unwrap();
+        store::write_json(
+            &dir.join("pi/settings.json"),
+            &serde_json::json!({"defaultProvider":"lolipop","defaultModel":"deepinfra/m/x"}),
+        )
+        .unwrap();
+        store::write_json(
+            &dsh_patch_path(&dir),
+            &serde_json::json!([
+                {"id":"llm-pi-ai","config":{"providers":{"lolipop":{"models":[
+                    {"id":"m/x"},{"id":"deepinfra/m/x"}
+                ]}}}},
+                {"id":"agent-default-model","config":{"provider":"lolipop","model":"deepinfra/m/x"}}
+            ]),
+        )
+        .unwrap();
+        repair_excluded_pin(&dir);
+        let models = store::load_models(&dir);
+        assert_eq!(models.provider, None);
+        assert_eq!(models.routed().as_deref(), Some("m/x"));
+        let settings =
+            store::read_json::<serde_json::Value>(&dir.join("pi/settings.json")).unwrap();
+        assert_eq!(settings["defaultModel"], "m/x");
+        let dsh = store::read_json::<serde_json::Value>(&dsh_patch_path(&dir)).unwrap();
+        assert_eq!(dsh[1]["config"]["model"], "m/x");
+        let pi = store::read_json::<serde_json::Value>(&dir.join("pi/models.json")).unwrap();
+        let pi_ids: Vec<_> = pi["providers"]["lolipop"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(pi_ids, ["m/x"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -267,7 +267,7 @@ confirmation below. lolipoper never restarts a CLI without that confirmation.
 ### Providers
 
 The gateway may serve one model through several providers. Prefixing the model ID with a
-provider (`<provider>/<vendor>/<model>`, e.g. `deepinfra/deepseek/deepseek-v4-1-flash-1214`)
+provider (`<provider>/<vendor>/<model>`, e.g. `vertex/anthropic/claude-opus-5-5`)
 pins the request to it; without a prefix the gateway picks ("auto"). lolipoper never sends
 `provider.only` in a body: none of the four harnesses can add body fields, but all of them
 pass the model ID through, so the prefix is the one route that reaches all four. The
@@ -291,22 +291,25 @@ response header `X-AIGateway-Served-Provider` names the provider that served a r
 - **Catalog fetch**: the panel fetches `/api/models` right after each successful
   `/v1/models` fetch (the model list is shown first, so a slow catalog never holds it back)
   and caches it in `providers-cache.json`, which only fills the panel until that fetch ends.
-  A failed catalog fetch hides every provider choice; a saved pin still shows in GATEWAY and is
-  still sent, and only a fresh catalog can drop it. When `/v1/models` itself fails, the catalog
-  is not fetched and the providers on screen stay. The launch path does not fetch it (about
-  0.45 s more on every launch).
+  Providers the catalog lists as platform deployments but the gateway does not actually
+  route (every `<provider>/<model>` pin answers 404 `model_not_found`; currently `deepinfra`)
+  are dropped on fetch and when a cache is read, and a saved pin to one goes back to auto.
+  A failed catalog fetch hides every provider choice; a saved usable pin still shows in GATEWAY
+  and is still sent, and only a fresh catalog can drop it. When `/v1/models` itself fails, the
+  catalog is not fetched and the providers on screen stay. The launch path does not fetch it
+  (about 0.45 s more on every launch).
 - **A pick lands everywhere or nowhere**: `apply_models` keeps the bytes of
   `models-state.json`, `pi/models.json`, `pi/settings.json` and the dsh patch, and puts them
   back if any write fails, so Claude Code and Codex never move to a pair pi and dsh lack.
 
 **Panel**: a model one provider serves shows that provider, muted, at the right of its row,
 only when the full ID still fits. A model with two or more providers shows `自動` / `auto`
-there and its providers as child rows (`├ alibaba`, `└ deepinfra`) right under it. ↑↓ moves
+there and its providers as child rows (`├ vertex`, `└ anthropic`) right under it. ↑↓ moves
 through all rows and Enter applies the row: the model row means auto, a provider row pins
 that provider. The `●` goes on the provider row when pinned. The footer's Enter label reads
 `固定` / `pin` on a provider row and `自動` / `auto` on a model row that has a choice. Search
 also matches provider names. GATEWAY gets a `経由` / `Via` row under the model (the
-provider, `自動 (2社)`, or `deepinfra 固定`), drawn only when there is something to say; the
+provider, `自動 (2社)`, or `vertex 固定`), drawn only when there is something to say; the
 compact layout instead appends ` · <provider>` to the model line when pinned, and the
 `Ctrl+B m` header reads `現在: <model> · <via>`. When the model list or the catalog changes,
 the cursor stays on the same model and provider (on the model's row if the provider is gone).

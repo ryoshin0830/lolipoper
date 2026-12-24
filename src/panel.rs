@@ -352,7 +352,7 @@ impl PanelApp {
 
     /// Stable provider ordering (Claude -> OpenAI -> others, preserving gateway order within
     /// each tier). Keeps row positions fixed when switching models so cursor never jumps (M3).
-    /// Search also matches provider names (`/deepinfra`).
+    /// Search also matches provider names (`/vertex`).
     pub fn filtered_models(&self) -> Vec<&String> {
         let mut items: Vec<&String> = self
             .catalog
@@ -3320,7 +3320,7 @@ mod tests {
             ("anthropic/claude-opus-5-5", vec!["vertex"]),
             (
                 "deepseek/deepseek-v4-1-flash-1214",
-                vec!["alibaba", "deepinfra"],
+                vec!["alibaba", "tencent"],
             ),
         ]
         .into_iter()
@@ -3338,7 +3338,7 @@ mod tests {
                 ModelRow::Model("claude-opus-5-5".into()),
                 ModelRow::Model(ds.into()),
                 child("alibaba", false),
-                child("deepinfra", true),
+                child("tencent", true),
                 ModelRow::Model("x/unknown".into()),
             ],
             "one provider: no child rows"
@@ -3346,7 +3346,7 @@ mod tests {
         let out = render_panel(&mut app, 60, 22);
         assert!(out.contains("現在: claude-opus-5-5 · vertex"), "{out}");
         assert!(
-            out.contains("├ alibaba") && out.contains("└ deepinfra"),
+            out.contains("├ alibaba") && out.contains("└ tencent"),
             "{out}"
         );
         assert!(out.contains("自動"), "{out}");
@@ -3363,13 +3363,13 @@ mod tests {
         assert!(render_panel(&mut app, 60, 22).contains("Enter  固定"));
         assert_eq!(
             app.on_key(key(KeyCode::Enter)),
-            PanelAction::SelectModel(ds.into(), Some("deepinfra".into()))
+            PanelAction::SelectModel(ds.into(), Some("tencent".into()))
         );
 
         // Pinned: ● moves to the provider row; GATEWAY says so.
         app.models_active = Models {
             active: Some(ds.into()),
-            provider: Some("deepinfra".into()),
+            provider: Some("tencent".into()),
             fetched: true,
         };
         let active: Vec<_> = app
@@ -3377,12 +3377,12 @@ mod tests {
             .into_iter()
             .filter(|r| app.is_row_active(r))
             .collect();
-        assert_eq!(active, vec![child("deepinfra", true)]);
-        assert_eq!(app.via().unwrap().0, "deepinfra 固定");
+        assert_eq!(active, vec![child("tencent", true)]);
+        assert_eq!(app.via().unwrap().0, "tencent 固定");
         app.mode = PanelMode::Sidebar;
         let side = render_panel(&mut app, 34, 34);
-        assert!(side.contains("経由      deepinfra 固定"), "{side}");
-        assert!(side.contains("▎ ● └ deepinfra"), "{side}");
+        assert!(side.contains("経由      tencent 固定"), "{side}");
+        assert!(side.contains("▎ ● └ tencent"), "{side}");
 
         // A catalog refresh that adds or drops child rows keeps the cursor on its model.
         app.list.select(Some(4));
@@ -3402,13 +3402,13 @@ mod tests {
         app.set_providers(fewer);
         assert_eq!(app.selected_row(), Some(ModelRow::Model(ds.into())));
         app.providers
-            .insert(ds.into(), vec!["alibaba".into(), "deepinfra".into()]);
+            .insert(ds.into(), vec!["alibaba".into(), "tencent".into()]);
         app.providers.remove("anthropic/claude-opus-5-5");
         app.providers
             .insert("anthropic/claude-opus-5-5".into(), vec!["vertex".into()]);
 
         // Search matches provider names too.
-        app.search = "deepinfra".into();
+        app.search = "tencent".into();
         assert_eq!(app.filtered_models(), vec![ds]);
         app.search.clear();
     }
@@ -3428,19 +3428,16 @@ mod tests {
             &State::default(),
             Models {
                 active: Some(ds.into()),
-                provider: Some("deepinfra".into()),
+                provider: Some("tencent".into()),
                 fetched: true,
             },
             None,
             vec!["x/a".into(), "x/b".into(), ds.into()],
         );
         // As at startup: the cached catalog arrives after the panel is built.
-        app.providers = cat(&[(ds, &["alibaba", "deepinfra"])]);
+        app.providers = cat(&[(ds, &["alibaba", "tencent"])]);
         app.select_active();
-        assert_eq!(
-            app.cursor_key(),
-            Some((ds.into(), Some("deepinfra".into())))
-        );
+        assert_eq!(app.cursor_key(), Some((ds.into(), Some("tencent".into()))));
 
         // A model list that gains a row above the cursor keeps it on the same model.
         app.list.select(Some(1));
@@ -3452,21 +3449,18 @@ mod tests {
 
         // A provider that moves from last to the middle keeps the cursor on its row.
         app.select_active();
-        app.set_providers(cat(&[(ds, &["alibaba", "deepinfra", "vertex"])]));
-        assert_eq!(
-            app.cursor_key(),
-            Some((ds.into(), Some("deepinfra".into())))
-        );
+        app.set_providers(cat(&[(ds, &["alibaba", "tencent", "vertex"])]));
+        assert_eq!(app.cursor_key(), Some((ds.into(), Some("tencent".into()))));
 
         // The catalog fetch fails: no provider choices, but the pin still shows and stays.
         app.set_providers(Default::default());
         assert_eq!(app.rows().len(), 4, "no child rows");
         assert_eq!(app.cursor_key(), Some((ds.into(), None)));
         assert!(app.is_row_active(&ModelRow::Model(ds.into())));
-        assert_eq!(app.via().unwrap().0, "deepinfra 固定");
+        assert_eq!(app.via().unwrap().0, "tencent 固定");
         let out = render_panel(&mut app, 60, 22);
         assert!(!out.contains("├") && !out.contains("自動"), "{out}");
-        assert!(out.contains("deepinfra 固定"), "{out}");
+        assert!(out.contains("tencent 固定"), "{out}");
     }
 
     /// A panel on `ids` with `active` in use, and the providers `x/a` runs on.
@@ -3687,7 +3681,7 @@ mod tests {
         for w in 22..44 {
             for text in [
                 "✓ 更新済 · モデル +12 −3\npi・dsh はすぐ選べます\nclaude・codex は ↵ で選び再起動",
-                "経由 deepinfra は一覧から消えました\n自動に戻しました",
+                "経由 tencent は一覧から消えました\n自動に戻しました",
                 "⚠ 使用中のモデルが一覧にありません\n↵ で別のモデルを選んでください",
             ] {
                 let rows = wrap_notice(text, w);
