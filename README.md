@@ -62,7 +62,7 @@ Typing `/model <id>` inside `claude` also works at once, but Claude Code saves t
 
 - It does **not** touch `~/.claude`, `~/.codex`, `~/.pi`, `~/.dsh`, or your usual herdr config and sessions.
 - herdr runs as its own session (`lolipoper`) with its own config file, and keeps that session and its state in `~/.config/lolipoper/`, not in `~/.config/herdr/`.
-- Inside herdr, a single unified right-side panel (`lolipoper`) shows the active API key status, searchable model list, and a compact quick guide. Choosing a model applies it to all harnesses (`claude` / `codex` / `pi` / `dsh`) strictly inside lolipoper and offers to safely restart and resume any running `claude` / `codex` / `pi`.
+- Inside herdr, a single unified right-side panel (`lolipoper`) shows the active API key status, searchable model list, and a compact quick guide, and stays present in every tab and workspace. Choosing a model applies it to all harnesses (`claude` / `codex` / `pi` / `dsh`) strictly inside lolipoper and offers to safely restart and resume any running `claude` / `codex` / `pi`.
   - When the gateway serves a model through more than one provider, the provider rows under it let you pin one (Enter on the model row leaves the choice to the gateway, as before). The panel also shows which provider each model runs on.
   - `Ctrl+B ?`: open the lolipoper guide & pane recovery hub (`i` restore panel, `n` new shell, `m` models, `o` console, `q` quit)
   - `Ctrl+B m`: open the model selector popup anywhere

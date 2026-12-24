@@ -37,7 +37,7 @@ It lets you pick a gateway API key, then starts [herdr](https://github.com/herdr
   - `lolipoper` waits for the child `herdr` process instead of `exec`, translating intentional stops (`state/intentional-stop`) to exit code 0 with a one-line receipt and printing a detach receipt on `Ctrl+B d`. External shells can also stop and clean up the session via `lolipoper stop` (or `s` in the launcher when a session is running).
   - herdr writes its own settings (theme and so on) back to this file, so lolipoper only
     sets these keys and keeps the rest.
-- A single unified right-side pane (`lolipoper`, containing an exact-height Gateway status card above a searchable Models list) is added idempotently to the initial tab on startup (skipped automatically on narrow terminals).
+- A single unified right-side pane (`lolipoper`, containing an exact-height Gateway status card above a searchable Models list) is kept in every tab and workspace (skipped automatically on narrow terminals): lolipoper links a local herdr plugin whose `startup`, `tab.created`, and `workspace.created` hooks call `lolipoper ensure-panel`, and `Ctrl+B i` / `ensure-panel` reconcile all tabs idempotently. A per-tab toggle-off is remembered until toggled back on so the plugin does not immediately reopen it.
 - Running `lolipoper` from inside an active lolipoper herdr pane is refused to prevent nested self-attachment.
 - herdr keeps its sessions (socket, logs, `session.json`) under `$XDG_CONFIG_HOME/herdr`
   and its state under `$XDG_STATE_HOME/herdr`. lolipoper sets both for herdr only
