@@ -391,6 +391,13 @@ pub fn is_excluded_model(id: &str) -> bool {
     matches!(id, "openai/gpt-oss-20b")
 }
 
+/// Providers the public catalog lists as platform deployments but the gateway does not
+/// actually route: every `<provider>/<model>` pin answers 404 `model_not_found`. They are
+/// never offered, so a pin cannot break a harness with a model ID the gateway rejects.
+pub fn is_excluded_provider(provider: &str) -> bool {
+    matches!(provider, "deepinfra")
+}
+
 /// Models with small (~32k) context windows that may overflow Claude Code's prompt.
 pub fn is_small_context_model(id: &str) -> bool {
     id.to_ascii_lowercase().contains("qwen3-32b")
@@ -447,7 +454,7 @@ struct Deployment {
     credential_mode: Option<String>,
 }
 
-/// A provider name we can put in front of a model ID (`vertex`, `deepinfra`, ...).
+/// A provider name we can put in front of a model ID (`vertex`, `anthropic`, ...).
 pub fn is_valid_provider(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 32
@@ -476,6 +483,16 @@ pub fn providers_for<'a>(providers: &'a Providers, id: &str) -> &'a [String] {
         .get(id)
         .or_else(|| providers.get(&canonical_model_id(id)))
         .map_or(&[], Vec::as_slice)
+}
+
+/// Drops unusable provider names from a saved or freshly fetched catalog, and models left
+/// with none so they are not offered as a choice.
+pub fn sanitize_providers(mut providers: Providers) -> Providers {
+    for names in providers.values_mut() {
+        names.retain(|p| is_valid_provider(p) && !is_excluded_provider(p));
+    }
+    providers.retain(|_, names| !names.is_empty());
+    providers
 }
 
 /// Unauthenticated `GET /api/models`, keeping only `credentialMode: platform` deployments
@@ -509,6 +526,7 @@ pub fn providers(base: &str) -> std::result::Result<Providers, GatewayError> {
             out.insert(m.name, names);
         }
     }
+    let out = sanitize_providers(out);
     if out.is_empty() {
         return Err(GatewayError::Http(0));
     }
@@ -788,8 +806,11 @@ mod tests {
         assert_eq!(providers_for(&p, "claude-opus-5-5"), ["vertex"]);
         assert_eq!(
             providers_for(&p, "deepseek/deepseek-v4-1-flash-1214"),
-            ["alibaba", "deepinfra"]
+            ["alibaba"],
+            "deepinfra answers 404 and is not offered"
         );
+        assert!(is_excluded_provider("deepinfra"));
+        assert!(!is_excluded_provider("alibaba"));
         assert!(providers_for(&p, "openai/gpt-5-4").is_empty(), "BYOK only");
         assert!(providers_for(&p, "x/bad").is_empty());
         assert_eq!(
@@ -801,10 +822,23 @@ mod tests {
             "bedrock/openai/gpt-5-4"
         );
 
-        for body in [r#"{"unexpected":true}"#, r#"{"models":[]}"#] {
+        for body in [
+            r#"{"unexpected":true}"#,
+            r#"{"models":[]}"#,
+            r#"{"models":[{"name":"x/y","deployments":[{"provider":"deepinfra","credentialMode":"platform"}]}]}"#,
+        ] {
             let (base, _rx) = mock::serve(1, 200, body);
             assert_eq!(providers(&base), Err(GatewayError::Http(0)), "{body}");
         }
+        let p: Providers = [
+            ("x/y".into(), vec!["deepinfra".into()]),
+            ("x/z".into(), vec!["alibaba".into(), "deepinfra".into()]),
+        ]
+        .into();
+        assert_eq!(
+            sanitize_providers(p),
+            [("x/z".to_string(), vec!["alibaba".to_string()])].into()
+        );
     }
 
     #[test]

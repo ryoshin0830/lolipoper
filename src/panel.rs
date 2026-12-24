@@ -352,7 +352,7 @@ impl PanelApp {
 
     /// Stable provider ordering (Claude -> OpenAI -> others, preserving gateway order within
     /// each tier). Keeps row positions fixed when switching models so cursor never jumps (M3).
-    /// Search also matches provider names (`/deepinfra`).
+    /// Search also matches provider names (`/vertex`).
     pub fn filtered_models(&self) -> Vec<&String> {
         let mut items: Vec<&String> = self
             .catalog
