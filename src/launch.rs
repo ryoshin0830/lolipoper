@@ -6,6 +6,7 @@ use crate::tui::{truncate_width, yen};
 use crate::{Result, SecretString, is_ja, t};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -434,7 +435,55 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
         &me_path.to_string_lossy(),
         &dir.to_string_lossy(),
     )?;
-    store::atomic_write(&config, new_cfg.as_bytes(), 0o600)
+    store::atomic_write(&config, new_cfg.as_bytes(), 0o600)?;
+    install_sidebar_plugin(dir, &me_path)?;
+    Ok(())
+}
+
+/// Writes lolipoper's isolated herdr plugin and links it into lolipoper's own herdr config
+/// directory. Its startup and tab/workspace-created hooks call `ensure-panel`, so every tab
+/// and workspace keeps the right-side sidebar without polling or modifying herdr.
+fn install_sidebar_plugin(dir: &Path, me_path: &Path) -> Result<()> {
+    let plugin_dir = dir.join("herdr").join("lolipoper-plugin");
+    store::ensure_private_dir(&plugin_dir)?;
+    let manifest = sidebar_plugin_manifest(&me_path.to_string_lossy(), &dir.to_string_lossy());
+    store::atomic_write(
+        &plugin_dir.join("herdr-plugin.toml"),
+        manifest.as_bytes(),
+        0o600,
+    )?;
+    if has_verified_herdr(dir) {
+        let _ = herdr_ok(dir, &["plugin", "link", &plugin_dir.to_string_lossy()]);
+    }
+    Ok(())
+}
+
+fn sidebar_plugin_manifest(me: &str, dir: &str) -> String {
+    let command = format!(
+        "[{}, \"--dir\", {}, \"ensure-panel\"]",
+        toml_str(me),
+        toml_str(dir)
+    );
+    format!(
+        "id = \"lolipoper.sidebar\"\n\
+         name = \"lolipoper sidebar\"\n\
+         version = \"0.1.0\"\n\
+         min_herdr_version = {}\n\
+         description = \"Keep the lolipoper sidebar in every tab and workspace\"\n\
+         platforms = [\"linux\", \"macos\"]\n\n\
+         [[events]]\n\
+         on = \"tab.created\"\n\
+         command = {}\n\n\
+         [[events]]\n\
+         on = \"workspace.created\"\n\
+         command = {}\n\n\
+         [[startup]]\n\
+         command = {}\n",
+        toml_str(HERDR_VERSION),
+        command,
+        command,
+        command
+    )
 }
 
 /// Environment variables overridden only for the herdr process and restored inside panes (S-19).
@@ -1244,17 +1293,44 @@ fn herdr_cli(dir: &Path) -> Command {
     cmd
 }
 
-struct SnapInfo {
+#[derive(Debug, Clone)]
+struct TabInfo {
+    tab_id: String,
+    focused: bool,
     area_w: u64,
     anchor_pane: Option<String>,
-    tab_panels: Vec<String>,
-    all_panels: Vec<String>,
+    panels: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SnapInfo {
+    tabs: Vec<TabInfo>,
+}
+
+impl SnapInfo {
+    fn focused_tab(&self) -> Option<&TabInfo> {
+        self.tabs
+            .iter()
+            .find(|t| t.focused)
+            .or_else(|| self.tabs.first())
+    }
 }
 
 fn is_panel_pane(p: &serde_json::Value) -> bool {
     p.get("label")
         .and_then(|l| l.as_str())
         .is_some_and(|l| l == PANEL_SIDEBAR_LABEL || LEGACY_PANEL_LABELS.contains(&l))
+}
+
+fn pane_id_of(p: &serde_json::Value) -> Option<String> {
+    p.get("pane_id")
+        .and_then(|s| s.as_str())
+        .filter(|id| is_valid_pane_id(id))
+        .map(String::from)
+}
+
+fn pane_tab_id(p: &serde_json::Value) -> Option<&str> {
+    p.get("tab_id").and_then(|s| s.as_str())
 }
 
 fn inspect_snapshot_value(dir: &Path) -> Option<serde_json::Value> {
@@ -1273,59 +1349,91 @@ fn inspect_snapshot_value(dir: &Path) -> Option<serde_json::Value> {
     v.get_mut("result").map(serde_json::Value::take)
 }
 
-fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
-    let snap = inspect_snapshot_value(dir)?;
+fn parse_snapshot(snap: &serde_json::Value) -> Option<SnapInfo> {
     let panes = snap.get("panes")?.as_array()?;
     if panes.is_empty() {
         return None;
     }
-    let tab_id = snap
-        .get("focused_tab_id")
-        .and_then(|s| s.as_str())
-        .or_else(|| panes[0].get("tab_id").and_then(|s| s.as_str()));
-    let layout = snap
-        .get("layouts")
-        .and_then(|l| l.as_array())
-        .and_then(|arr| {
+    let layouts = snap.get("layouts").and_then(|l| l.as_array());
+    let focused_tab_id = snap.get("focused_tab_id").and_then(|s| s.as_str());
+    let make_tab = |tab_id: &str, focused: bool| -> TabInfo {
+        let layout = layouts.and_then(|arr| {
             arr.iter()
-                .find(|l| l.get("tab_id").and_then(|s| s.as_str()) == tab_id)
-                .or_else(|| arr.first())
+                .find(|l| l.get("tab_id").and_then(|s| s.as_str()) == Some(tab_id))
         });
-    let pane_id = |p: &serde_json::Value| {
-        p.get("pane_id")
-            .and_then(|s| s.as_str())
-            .filter(|id| is_valid_pane_id(id))
-            .map(String::from)
+        let area_w = layout
+            .and_then(|l| l.pointer("/area/width").and_then(|w| w.as_u64()))
+            .unwrap_or(0);
+        let panels = panes
+            .iter()
+            .filter(|p| pane_tab_id(p) == Some(tab_id) && is_panel_pane(p))
+            .filter_map(pane_id_of)
+            .collect();
+        let focused_pane = layout
+            .and_then(|l| l.get("focused_pane_id").and_then(|s| s.as_str()))
+            .or_else(|| {
+                panes
+                    .iter()
+                    .find(|p| {
+                        pane_tab_id(p) == Some(tab_id)
+                            && p.get("focused").and_then(|b| b.as_bool()) == Some(true)
+                    })
+                    .and_then(|p| p.get("pane_id").and_then(|s| s.as_str()))
+            });
+        let anchor_pane = panes
+            .iter()
+            .filter(|p| pane_tab_id(p) == Some(tab_id) && !is_panel_pane(p))
+            .find(|p| {
+                focused_pane.is_some_and(|id| p.get("pane_id").and_then(|s| s.as_str()) == Some(id))
+            })
+            .or_else(|| {
+                panes
+                    .iter()
+                    .find(|p| pane_tab_id(p) == Some(tab_id) && !is_panel_pane(p))
+            })
+            .and_then(pane_id_of);
+        TabInfo {
+            tab_id: tab_id.to_string(),
+            focused,
+            area_w,
+            anchor_pane,
+            panels,
+        }
     };
-    let all_panels = panes
-        .iter()
-        .filter(|p| is_panel_pane(p))
-        .filter_map(pane_id)
-        .collect();
-    let tab_panels = panes
-        .iter()
-        .filter(|p| p.get("tab_id").and_then(|s| s.as_str()) == tab_id && is_panel_pane(p))
-        .filter_map(pane_id)
-        .collect();
-    let focused = snap.get("focused_pane_id").and_then(|s| s.as_str());
-    let anchor_pane = panes
-        .iter()
-        .filter(|p| p.get("tab_id").and_then(|s| s.as_str()) == tab_id && !is_panel_pane(p))
-        .find(|p| p.get("pane_id").and_then(|s| s.as_str()) == focused)
-        .or_else(|| {
-            panes
-                .iter()
-                .find(|p| p.get("tab_id").and_then(|s| s.as_str()) == tab_id && !is_panel_pane(p))
-        })
-        .and_then(pane_id);
-    Some(SnapInfo {
-        area_w: layout
-            .and_then(|l| l.pointer("/area/width")?.as_u64())
-            .unwrap_or(0),
-        anchor_pane,
-        tab_panels,
-        all_panels,
-    })
+    let mut tabs = Vec::new();
+    if let Some(ts) = snap.get("tabs").and_then(|t| t.as_array()) {
+        for t in ts {
+            let Some(tab_id) = t
+                .get("tab_id")
+                .and_then(|s| s.as_str())
+                .filter(|id| is_valid_pane_id(id))
+            else {
+                continue;
+            };
+            let focused = match focused_tab_id {
+                Some(id) => id == tab_id,
+                None => t.get("focused").and_then(|b| b.as_bool()) == Some(true),
+            };
+            tabs.push(make_tab(tab_id, focused));
+        }
+    }
+    if tabs.is_empty() {
+        let tab_id = focused_tab_id
+            .or_else(|| panes.iter().find_map(pane_tab_id))
+            .filter(|id| is_valid_pane_id(id))?;
+        tabs.push(make_tab(tab_id, true));
+    }
+    if !tabs.iter().any(|t| t.focused)
+        && let Some(t) = tabs.first_mut()
+    {
+        t.focused = true;
+    }
+    Some(SnapInfo { tabs })
+}
+
+fn inspect_snapshot(dir: &Path) -> Option<SnapInfo> {
+    let snap = inspect_snapshot_value(dir)?;
+    parse_snapshot(&snap)
 }
 
 /// Validates a herdr pane ID (`^[A-Za-z0-9][A-Za-z0-9:_-]{0,63}$`) to prevent
@@ -1436,28 +1544,52 @@ fn split_sidebar(dir: &Path, anchor_pane: &str, area_w: u64) -> Option<String> {
     Some(new_id)
 }
 
-/// Creates and focuses a new interactive shell pane in the active tab.
-/// When the active tab only contains the `lolipoper` sidebar (e.g. after closing the left shell),
-/// splits right, swaps so the shell sits on the left (68%) and sidebar on the right (32%),
-/// and focuses the new shell pane without destroying the workspace.
-pub fn restore_shell_pane(dir: &Path) {
-    let Some(snap) = inspect_snapshot(dir) else {
-        return;
+fn hidden_panels_path(dir: &Path) -> PathBuf {
+    dir.join("state").join("panel-hidden.json")
+}
+
+fn load_hidden_panels(dir: &Path) -> HashSet<String> {
+    store::read_json::<Vec<String>>(&hidden_panels_path(dir))
+        .into_iter()
+        .flatten()
+        .filter(|id| is_valid_pane_id(id))
+        .collect()
+}
+
+fn save_hidden_panels(dir: &Path, hidden: &HashSet<String>) -> Result<()> {
+    let mut ids: Vec<&String> = hidden.iter().collect();
+    ids.sort();
+    store::write_json(&hidden_panels_path(dir), &ids)
+}
+
+fn set_tab_hidden(dir: &Path, tab_id: &str, hide: bool) -> Result<()> {
+    let mut hidden = load_hidden_panels(dir);
+    let changed = if hide {
+        hidden.insert(tab_id.to_string())
+    } else {
+        hidden.remove(tab_id)
     };
-    if snap.anchor_pane.is_none()
-        && let Some(sidebar_id) = snap.tab_panels.first()
+    if changed {
+        save_hidden_panels(dir, &hidden)?;
+    }
+    Ok(())
+}
+
+fn restore_shell_in_tab(dir: &Path, tab: &TabInfo, focus_shell: bool) {
+    if tab.anchor_pane.is_none()
+        && let Some(sidebar_id) = tab.panels.first()
     {
-        if let Some(new_id) = split_pane_at_home(
-            dir,
-            &[
-                sidebar_id.as_str(),
-                "--direction",
-                "right",
-                "--ratio",
-                "0.68",
-                "--focus",
-            ],
-        ) {
+        let mut args = vec![
+            sidebar_id.as_str(),
+            "--direction",
+            "right",
+            "--ratio",
+            "0.68",
+        ];
+        if focus_shell {
+            args.push("--focus");
+        }
+        if let Some(new_id) = split_pane_at_home(dir, &args) {
             herdr_ok(
                 dir,
                 &[
@@ -1469,20 +1601,89 @@ pub fn restore_shell_pane(dir: &Path) {
                     &new_id,
                 ],
             );
-            herdr_ok(
-                dir,
-                &["pane", "focus", "--direction", "left", "--pane", sidebar_id],
-            );
+            if focus_shell {
+                herdr_ok(
+                    dir,
+                    &["pane", "focus", "--direction", "left", "--pane", sidebar_id],
+                );
+            }
         }
-    } else if let Some(anchor) = snap.anchor_pane.as_deref() {
-        let direction = if snap.area_w >= 80 { "right" } else { "down" };
+    } else if let Some(anchor) = tab.anchor_pane.as_deref() {
+        let direction = if tab.area_w >= 80 { "right" } else { "down" };
         let _ = split_pane_at_home(dir, &[anchor, "--direction", direction, "--focus"]);
     }
 }
 
-/// `lolipoper ensure-panel`: idempotently ensures the active tab has a current-revision
-/// right-side `lolipoper` sidebar pane, replacing stale panes across tabs after upgrades.
+/// Creates and focuses a new interactive shell pane in the active tab.
+/// When the active tab only contains the `lolipoper` sidebar (e.g. after closing the left shell),
+/// splits right, swaps so the shell sits on the left (68%) and sidebar on the right (32%),
+/// and focuses the new shell pane without destroying the workspace.
+pub fn restore_shell_pane(dir: &Path) {
+    let Some(snap) = inspect_snapshot(dir) else {
+        return;
+    };
+    if let Some(tab) = snap.focused_tab() {
+        restore_shell_in_tab(dir, tab, true);
+    }
+}
+
+fn reconcile_stale_panels(dir: &Path, snap: &SnapInfo) {
+    let Some(rev_flag) = sha256_file(&dir.join("bin").join("lolipoper"))
+        .ok()
+        .and_then(|h| h.get(..12).map(|s| format!("--rev={s}")))
+    else {
+        return;
+    };
+    let mut stale_all = Vec::new();
+    for tab in &snap.tabs {
+        let stale: Vec<String> = tab
+            .panels
+            .iter()
+            .filter(|pid| !pane_runs_current_lolipoper(dir, pid, &rev_flag))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            continue;
+        }
+        // Avoid closing the sole pane of any tab; restore a shell pane first if needed.
+        if tab.anchor_pane.is_none() && tab.panels.iter().all(|p| stale.contains(p)) {
+            restore_shell_in_tab(dir, tab, false);
+        }
+        stale_all.extend(stale);
+    }
+    if !stale_all.is_empty() {
+        close_panes(dir, &stale_all);
+    }
+}
+
+fn ensure_missing_panels(dir: &Path, snap: &SnapInfo) -> Result<()> {
+    let mut hidden = load_hidden_panels(dir);
+    let before = hidden.clone();
+    let live_tabs: HashSet<&str> = snap.tabs.iter().map(|t| t.tab_id.as_str()).collect();
+    hidden.retain(|id| live_tabs.contains(id.as_str()));
+    for tab in &snap.tabs {
+        if !tab.panels.is_empty() || hidden.contains(&tab.tab_id) {
+            continue;
+        }
+        if tab.area_w < AUTO_PANEL_MIN_AREA_WIDTH {
+            continue;
+        }
+        if let Some(anchor) = tab.anchor_pane.as_deref() {
+            let _ = split_sidebar(dir, anchor, tab.area_w);
+        }
+    }
+    if hidden != before {
+        save_hidden_panels(dir, &hidden)?;
+    }
+    Ok(())
+}
+
+/// `lolipoper ensure-panel`: idempotently ensures every tab has a current-revision
+/// right-side `lolipoper` sidebar pane, replacing stale panes after upgrades. Called on
+/// startup and from the herdr plugin's tab/workspace-created hooks.
 pub fn ensure_panel(dir: &Path) -> Result<()> {
+    let lock = store::open_lock(dir, "panels.lock")?;
+    lock.lock()?;
     for _ in 0..35 {
         if inspect_snapshot(dir).is_some() {
             // Brief settle so the attaching client reports its real viewport area instead of headless 120x40.
@@ -1490,42 +1691,13 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
             let Some(snap) = inspect_snapshot(dir) else {
                 return Ok(());
             };
-            if snap.area_w == 0 {
+            if snap.tabs.iter().all(|t| t.area_w == 0) {
+                std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
-            let rev_flag = sha256_file(&dir.join("bin").join("lolipoper"))
-                .ok()
-                .and_then(|h| h.get(..12).map(|s| format!("--rev={s}")));
-            let mut stale = Vec::new();
-            for pid in &snap.all_panels {
-                let current = rev_flag
-                    .as_deref()
-                    .is_some_and(|flag| pane_runs_current_lolipoper(dir, pid, flag));
-                if !current {
-                    stale.push(pid.clone());
-                }
-            }
-            // Avoid closing the sole pane of the active tab; restore a shell pane first if needed.
-            if snap.anchor_pane.is_none()
-                && !snap.tab_panels.is_empty()
-                && snap.tab_panels.iter().all(|p| stale.contains(p))
-            {
-                restore_shell_pane(dir);
-            }
-            if !stale.is_empty() {
-                close_panes(dir, &stale);
-            }
-            let active_tab_has_current = snap.tab_panels.iter().any(|p| !stale.contains(p));
-            if active_tab_has_current {
-                return Ok(());
-            }
+            reconcile_stale_panels(dir, &snap);
             let snap = inspect_snapshot(dir).unwrap_or(snap);
-            if snap.area_w >= AUTO_PANEL_MIN_AREA_WIDTH
-                && let Some(anchor) = snap.anchor_pane.as_deref()
-            {
-                let _ = split_sidebar(dir, anchor, snap.area_w);
-            }
-            return Ok(());
+            return ensure_missing_panels(dir, &snap);
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -1535,14 +1707,29 @@ pub fn ensure_panel(dir: &Path) -> Result<()> {
 /// `lolipoper toggle-panel` (`Ctrl+B i`): toggles the right-side sidebar pane in the active tab,
 /// or restores a left shell pane if the sidebar is currently the sole pane in the tab.
 pub fn toggle_panel(dir: &Path) -> Result<()> {
+    let lock = store::open_lock(dir, "panels.lock")?;
+    lock.lock()?;
     let Some(snap) = inspect_snapshot(dir) else {
         return Ok(());
     };
-    match (snap.tab_panels.is_empty(), snap.anchor_pane.as_deref()) {
-        (false, None) => restore_shell_pane(dir),
-        (false, Some(_)) => close_panes(dir, &snap.tab_panels),
+    let Some(tab) = snap.focused_tab().cloned() else {
+        return Ok(());
+    };
+    match (tab.panels.is_empty(), tab.anchor_pane.as_deref()) {
+        (false, None) => {
+            restore_shell_in_tab(dir, &tab, true);
+            set_tab_hidden(dir, &tab.tab_id, false)?;
+        }
+        (false, Some(_)) => {
+            // Remember the explicit toggle-off before closing so ensure-panel does not
+            // immediately put the panel back.
+            set_tab_hidden(dir, &tab.tab_id, true)?;
+            close_panes(dir, &tab.panels);
+        }
         (true, Some(anchor)) => {
-            let _ = split_sidebar(dir, anchor, snap.area_w);
+            if split_sidebar(dir, anchor, tab.area_w).is_some() {
+                set_tab_hidden(dir, &tab.tab_id, false)?;
+            }
         }
         (true, None) => {}
     }
@@ -4132,6 +4319,149 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
         let lit = toml_str("a\"b\\c\nd");
         let doc: toml_edit::DocumentMut = format!("x = {lit}\n").parse().unwrap();
         assert_eq!(doc["x"].as_str(), Some("a\"b\\c\nd"));
+    }
+
+    #[test]
+    fn sidebar_plugin_manifest_parses_and_covers_startup_and_new_tabs() {
+        let manifest = sidebar_plugin_manifest("/x/bin/lolipoper", "/x/lolipoper");
+        let doc: toml_edit::DocumentMut = manifest.parse().unwrap();
+        assert_eq!(doc["id"].as_str(), Some("lolipoper.sidebar"));
+        assert_eq!(doc["min_herdr_version"].as_str(), Some(HERDR_VERSION));
+        let events = doc["events"].as_array_of_tables().unwrap();
+        assert_eq!(events.len(), 2);
+        let names: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e.get("on").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names, ["tab.created", "workspace.created"]);
+        for event in events.iter() {
+            let cmd: Vec<&str> = event["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(
+                cmd,
+                ["/x/bin/lolipoper", "--dir", "/x/lolipoper", "ensure-panel"]
+            );
+        }
+        let startup = doc["startup"].as_array_of_tables().unwrap();
+        assert_eq!(startup.len(), 1);
+        assert_eq!(
+            startup.get(0).unwrap()["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+            ["/x/bin/lolipoper", "--dir", "/x/lolipoper", "ensure-panel"]
+        );
+    }
+
+    #[test]
+    fn snapshot_finds_every_tab_across_workspaces() {
+        let snap = serde_json::json!({
+            "focused_workspace_id": "w2",
+            "focused_tab_id": "w2:t1",
+            "focused_pane_id": "w2:p2",
+            "tabs": [
+                { "tab_id": "w1:t1", "workspace_id": "w1", "focused": false },
+                { "tab_id": "w2:t1", "workspace_id": "w2", "focused": true }
+            ],
+            "layouts": [
+                {
+                    "tab_id": "w1:t1",
+                    "focused_pane_id": "w1:p1",
+                    "area": { "width": 120, "height": 40 }
+                },
+                {
+                    "tab_id": "w2:t1",
+                    "focused_pane_id": "w2:p2",
+                    "area": { "width": 189, "height": 56 }
+                }
+            ],
+            "panes": [
+                { "pane_id": "w1:p1", "tab_id": "w1:t1" },
+                { "pane_id": "w1:p2", "tab_id": "w1:t1", "label": "lolipoper" },
+                { "pane_id": "w2:p1", "tab_id": "w2:t1" },
+                { "pane_id": "w2:p2", "tab_id": "w2:t1" }
+            ]
+        });
+        let parsed = parse_snapshot(&snap).unwrap();
+        assert_eq!(parsed.tabs.len(), 2);
+        let focused = parsed.focused_tab().unwrap();
+        assert_eq!(focused.tab_id, "w2:t1");
+        assert_eq!(focused.area_w, 189);
+        assert_eq!(focused.anchor_pane.as_deref(), Some("w2:p2"));
+        assert!(focused.panels.is_empty());
+        let other = parsed.tabs.iter().find(|t| t.tab_id == "w1:t1").unwrap();
+        assert_eq!(other.area_w, 120);
+        assert_eq!(other.anchor_pane.as_deref(), Some("w1:p1"));
+        assert_eq!(other.panels, ["w1:p2"]);
+    }
+
+    #[test]
+    fn hidden_panel_state_roundtrips() {
+        let dir = store::tests::tmpdir("hidden-panels");
+        assert!(load_hidden_panels(&dir).is_empty());
+        set_tab_hidden(&dir, "w1:t1", true).unwrap();
+        assert!(load_hidden_panels(&dir).contains("w1:t1"));
+        set_tab_hidden(&dir, "w1:t1", false).unwrap();
+        assert!(load_hidden_panels(&dir).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_panel_ensure_adds_to_all_visible_tabs_but_respects_toggle_off() {
+        let dir = store::tests::tmpdir("ensure-tabs");
+        let herdr = herdr_bin_path(&dir);
+        fs::create_dir_all(herdr.parent().unwrap()).unwrap();
+        let log = dir.join("calls.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *' pane split '*) printf '%s\\n' '{{\"result\":{{\"pane\":{{\"pane_id\":\"w1:p9\"}}}}}}' ;;\nesac\n",
+            log.display()
+        );
+        store::atomic_write(&herdr, script.as_bytes(), 0o700).unwrap();
+        let snap = parse_snapshot(&serde_json::json!({
+            "focused_tab_id": "w1:t1",
+            "tabs": [
+                { "tab_id": "w1:t1", "focused": true },
+                { "tab_id": "w2:t1", "focused": false }
+            ],
+            "layouts": [
+                { "tab_id": "w1:t1", "focused_pane_id": "w1:p1", "area": { "width": 189 } },
+                { "tab_id": "w2:t1", "focused_pane_id": "w2:p1", "area": { "width": 189 } }
+            ],
+            "panes": [
+                { "pane_id": "w1:p1", "tab_id": "w1:t1" },
+                { "pane_id": "w2:p1", "tab_id": "w2:t1" }
+            ]
+        }))
+        .unwrap();
+        set_tab_hidden(&dir, "w2:t1", true).unwrap();
+        ensure_missing_panels(&dir, &snap).unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("pane split w1:p1 --direction right"),
+            "{calls}"
+        );
+        assert!(calls.contains("pane rename w1:p9 lolipoper"), "{calls}");
+        assert!(!calls.contains("pane split w2:p1"), "{calls}");
+
+        // A hidden tab can be opened again, and closed tabs are pruned from state.
+        set_tab_hidden(&dir, "w2:t1", false).unwrap();
+        set_tab_hidden(&dir, "w3:t1", true).unwrap();
+        ensure_missing_panels(&dir, &snap).unwrap();
+        let hidden = load_hidden_panels(&dir);
+        assert!(!hidden.contains("w2:t1"));
+        assert!(!hidden.contains("w3:t1"));
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("pane split w2:p1 --direction right"),
+            "{calls}"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
