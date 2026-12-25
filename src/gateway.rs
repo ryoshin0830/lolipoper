@@ -157,6 +157,14 @@ impl GatewayError {
         matches!(self, Self::Auth(_))
     }
 
+    /// How long to leave the gateway alone after a 429, in seconds.
+    pub fn rate_wait(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited(after) => Some(after.unwrap_or(120).clamp(60, 900)),
+            _ => None,
+        }
+    }
+
     /// Detailed user-facing message (add-key sheet / launch errors).
     pub fn localized(&self, ja: bool) -> String {
         let s = |j: &'static str, e: &'static str| if ja { j } else { e };
@@ -238,7 +246,8 @@ pub fn sanitize_text(s: &str, max_chars: usize) -> String {
 }
 
 /// Validates a gateway model ID against `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`
-/// (rejecting leading `-` to prevent CLI option injection, Sec #3).
+/// (rejecting leading `-` to prevent CLI option injection, Sec #3), with no empty, `.` or
+/// `..` part: the ID goes into a URL path.
 pub fn is_valid_model_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -246,6 +255,7 @@ pub fn is_valid_model_id(id: &str) -> bool {
         && id.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
         })
+        && !id.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 pub fn is_valid_api_key(key: &str) -> bool {
@@ -530,17 +540,23 @@ struct Endpoint {
 /// `/endpoints` requests in flight at once.
 const ACCESS_WORKERS: usize = 4;
 
-/// Which providers `key` may use, for the models of `ids` that have a choice (two or more
-/// providers in `catalog`): the gateway answers a pin to any other with 404. The rest are not
-/// asked about. A model that could not be checked is left out, which means "not known", never
-/// "none"; a rate limit, a rejected key or a broken connection ends the whole check.
-pub fn usable_providers(base: &str, key: &str, ids: &[String], catalog: &Providers) -> Providers {
+/// The providers in `catalog` that `key` may not use (the gateway answers a pin to one with
+/// 404), for the models of `ids` that have a choice (two or more providers); the rest are not
+/// asked about. A model that could not be checked is left out, like one with nothing denied. A
+/// rate limit, a rejected key or a broken connection ends the whole check; after a rate limit
+/// the seconds to wait come along.
+pub fn denied_providers(
+    base: &str,
+    key: &str,
+    ids: &[String],
+    catalog: &Providers,
+) -> (Providers, Option<u64>) {
     let ask: Vec<&String> = ids
         .iter()
         .filter(|id| providers_for(catalog, id).len() >= 2)
         .collect();
     let next = AtomicUsize::new(0);
-    let out = Mutex::new(Providers::new());
+    let out = Mutex::new((Providers::new(), None));
     std::thread::scope(|s| {
         for _ in 0..ACCESS_WORKERS.min(ask.len()) {
             s.spawn(|| {
@@ -549,13 +565,21 @@ pub fn usable_providers(base: &str, key: &str, ids: &[String], catalog: &Provide
                         Ok(res) => {
                             let names: Vec<String> =
                                 res.endpoints.into_iter().map(|e| e.provider_name).collect();
+                            let (known, denied): (Vec<_>, Vec<_>) = providers_for(catalog, id)
+                                .iter()
+                                .cloned()
+                                .partition(|p| names.contains(p));
                             // No name in common with the catalog: the names cannot be compared.
-                            if providers_for(catalog, id).iter().any(|p| names.contains(p)) {
-                                out.lock().unwrap().insert(id.to_string(), names);
+                            if !known.is_empty() && !denied.is_empty() {
+                                out.lock().unwrap().0.insert(id.to_string(), denied);
                             }
                         }
                         Err(GatewayError::Http(_)) => {}
-                        Err(_) => next.store(ask.len(), Ordering::Relaxed),
+                        Err(e) => {
+                            next.store(ask.len(), Ordering::Relaxed);
+                            let wait = &mut out.lock().unwrap().1;
+                            *wait = (*wait).max(e.rate_wait());
+                        }
                     }
                 }
             });
@@ -813,6 +837,10 @@ mod tests {
         assert!(!is_small_context_model("claude-sonnet-5-5"));
         assert!(!is_valid_model_id("--dangerously-skip-permissions"));
         assert!(!is_valid_model_id("-m"));
+        for id in ["a/../b", "a/./b", "a/..", "a//b", "a/", ".."] {
+            assert!(!is_valid_model_id(id), "{id}");
+        }
+        assert!(is_valid_model_id("vertex/openai/gpt-5.4..x"));
         assert!(is_valid_model_id("openai/gpt-6-sol"));
     }
 
@@ -899,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn usable_providers_asks_only_about_choices_and_leaves_out_what_it_cannot_tell() {
+    fn denied_providers_asks_only_about_choices_and_leaves_out_what_it_cannot_tell() {
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let two = strings(&["alibaba", "deepinfra"]);
         let mut catalog: Providers = [
@@ -938,12 +966,8 @@ mod tests {
             _ => (404, r#"{"error":{"code":"model_not_found"}}"#),
         });
         assert_eq!(
-            usable_providers(&base, "k", &ids, &catalog),
-            [
-                ("claude-x".to_string(), strings(&["vertex", "anthropic"])),
-                ("m/ok".to_string(), strings(&["alibaba"])),
-            ]
-            .into()
+            denied_providers(&base, "k", &ids, &catalog),
+            ([("m/ok".to_string(), strings(&["deepinfra"]))].into(), None)
         );
         let mut asked = asked.lock().unwrap().clone();
         asked.sort();
@@ -957,7 +981,10 @@ mod tests {
         let many: Vec<String> = (0..40).map(|i| format!("m/{i}")).collect();
         let catalog = many.iter().map(|m| (m.clone(), two.clone())).collect();
         let (base, asked, most) = serve_endpoints(|_| (429, "{}"));
-        assert!(usable_providers(&base, "k", &many, &catalog).is_empty());
+        assert_eq!(
+            denied_providers(&base, "k", &many, &catalog),
+            (Providers::new(), Some(120))
+        );
         assert!(asked.lock().unwrap().len() <= 2 * ACCESS_WORKERS);
         assert!(most.load(Ordering::SeqCst) <= ACCESS_WORKERS);
     }

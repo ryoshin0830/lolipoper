@@ -892,13 +892,19 @@ impl Pick {
     }
 
     /// False, and nothing is written, if the key or the choice changed since the pick (it may
-    /// have waited for the lock).
+    /// have waited for the lock), or another panel has learnt that the key may not use it.
     pub fn apply(&self, lock: &ModelsLock, dir: &Path) -> Result<bool> {
         let key_id = State::load(dir)?.last.unwrap_or_default();
-        if (key_id, store::load_models(dir)) != self.over {
+        let denied = self.is_denied(&Access::load(dir, &key_id));
+        if denied || (key_id, store::load_models(dir)) != self.over {
             return Ok(false);
         }
         apply_models(lock, dir, &self.models).map(|()| true)
+    }
+
+    pub fn is_denied(&self, access: &Access) -> bool {
+        let m = &self.models;
+        matches!((&m.active, &m.provider), (Some(id), Some(p)) if access.denies(id, p))
     }
 }
 
@@ -1003,18 +1009,19 @@ pub const ACCESS_FILE: &str = "provider-access.json";
 /// Older than this, saved access is still shown but checked again at once.
 const ACCESS_FRESH_NS: u64 = 900 * 1_000_000_000;
 
-/// `provider-access.json`: the providers one key may use, for the models that were checked.
+/// `provider-access.json`: the providers one key may not use, by model. Only what the gateway
+/// was asked about and denied is here; anything else is not known to be unavailable.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Access {
     fetch: Option<Fetch>,
-    usable: gateway::Providers,
+    denied: gateway::Providers,
 }
 
 impl Access {
-    pub fn new(fetch: Fetch, usable: gateway::Providers) -> Self {
+    pub fn new(fetch: Fetch, denied: gateway::Providers) -> Self {
         Self {
             fetch: Some(fetch),
-            usable,
+            denied,
         }
     }
 
@@ -1033,16 +1040,16 @@ impl Access {
         })
     }
 
-    /// The gateway said which providers the key may use for `id`, and `provider` is not one.
     pub fn denies(&self, id: &str, provider: &str) -> bool {
-        self.usable
+        self.denied
             .get(id)
-            .is_some_and(|ps| !ps.iter().any(|p| p == provider))
+            .is_some_and(|ps| ps.iter().any(|p| p == provider))
     }
 }
 
-/// Saves which providers the key may use, under the same rule as the catalog it was checked
-/// against (`save_providers`). A pinned provider it denies goes back to auto.
+/// Saves what `access` denies, unless the key was switched or a fetch that began later was
+/// saved. A pinned provider it denies goes back to auto first: if that fails, nothing is saved.
+/// A fetch that failed saves an empty one, so that no panel goes on showing old marks.
 pub fn save_access(lock: &ModelsLock, dir: &Path, access: &Access) -> Result<Saved> {
     let Some(fetch) = &access.fetch else {
         return Ok(Saved::Newer);
@@ -1050,12 +1057,14 @@ pub fn save_access(lock: &ModelsLock, dir: &Path, access: &Access) -> Result<Sav
     if !fetch.has_current_key(dir)? {
         return Ok(Saved::OtherKey);
     }
-    let last = SavedList::load(dir);
-    if last.fetch.as_ref() != Some(fetch) {
+    let last = Access::load(dir, &fetch.key_id).fetch;
+    if last.is_some_and(|f| f.began_ns > fetch.began_ns && f.began_ns <= now_ns()) {
         return Ok(Saved::Newer);
     }
+    let ids = SavedList::load(dir).list.ids;
+    let saved = unpin_if(lock, dir, &ids, |id, p| access.denies(id, p))?;
     store::write_json(&dir.join(ACCESS_FILE), access)?;
-    unpin_if(lock, dir, &last.list.ids, |id, p| access.denies(id, p))
+    Ok(saved)
 }
 
 /// The files a model pick writes.
@@ -3981,8 +3990,8 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
 
         // Allowed, or not known for this model: the pin stays.
         for a in [
-            access(&fetch, "m/x", &["alibaba", "deepinfra"]),
-            access(&fetch, "m/y", &["alibaba"]),
+            access(&fetch, "m/x", &["alibaba"]),
+            access(&fetch, "m/y", &["deepinfra"]),
             Access::new(fetch.clone(), Default::default()),
         ] {
             assert_eq!(save_access(&lock, &dir, &a).unwrap(), Saved::Yes(None));
@@ -3994,27 +4003,49 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
         // Denied: back to auto, in the harness files too.
         apply_models(&lock, &dir, &pinned("m/x", "deepinfra")).unwrap();
         assert_eq!(pi_default(), "deepinfra/m/x");
-        let denied = access(&fetch, "m/x", &["alibaba"]);
+        let denied = access(&fetch, "m/x", &["deepinfra"]);
+
+        // The pin cannot be taken out of every file: nothing is saved, the access neither.
+        let patch = fs::read(dsh_patch_path(&dir)).unwrap();
+        fs::write(dsh_patch_path(&dir), "broken").unwrap();
+        let before = fs::read(dir.join(ACCESS_FILE)).unwrap();
+        assert!(save_access(&lock, &dir, &denied).is_err());
+        assert_eq!(fs::read(dir.join(ACCESS_FILE)).unwrap(), before);
+        assert_eq!(store::load_models(&dir), pinned("m/x", "deepinfra"));
+        fs::write(dsh_patch_path(&dir), patch).unwrap();
+
         assert_eq!(
             save_access(&lock, &dir, &denied).unwrap(),
             Saved::Yes(Some("deepinfra".into()))
         );
         assert_eq!(store::load_models(&dir), pick("m/x"));
         assert_eq!(pi_default(), "m/x");
-        assert!(denied.denies("m/x", "deepinfra") && !denied.denies("m/x", "alibaba"));
+        // Only what was asked about: a provider the catalog gains later is not known.
+        assert!(denied.denies("m/x", "deepinfra") && !denied.denies("m/x", "new"));
+
+        // Another panel, which has not seen this yet, cannot pin it any more.
+        let pick_it = |p: &str| Pick::new(&dir, "k1", pinned("m/x", p));
+        assert!(!pick_it("deepinfra").apply(&lock, &dir).unwrap());
+        assert_eq!(store::load_models(&dir), pick("m/x"));
+        assert_eq!(pi_default(), "m/x");
+        assert!(pick_it("alibaba").apply(&lock, &dir).unwrap());
+
+        // A later fetch that failed, even before its list was saved: old marks go, a pin stays.
+        std::thread::sleep(Duration::from_millis(2));
+        let failed = Access::new(Fetch::begin("k1"), Default::default());
+        assert_eq!(save_access(&lock, &dir, &failed).unwrap(), Saved::Yes(None));
+        assert!(!Access::load(&dir, "k1").denies("m/x", "deepinfra"));
+        assert_eq!(store::load_models(&dir), pinned("m/x", "alibaba"));
+        // The answer of the fetch before it comes too late.
+        assert_eq!(save_access(&lock, &dir, &denied).unwrap(), Saved::Newer);
 
         // Another key: k1's answer is not used, and one that arrives late is not saved.
         use_key(&dir, "k2");
         assert_eq!(Access::load(&dir, "k2"), Access::default());
         assert!(!Access::load(&dir, "k2").is_fresh());
         let before = fs::read(dir.join(ACCESS_FILE)).unwrap();
-        let late = access(&fetch, "m/x", &["deepinfra"]);
+        let late = Access::new(Fetch::begin("k1"), catalog("m/x", &["alibaba"]));
         assert_eq!(save_access(&lock, &dir, &late).unwrap(), Saved::OtherKey);
-
-        // Neither is one that belongs to an older list.
-        use_key(&dir, "k1");
-        save_model_list(&lock, &dir, &Fetch::begin("k1"), &served(&["m/x"])).unwrap();
-        assert_eq!(save_access(&lock, &dir, &late).unwrap(), Saved::Newer);
         assert_eq!(fs::read(dir.join(ACCESS_FILE)).unwrap(), before);
 
         // Kept too long to be trusted without asking again.
