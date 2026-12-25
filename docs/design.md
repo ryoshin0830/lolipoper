@@ -217,7 +217,7 @@ panes); a spinner takes its place while a fetch runs.
   until a fetch succeeds. If only the catalog fails, the models are updated and provider choices
   are hidden (see Providers).
 - **Every view shows the newest list**: panels also watch the modification times of
-  `model-list.json` and `providers-cache.json`, so a refresh in the popup, another panel, or
+  `model-list.json`, `providers-cache.json` and `provider-access.json`, so a refresh in the popup, another panel, or
   the launcher (after `Ctrl+B d` and coming back, the old panel process is still there) shows
   within half a second.
 - **One place decides what is saved**: a fetch carries its key ID and the time it began
@@ -291,22 +291,41 @@ response header `X-AIGateway-Served-Provider` names the provider that served a r
 - **Catalog fetch**: the panel fetches `/api/models` right after each successful
   `/v1/models` fetch (the model list is shown first, so a slow catalog never holds it back)
   and caches it in `providers-cache.json`, which only fills the panel until that fetch ends.
-  Providers the catalog lists as platform deployments but the gateway does not actually
-  route (every `<provider>/<model>` pin answers 404 `model_not_found`; currently `deepinfra`)
-  are dropped on fetch and when a cache is read, and a saved pin to one goes back to auto.
-  A failed catalog fetch hides every provider choice; a saved usable pin still shows in GATEWAY
+  A failed catalog fetch hides every provider choice; a saved pin still shows in GATEWAY
   and is still sent, and only a fresh catalog can drop it. When `/v1/models` itself fails, the
   catalog is not fetched and the providers on screen stay. The launch path does not fetch it
   (about 0.45 s more on every launch).
+- **Which providers the key may use**: the catalog is public, so it also names providers the
+  key may not use (the organization can turn them off in the console). A pin to one is answered
+  with 404 `model_not_found`. After the catalog the panel asks `GET /v1/models/{id}/endpoints`
+  with the key: a catalog provider missing from the answer is unavailable. No provider is ruled
+  out by name in the source (0.7.2 did that to `deepinfra`, which some keys can use).
+  - Only models that are in the key's list and have two or more providers in the catalog are
+    asked about, at most four at a time. One provider's answer for one model is not carried over
+    to another model: what a key may use can differ by model.
+  - The marks come after the list and the catalog, so neither waits for them; `r` is reported
+    as done before them.
+  - `provider-access.json` holds the answers with the `Fetch` they came from. They are read only
+    for that key, and saved under the same rules as the catalog. If they are missing, another
+    key's or over 15 minutes old, a panel fetches when it opens instead of waiting for its poll.
+  - A pinned provider that turns out unavailable goes back to auto, like one gone from the catalog.
+  - **Not known is not unavailable**: when a model cannot be checked (an error, an answer of
+    another shape or with no endpoints, an older gateway, or no provider name in common with the
+    catalog), its rows look and work as before and a pin stays. A 429, a rejected key or a lost
+    connection stops the rest of that check.
 - **A pick lands everywhere or nowhere**: `apply_models` keeps the bytes of
   `models-state.json`, `pi/models.json`, `pi/settings.json` and the dsh patch, and puts them
   back if any write fails, so Claude Code and Codex never move to a pair pi and dsh lack.
 
 **Panel**: a model one provider serves shows that provider, muted, at the right of its row,
 only when the full ID still fits. A model with two or more providers shows `自動` / `auto`
+(`自動 (2社)` / `auto (2)`, counting the usable ones, where it fits)
 there and its providers as child rows (`├ vertex`, `└ anthropic`) right under it. ↑↓ moves
 through all rows and Enter applies the row: the model row means auto, a provider row pins
-that provider. The `●` goes on the provider row when pinned. The footer's Enter label reads
+that provider. A provider the key may not use keeps its row, muted, with `利用不可` /
+`unavailable` at the right (`不可` / `n/a` where that does not fit). Enter there changes nothing and
+shows one line, `利用不可 · コンソールで許可`, until the next key; the footer's Enter label reads `不可` /
+`n/a`. The `●` goes on the provider row when pinned. The footer's Enter label reads
 `固定` / `pin` on a provider row and `自動` / `auto` on a model row that has a choice. Search
 also matches provider names. GATEWAY gets a `経由` / `Via` row under the model (the
 provider, `自動 (2社)`, or `vertex 固定`), drawn only when there is something to say; the
