@@ -1,10 +1,12 @@
-//! Lolipop! AI Gateway client. Only `GET /v1/key`, `GET /v1/models`, and the public
-//! catalog `GET /api/models` (for which providers serve each model).
+//! Lolipop! AI Gateway client. Only `GET /v1/key`, `GET /v1/models`, the public catalog
+//! `GET /api/models` (which providers serve each model), and `GET /v1/models/{id}/endpoints`
+//! (which of them the key may use).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use time::format_description::well_known::{Iso8601, Rfc3339};
 use time::{Date, OffsetDateTime, UtcOffset};
@@ -155,6 +157,14 @@ impl GatewayError {
         matches!(self, Self::Auth(_))
     }
 
+    /// How long to leave the gateway alone after a 429, in seconds.
+    pub fn rate_wait(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited(after) => Some(after.unwrap_or(120).clamp(60, 900)),
+            _ => None,
+        }
+    }
+
     /// Detailed user-facing message (add-key sheet / launch errors).
     pub fn localized(&self, ja: bool) -> String {
         let s = |j: &'static str, e: &'static str| if ja { j } else { e };
@@ -236,7 +246,8 @@ pub fn sanitize_text(s: &str, max_chars: usize) -> String {
 }
 
 /// Validates a gateway model ID against `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`
-/// (rejecting leading `-` to prevent CLI option injection, Sec #3).
+/// (rejecting leading `-` to prevent CLI option injection, Sec #3), with no empty, `.` or
+/// `..` part: the ID goes into a URL path.
 pub fn is_valid_model_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -244,6 +255,7 @@ pub fn is_valid_model_id(id: &str) -> bool {
         && id.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
         })
+        && !id.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 pub fn is_valid_api_key(key: &str) -> bool {
@@ -391,13 +403,6 @@ pub fn is_excluded_model(id: &str) -> bool {
     matches!(id, "openai/gpt-oss-20b")
 }
 
-/// Providers the public catalog lists as platform deployments but the gateway does not
-/// actually route: every `<provider>/<model>` pin answers 404 `model_not_found`. They are
-/// never offered, so a pin cannot break a harness with a model ID the gateway rejects.
-pub fn is_excluded_provider(provider: &str) -> bool {
-    matches!(provider, "deepinfra")
-}
-
 /// Models with small (~32k) context windows that may overflow Claude Code's prompt.
 pub fn is_small_context_model(id: &str) -> bool {
     id.to_ascii_lowercase().contains("qwen3-32b")
@@ -485,16 +490,6 @@ pub fn providers_for<'a>(providers: &'a Providers, id: &str) -> &'a [String] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// Drops unusable provider names from a saved or freshly fetched catalog, and models left
-/// with none so they are not offered as a choice.
-pub fn sanitize_providers(mut providers: Providers) -> Providers {
-    for names in providers.values_mut() {
-        names.retain(|p| is_valid_provider(p) && !is_excluded_provider(p));
-    }
-    providers.retain(|_, names| !names.is_empty());
-    providers
-}
-
 /// Unauthenticated `GET /api/models`, keeping only `credentialMode: platform` deployments
 /// (BYOK-only providers would fail with 403 without the user's own provider key).
 /// A catalog with nothing usable is an error, like an empty model list.
@@ -526,11 +521,71 @@ pub fn providers(base: &str) -> std::result::Result<Providers, GatewayError> {
             out.insert(m.name, names);
         }
     }
-    let out = sanitize_providers(out);
     if out.is_empty() {
         return Err(GatewayError::Http(0));
     }
     Ok(out)
+}
+
+#[derive(Deserialize)]
+struct Endpoints {
+    endpoints: Vec<Endpoint>,
+}
+
+#[derive(Deserialize)]
+struct Endpoint {
+    provider_name: String,
+}
+
+/// `/endpoints` requests in flight at once.
+const ACCESS_WORKERS: usize = 4;
+
+/// The providers in `catalog` that `key` may not use (the gateway answers a pin to one with
+/// 404), for the models of `ids` that have a choice (two or more providers); the rest are not
+/// asked about. A model that could not be checked is left out, like one with nothing denied. A
+/// rate limit, a rejected key or a broken connection ends the whole check; after a rate limit
+/// the seconds to wait come along.
+pub fn denied_providers(
+    base: &str,
+    key: &str,
+    ids: &[String],
+    catalog: &Providers,
+) -> (Providers, Option<u64>) {
+    let ask: Vec<&String> = ids
+        .iter()
+        .filter(|id| providers_for(catalog, id).len() >= 2)
+        .collect();
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new((Providers::new(), None));
+    std::thread::scope(|s| {
+        for _ in 0..ACCESS_WORKERS.min(ask.len()) {
+            s.spawn(|| {
+                while let Some(id) = ask.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match get::<Endpoints>(base, &format!("/v1/models/{id}/endpoints"), key) {
+                        Ok(res) => {
+                            let names: Vec<String> =
+                                res.endpoints.into_iter().map(|e| e.provider_name).collect();
+                            let (known, denied): (Vec<_>, Vec<_>) = providers_for(catalog, id)
+                                .iter()
+                                .cloned()
+                                .partition(|p| names.contains(p));
+                            // No name in common with the catalog: the names cannot be compared.
+                            if !known.is_empty() && !denied.is_empty() {
+                                out.lock().unwrap().0.insert(id.to_string(), denied);
+                            }
+                        }
+                        Err(GatewayError::Http(_)) => {}
+                        Err(e) => {
+                            next.store(ask.len(), Ordering::Relaxed);
+                            let wait = &mut out.lock().unwrap().1;
+                            *wait = (*wait).max(e.rate_wait());
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap()
 }
 
 const JST: UtcOffset = match UtcOffset::from_hms(9, 0, 0) {
@@ -675,6 +730,7 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn loopback_url_validation() {
@@ -781,6 +837,10 @@ mod tests {
         assert!(!is_small_context_model("claude-sonnet-5-5"));
         assert!(!is_valid_model_id("--dangerously-skip-permissions"));
         assert!(!is_valid_model_id("-m"));
+        for id in ["a/../b", "a/./b", "a/..", "a//b", "a/", ".."] {
+            assert!(!is_valid_model_id(id), "{id}");
+        }
+        assert!(is_valid_model_id("vertex/openai/gpt-5.4..x"));
         assert!(is_valid_model_id("openai/gpt-6-sol"));
     }
 
@@ -806,11 +866,8 @@ mod tests {
         assert_eq!(providers_for(&p, "claude-opus-5-5"), ["vertex"]);
         assert_eq!(
             providers_for(&p, "deepseek/deepseek-v4-1-flash-1214"),
-            ["alibaba"],
-            "deepinfra answers 404 and is not offered"
+            ["alibaba", "deepinfra"]
         );
-        assert!(is_excluded_provider("deepinfra"));
-        assert!(!is_excluded_provider("alibaba"));
         assert!(providers_for(&p, "openai/gpt-5-4").is_empty(), "BYOK only");
         assert!(providers_for(&p, "x/bad").is_empty());
         assert_eq!(
@@ -822,23 +879,114 @@ mod tests {
             "bedrock/openai/gpt-5-4"
         );
 
-        for body in [
-            r#"{"unexpected":true}"#,
-            r#"{"models":[]}"#,
-            r#"{"models":[{"name":"x/y","deployments":[{"provider":"deepinfra","credentialMode":"platform"}]}]}"#,
-        ] {
+        for body in [r#"{"unexpected":true}"#, r#"{"models":[]}"#] {
             let (base, _rx) = mock::serve(1, 200, body);
             assert_eq!(providers(&base), Err(GatewayError::Http(0)), "{body}");
         }
-        let p: Providers = [
-            ("x/y".into(), vec!["deepinfra".into()]),
-            ("x/z".into(), vec!["alibaba".into(), "deepinfra".into()]),
+    }
+
+    /// Answers `/v1/models/<id>/endpoints` from `answer`, until the test ends. Returns what was
+    /// asked for, and the most requests seen at once.
+    fn serve_endpoints(
+        answer: fn(&str) -> (u16, &'static str),
+    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let (asked, most) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicUsize::new(0)));
+        let (a, m, now) = (asked.clone(), most.clone(), Arc::new(AtomicUsize::new(0)));
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (a, m, now) = (a.clone(), m.clone(), now.clone());
+                std::thread::spawn(move || {
+                    let mut s = s.unwrap();
+                    m.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    let mut lines = BufReader::new(s.try_clone().unwrap()).lines();
+                    let line = lines.next().unwrap().unwrap();
+                    while lines.next().is_some_and(|l| !l.unwrap().is_empty()) {}
+                    let path = line.split(' ').nth(1).unwrap();
+                    let id = path
+                        .strip_prefix("/v1/models/")
+                        .and_then(|p| p.strip_suffix("/endpoints"))
+                        .unwrap()
+                        .to_string();
+                    let (status, body) = answer(&id);
+                    a.lock().unwrap().push(id);
+                    std::thread::sleep(Duration::from_millis(20));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    write!(
+                        s,
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        (base, asked, most)
+    }
+
+    #[test]
+    fn denied_providers_asks_only_about_choices_and_leaves_out_what_it_cannot_tell() {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let two = strings(&["alibaba", "deepinfra"]);
+        let mut catalog: Providers = [
+            "m/ok",
+            "m/404",
+            "m/empty",
+            "m/odd",
+            "m/names",
+            "m/not-listed",
         ]
+        .map(|m| (m.to_string(), two.clone()))
         .into();
-        assert_eq!(
-            sanitize_providers(p),
-            [("x/z".to_string(), vec!["alibaba".to_string()])].into()
+        catalog.insert(
+            "anthropic/claude-x".into(),
+            strings(&["vertex", "anthropic"]),
         );
+        catalog.insert("m/one".into(), strings(&["alibaba"]));
+        let ids = strings(&[
+            "m/ok", "m/404", "m/empty", "m/odd", "m/names", "m/one", "m/new", "claude-x",
+        ]);
+        let (base, asked, most) = serve_endpoints(|id| match id {
+            "m/ok" => (
+                200,
+                r#"{"data":{"id":"m/ok","endpoints":[{"provider_name":"alibaba","region":null}]}}"#,
+            ),
+            "claude-x" => (
+                200,
+                r#"{"data":{"endpoints":[{"provider_name":"vertex"},{"provider_name":"anthropic"}]}}"#,
+            ),
+            "m/empty" => (200, r#"{"data":{"endpoints":[]}}"#),
+            "m/odd" => (200, r#"{"data":{"endpoints":[{"name":"alibaba"}]}}"#),
+            "m/names" => (
+                200,
+                r#"{"data":{"endpoints":[{"provider_name":"Alibaba Cloud"}]}}"#,
+            ),
+            _ => (404, r#"{"error":{"code":"model_not_found"}}"#),
+        });
+        assert_eq!(
+            denied_providers(&base, "k", &ids, &catalog),
+            ([("m/ok".to_string(), strings(&["deepinfra"]))].into(), None)
+        );
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(
+            asked,
+            ["claude-x", "m/404", "m/empty", "m/names", "m/odd", "m/ok"]
+        );
+        assert!(most.load(Ordering::SeqCst) <= ACCESS_WORKERS);
+
+        // 429: nothing more is sent.
+        let many: Vec<String> = (0..40).map(|i| format!("m/{i}")).collect();
+        let catalog = many.iter().map(|m| (m.clone(), two.clone())).collect();
+        let (base, asked, most) = serve_endpoints(|_| (429, "{}"));
+        assert_eq!(
+            denied_providers(&base, "k", &many, &catalog),
+            (Providers::new(), Some(120))
+        );
+        assert!(asked.lock().unwrap().len() <= 2 * ACCESS_WORKERS);
+        assert!(most.load(Ordering::SeqCst) <= ACCESS_WORKERS);
     }
 
     #[test]

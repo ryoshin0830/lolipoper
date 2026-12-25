@@ -28,6 +28,7 @@ Supported: macOS (arm64, x64), Linux (arm64, x64, including WSL2).
 
 - 取り直すもの：モデル一覧とプロバイダー。右側のパネルで押すと、キーの残高・利用額・期限も裏で取り直します。管理トークンを登録してあれば、その費用も取り直します。どれも、取得の途中で押したときは、新しい取得は始めずにそれを待ちます。
 - モデル一覧とプロバイダーが終わると、増えた数と減った数が出ます（例：`✓ 更新済 · モデル +2 −1`）。残高や費用は、この表示より後に変わることがあります。
+- キーで使えないプロバイダーには「利用不可」と出て、選べません。ゲートウェイのコンソールで許可してから `r` を押すと、選べるようになります。
 - 失敗したときは理由が出ます。一覧は前のまま使えます。もう一度 `r` を押してください。
 - 使っているモデルが一覧から消えても、lolipoper は勝手に別のモデルに替えません。画面に知らせが出るので、`Enter` で選び直してください。
 
@@ -45,6 +46,7 @@ When the gateway's models change, press `r` in the right-side panel (`Ctrl+B l` 
 
 - What is fetched again: the model list and providers. In the right-side panel, also the key's balance, usage and expiry and, if a management token is registered, its costs, both in the background. Pressing `r` while one of these is being fetched waits for that fetch instead of starting another.
 - When the model list and providers are done, the panel says how many models came and went (e.g. `✓ Refreshed · models +2 −1`). The balance and costs may change a little after that.
+- Providers your key cannot use are marked `unavailable` and cannot be picked. Allow them in the gateway console, then press `r`.
 - If it fails, the panel says why and keeps the previous list. Press `r` again to retry.
 - If the model you are using is no longer listed, lolipoper does not switch to another one. It shows a warning; pick another model with `Enter`.
 

@@ -10,7 +10,7 @@
 use crate::browser;
 use crate::gateway::{self, BudgetState, GatewayError, KeyInfo};
 use crate::launch::{
-    self, Fetch, HarnessStatus, ModelsLock, Pick, RunningHarness, Saved, SessionSummary,
+    self, Access, Fetch, HarnessStatus, ModelsLock, Pick, RunningHarness, Saved, SessionSummary,
 };
 use crate::mgmt;
 use crate::store::{self, MgmtCache, MgmtKeyMeta, MgmtMeta, Models, SavedKey, State, StatusCache};
@@ -77,11 +77,13 @@ struct PollSchedule {
     key_failures: u32,
     auth_stopped: bool,
     last_manual_refresh: Option<Instant>,
+    /// After a 429 on the lists: this panel asks for nothing before then, not even with `r`.
+    limited_until: Option<Instant>,
 }
 
 impl PollSchedule {
-    /// Providers only come with the models fetch, so a missing providers cache fetches now
-    /// even when the launcher just wrote the list.
+    /// Providers, and which of them the key may use, only come with the models fetch, so it
+    /// runs now when either is missing or old, even when the launcher just wrote the list.
     fn new(now: Instant, has_cached_models: bool, has_cached_providers: bool) -> Self {
         Self {
             next_key_at: now,
@@ -93,6 +95,7 @@ impl PollSchedule {
             key_failures: 0,
             auth_stopped: false,
             last_manual_refresh: None,
+            limited_until: None,
         }
     }
 
@@ -120,6 +123,18 @@ impl PollSchedule {
 
     fn on_models_done(&mut self, now: Instant, ok: bool, seed: u64) {
         self.next_models_at = now + jittered(if ok { 600 } else { 180 }, seed);
+    }
+
+    fn on_lists_limited(&mut self, now: Instant, secs: u64) {
+        let until = now + Duration::from_secs(secs);
+        self.limited_until = Some(until);
+        self.next_models_at = self.next_models_at.max(until);
+    }
+
+    /// Seconds left to wait after a 429.
+    fn limited_secs(&self, now: Instant) -> Option<u64> {
+        let left = self.limited_until?.checked_duration_since(now)?;
+        (!left.is_zero()).then(|| left.as_secs().max(1))
     }
 
     fn can_manual_refresh(&self, now: Instant) -> bool {
@@ -218,8 +233,10 @@ pub struct PanelApp {
     /// Providers per model from the public catalog; empty when it could not be loaded,
     /// and then the panel looks and works as it did before providers existed.
     pub providers: gateway::Providers,
+    /// Which of them the key in use may not use, as far as the gateway could be asked.
+    pub access: Access,
     pub models_error: Option<GatewayError>,
-    /// True until both the model list and the provider catalog have answered.
+    /// True until the model list, the provider catalog and the access checks have all ended.
     pub models_fetching: bool,
     /// The lists as they were when `r` was pressed, to say what changed; `None` for the
     /// panel's own polls, which stay silent.
@@ -229,6 +246,8 @@ pub struct PanelApp {
     pub search: String,
     pub searching: bool,
     pub notice: Option<(String, bool)>,
+    /// Enter was pressed on a provider the key may not use; until the next key.
+    refused: bool,
     pub restart: Option<RestartModal>,
     pub restarting: bool,
     pub sidebar_guide: bool,
@@ -314,6 +333,7 @@ impl PanelApp {
             models_active,
             catalog,
             providers: gateway::Providers::new(),
+            access: Access::default(),
             models_error: None,
             models_fetching: false,
             before_refresh: None,
@@ -321,6 +341,7 @@ impl PanelApp {
             search: String::new(),
             searching: false,
             notice: None,
+            refused: false,
             restart: None,
             restarting: false,
             sidebar_guide: false,
@@ -460,7 +481,6 @@ impl PanelApp {
             }
             Err(e) => {
                 self.models_error = Some(e);
-                self.models_fetching = false;
                 self.before_refresh = None;
             }
         }
@@ -519,6 +539,36 @@ impl PanelApp {
                 },
                 true,
             ));
+        }
+    }
+
+    /// Shows which providers the key may not use, once that is known: the marks come after the
+    /// list and never hold it back. A pin it denies is already back to auto. This is the end of
+    /// a fetch, also of one that failed.
+    fn on_access_saved(&mut self, dir: &Path, access: Access, saved: Result<Saved>) {
+        self.models_fetching = false;
+        // `r` was pressed after the catalog had answered, so nothing was said yet.
+        if matches!(saved, Ok(Saved::Yes(_) | Saved::Newer)) {
+            self.report_refresh(!self.providers.is_empty());
+        }
+        match saved {
+            Ok(Saved::Yes(gone)) => {
+                self.access = access;
+                self.models_active = store::load_models(dir);
+                if let Some(p) = gone {
+                    self.notice = Some((
+                        if self.ja {
+                            format!("経由 {p} は利用不可になりました\n自動に戻しました")
+                        } else {
+                            format!("{p} is unavailable now\nBack to auto")
+                        },
+                        true,
+                    ));
+                }
+            }
+            Ok(Saved::Newer) => self.access = Access::load(dir, &self.key_id),
+            Ok(Saved::OtherKey) => {}
+            Err(e) => self.on_save_error(&*e),
         }
     }
 
@@ -609,6 +659,30 @@ impl PanelApp {
         self.providers_of(id).len() >= 2
     }
 
+    /// A provider row the key in use may not pin.
+    fn is_denied(&self, row: &ModelRow) -> bool {
+        matches!(row, ModelRow::Provider { model, provider, .. }
+            if self.access.denies(model, provider))
+    }
+
+    fn allow_hint(&self) -> &'static str {
+        self.s("コンソールで許可", "Allow in console")
+    }
+
+    /// `自動 (2社)`: how many providers the gateway can pick from for `id`.
+    fn auto_label(&self, id: &str) -> String {
+        let n = self
+            .providers_of(id)
+            .iter()
+            .filter(|p| !self.access.denies(id, p))
+            .count();
+        if self.ja {
+            format!("自動 ({n}社)")
+        } else {
+            format!("auto ({n})")
+        }
+    }
+
     /// The row the `●` goes on: the pinned provider's row, else the model's own row.
     fn is_row_active(&self, row: &ModelRow) -> bool {
         let m = &self.models_active;
@@ -624,13 +698,15 @@ impl PanelApp {
         }
     }
 
-    /// Muted label at the right of a model row: its one provider, or auto when it has a choice.
-    fn row_label(&self, id: &str) -> Option<String> {
-        match self.providers_of(id) {
-            [] => None,
-            [p] => Some(p.clone()),
-            _ => Some(self.s("自動", "auto").into()),
-        }
+    /// Muted label at the right of a model row: its one provider, or auto when it has a
+    /// choice, in the longest form that fits in `room` cells.
+    fn row_label(&self, id: &str, room: usize) -> Option<String> {
+        let forms = match self.providers_of(id) {
+            [] => vec![],
+            [p] => vec![p.clone()],
+            _ => vec![self.auto_label(id), self.s("自動", "auto").into()],
+        };
+        forms.into_iter().find(|l| l.width() <= room)
     }
 
     /// GATEWAY `経由` value for the active model, `None` when there is nothing to say
@@ -649,20 +725,14 @@ impl PanelApp {
         match self.providers_of(id) {
             [] => None,
             [p] => Some((p.clone(), self.theme.text_muted)),
-            ps => Some((
-                if self.ja {
-                    format!("自動 ({}社)", ps.len())
-                } else {
-                    format!("auto ({})", ps.len())
-                },
-                self.theme.text_primary,
-            )),
+            _ => Some((self.auto_label(id), self.theme.text_primary)),
         }
     }
 
     /// Footer label for Enter on the highlighted row.
     fn apply_label(&self) -> &'static str {
         match self.selected_row() {
+            Some(r) if self.is_denied(&r) => self.s("不可", "n/a"),
             Some(ModelRow::Provider { .. }) => self.s("固定", "pin"),
             Some(ModelRow::Model(id)) if self.has_choice(&id) => self.s("自動", "auto"),
             _ => self.s("適用", "apply"),
@@ -745,6 +815,7 @@ impl PanelApp {
     }
 
     pub fn on_key(&mut self, k: KeyEvent) -> PanelAction {
+        self.refused = false;
         if k.code == KeyCode::Esc && self.cancel_pick() {
             return PanelAction::None;
         }
@@ -966,6 +1037,10 @@ impl PanelApp {
             KeyCode::Enter => {
                 if let Some(row) = self.selected_row() {
                     self.notice = None;
+                    if self.is_denied(&row) {
+                        self.refused = true;
+                        return PanelAction::None;
+                    }
                     return match row {
                         ModelRow::Model(id) => PanelAction::SelectModel(id, None),
                         ModelRow::Provider {
@@ -1682,19 +1757,33 @@ impl PanelApp {
                                 self.theme.border_subtle
                             };
                             spans.push(Span::styled(glyph, glyph_st));
-                            spans.push(Span::styled(
-                                truncate_width(provider, name_w.saturating_sub(2)),
-                                primary_st,
-                            ));
+                            let w = name_w.saturating_sub(2);
+                            if self.is_denied(row) {
+                                // Said in words, so it reads the same without colours. A
+                                // narrow pane shortens the words, then the name.
+                                let long = self.s("利用不可", "unavailable");
+                                let label = if provider.width() + 1 + long.width() <= w {
+                                    long
+                                } else {
+                                    self.s("不可", "n/a")
+                                };
+                                let name = pad_col(provider, w.saturating_sub(label.width() + 1));
+                                let st = if selected == Some(i) {
+                                    self.theme.text_primary
+                                } else {
+                                    self.theme.text_muted
+                                };
+                                spans.push(Span::styled(format!("{name} {label}"), st));
+                            } else {
+                                spans.push(Span::styled(truncate_width(provider, w), primary_st));
+                            }
                             return ListItem::new(Line::from(spans));
                         }
                         ModelRow::Model(id) => id,
                     };
                     let shown = truncate_width(id, name_w);
                     // The provider goes at the right only where the whole name still fits.
-                    let label = self
-                        .row_label(id)
-                        .filter(|l| id.width() + 1 + l.width() <= name_w);
+                    let label = self.row_label(id, name_w.saturating_sub(id.width() + 1));
                     let used = shown.width();
                     if let Some((prov, rest)) = shown.split_once('/') {
                         spans.push(Span::styled(format!("{prov}/"), self.theme.text_muted));
@@ -2321,7 +2410,9 @@ impl PanelApp {
     /// stays until another model is picked.
     fn current_notices(&self) -> Vec<(String, Style)> {
         let mut out = Vec::new();
-        if let Some((txt, is_err)) = &self.notice {
+        if self.refused && self.selected_row().is_some_and(|r| self.is_denied(&r)) {
+            out.push((self.allow_hint().into(), self.theme.status_warn));
+        } else if let Some((txt, is_err)) = &self.notice {
             out.push((
                 txt.clone(),
                 if *is_err {
@@ -2653,6 +2744,9 @@ enum PanelMsg {
     /// The provider catalog, fetched after each model list that arrived (`None`: not
     /// available).
     ProvidersResult(Fetch, Option<gateway::Providers>),
+    /// Which of those providers the key may not use: the last message of every fetch, empty
+    /// when it failed. After a 429 anywhere in it, also the seconds to wait.
+    AccessResult(Access, Option<u64>),
     HarnessesDetected {
         model: String,
         harnesses: Vec<RunningHarness>,
@@ -2682,15 +2776,32 @@ fn spawn_fetch_key(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) {
 fn spawn_fetch_models(dir: PathBuf, key_id: String, tx: mpsc::Sender<PanelMsg>) {
     let fetch = Fetch::begin(&key_id);
     std::thread::spawn(move || {
+        let base = gateway::base_url();
         let res = store::get_secret_gateway(&dir, &key_id)
-            .and_then(|s| gateway::models(&gateway::base_url(), &s));
-        let ok = res.is_ok();
-        // The list goes out first, so a slow catalog never holds it back.
-        let _ = tx.send(PanelMsg::ModelsResult(fetch.clone(), res));
-        if ok {
-            let providers = gateway::providers(&gateway::base_url()).ok();
-            let _ = tx.send(PanelMsg::ProvidersResult(fetch, providers));
-        }
+            .and_then(|s| gateway::models(&base, &s).map(|list| (s, list)));
+        let (key, ids) = match res {
+            Ok((key, list)) => {
+                let ids = list.ids.clone();
+                // The list goes out first, so a slow catalog never holds it back.
+                let _ = tx.send(PanelMsg::ModelsResult(fetch.clone(), Ok(list)));
+                (key, ids)
+            }
+            Err(e) => {
+                let wait = e.rate_wait();
+                let _ = tx.send(PanelMsg::ModelsResult(fetch.clone(), Err(e)));
+                let unknown = Access::new(fetch, Default::default());
+                let _ = tx.send(PanelMsg::AccessResult(unknown, wait));
+                return;
+            }
+        };
+        let providers = gateway::providers(&base);
+        let shown = providers.as_ref().ok().cloned();
+        let _ = tx.send(PanelMsg::ProvidersResult(fetch.clone(), shown));
+        let (denied, wait) = match providers {
+            Ok(catalog) => gateway::denied_providers(&base, &key, &ids, &catalog),
+            Err(e) => (Default::default(), e.rate_wait()),
+        };
+        let _ = tx.send(PanelMsg::AccessResult(Access::new(fetch, denied), wait));
     });
 }
 
@@ -2776,6 +2887,7 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     );
     app.mgmt_cache = store::load_mgmt_cache(dir);
     app.providers = store::load_providers_cache(dir);
+    app.access = Access::load(dir, &app.key_id);
     app.select_active();
 
     let state_path = dir.join("state.json");
@@ -2783,14 +2895,20 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
     let mgmt_cache_path = dir.join("mgmt-cache.json");
     let list_path = dir.join(launch::LIST_FILE);
     let providers_path = dir.join("providers-cache.json");
+    let access_path = dir.join(launch::ACCESS_FILE);
     let mut last_state_mtime: Option<SystemTime> = store::file_mtime(&state_path);
     let mut last_models_mtime: Option<SystemTime> = store::file_mtime(&models_path);
     let mut last_mgmt_mtime: Option<SystemTime> = store::file_mtime(&mgmt_cache_path);
     let mut last_list_mtime: Option<SystemTime> = store::file_mtime(&list_path);
     let mut last_providers_mtime: Option<SystemTime> = store::file_mtime(&providers_path);
+    let mut last_access_mtime: Option<SystemTime> = store::file_mtime(&access_path);
 
     let (tx, rx) = mpsc::channel::<PanelMsg>();
-    let mut sched = PollSchedule::new(Instant::now(), has_cached_models, !app.providers.is_empty());
+    let mut sched = PollSchedule::new(
+        Instant::now(),
+        has_cached_models,
+        !app.providers.is_empty() && app.access.is_fresh(),
+    );
     // Fetched lists whose turn to be saved has not come: another process is saving.
     let mut waiting: Vec<PanelMsg> = Vec::new();
     if fresh_status {
@@ -2847,8 +2965,10 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                                 sched.key_failures = 0;
                                 sched.next_key_at = now;
                                 sched.next_models_at = now;
+                                sched.limited_until = None;
                                 // The list of the key before is not this key's.
                                 app.set_catalog(launch::saved_list(dir, new_id));
+                                app.access = Access::load(dir, new_id);
                             }
                         }
                         app.mgmt = st.mgmt;
@@ -2881,6 +3001,12 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 if pm != last_providers_mtime {
                     last_providers_mtime = pm;
                     app.set_providers(store::load_providers_cache(dir));
+                    dirty = true;
+                }
+                let am = store::file_mtime(&access_path);
+                if am != last_access_mtime {
+                    last_access_mtime = am;
+                    app.access = Access::load(dir, &app.key_id);
                     dirty = true;
                 }
             }
@@ -2938,14 +3064,16 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                     }
                     Some(Ok(false)) => {
                         app.models_active = store::load_models(dir);
-                        app.notice = Some((
+                        app.access = Access::load(dir, &app.key_id);
+                        let text = if pick.is_denied(&app.access) {
+                            app.allow_hint()
+                        } else {
                             app.s(
                                 "モデルかキーが先に変わりました\n切り替えていません",
                                 "Model or key changed elsewhere\nNot switched",
                             )
-                            .into(),
-                            true,
-                        ));
+                        };
+                        app.notice = Some((text.into(), true));
                     }
                     Some(Ok(true)) => {
                         let id = pick.models.active.clone().unwrap_or_default();
@@ -2968,7 +3096,9 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 // Lists are saved in the order they came, and never waited for here.
                 let needs_lock = matches!(
                     msg,
-                    PanelMsg::ModelsResult(_, Ok(_)) | PanelMsg::ProvidersResult(..)
+                    PanelMsg::ModelsResult(_, Ok(_))
+                        | PanelMsg::ProvidersResult(..)
+                        | PanelMsg::AccessResult(..)
                 );
                 let lock = if needs_lock {
                     match waiting
@@ -3016,17 +3146,26 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                         }
                     }
                     PanelMsg::ProvidersResult(fetch, providers) => {
-                        app.models_fetching = false;
                         let Some(lock) = lock else { continue };
                         let saved = lock.and_then(|l| {
                             launch::save_providers(&l, dir, &fetch, providers.as_ref())
                         });
                         app.on_providers_saved(dir, providers, saved);
                     }
+                    PanelMsg::AccessResult(access, wait) => {
+                        let Some(lock) = lock else { continue };
+                        let saved = lock.and_then(|l| launch::save_access(&l, dir, &access));
+                        // Another key has its own limit.
+                        if let Some(secs) = wait
+                            && !matches!(saved, Ok(Saved::OtherKey))
+                        {
+                            sched.on_lists_limited(Instant::now(), secs);
+                        }
+                        app.on_access_saved(dir, access, saved);
+                    }
                     PanelMsg::ModelsResult(fetch, Err(e)) => {
                         if fetch.key_id != app.key_id {
                             // The key changed meanwhile: `next_models_at` is already due.
-                            app.models_fetching = false;
                             continue;
                         }
                         sched.auth_stopped |= e.is_auth();
@@ -3089,7 +3228,14 @@ pub fn run(dir: &Path, mode_str: &str, _popup: bool) -> Result<()> {
                 PanelAction::Close => return Ok(()),
                 PanelAction::Refresh => {
                     let now = Instant::now();
-                    if sched.can_manual_refresh(now) {
+                    if let Some(secs) = sched.limited_secs(now) {
+                        let text = if ja {
+                            format!("レート制限中 · あと {secs} 秒")
+                        } else {
+                            format!("Rate limited · {secs}s left")
+                        };
+                        app.notice = Some((text, true));
+                    } else if sched.can_manual_refresh(now) {
                         sched.last_manual_refresh = Some(now);
                         sched.auth_stopped = false;
                         app.begin_refresh();
@@ -3192,6 +3338,13 @@ mod tests {
         assert!(s.auth_stopped);
         s.on_key_ok(now, 42);
         assert!(!s.auth_stopped && s.key_failures == 0);
+
+        // A 429 on the lists: neither the poll nor `r` before the wait is over.
+        s.next_models_at = now;
+        s.on_lists_limited(now, 60);
+        assert_eq!(s.next_models_at, now + Duration::from_secs(60));
+        assert_eq!(s.limited_secs(now + Duration::from_secs(1)), Some(59));
+        assert_eq!(s.limited_secs(now + Duration::from_secs(60)), None);
     }
 
     #[test]
@@ -3463,6 +3616,121 @@ mod tests {
         assert!(out.contains("tencent 固定"), "{out}");
     }
 
+    #[test]
+    fn a_denied_provider_is_named_marked_not_counted_and_cannot_be_picked() {
+        let ds = "deepseek/flash";
+        let names = ["alibaba", "deepinfra", "particle"].map(String::from);
+        for (theme, mode) in [
+            (Theme::light(), PanelMode::Sidebar),
+            (Theme::ansi(), PanelMode::ModelsPopup),
+            (Theme::no_color(), PanelMode::Sidebar),
+        ] {
+            let mut app = refresh_app(mode, ds, &[ds, "x/b"]);
+            app.theme = theme;
+            app.providers = [(ds.to_string(), names.to_vec())].into();
+            app.select_active();
+
+            // Not checked (yet): as before, and every provider can be picked.
+            let out = render_panel(&mut app, 60, 40);
+            assert!(out.contains("自動 (3社)") && !out.contains("不可"), "{out}");
+            app.list.select(Some(2));
+            let pin = PanelAction::SelectModel(ds.into(), Some("deepinfra".into()));
+            assert_eq!(app.on_key(key(KeyCode::Enter)), pin);
+
+            // The marks arrive: the cursor stays, and only the usable provider counts.
+            app.access = Access::new(
+                Fetch::begin("k1"),
+                [(ds.to_string(), names[1..].to_vec())].into(),
+            );
+            assert_eq!(app.list.selected(), Some(2));
+            let line = |out: &str, name: &str| {
+                let l = out.lines().find(|l| l.contains(name));
+                l.unwrap_or_else(|| panic!("{name}\n{out}")).to_string()
+            };
+            let out = render_panel(&mut app, 60, 40);
+            assert!(out.contains("自動 (1社)"), "{out}");
+            assert!(!line(&out, "├ alibaba").contains("不可"), "{out}");
+            assert!(line(&out, "├ deepinfra").contains("利用不可"), "{out}");
+            assert!(line(&out, "└ particle").contains("利用不可"), "{out}");
+            assert!(out.contains("Enter  不可"), "{out}");
+
+            // Enter: nothing is picked; a line says why, until the next key.
+            assert_eq!(app.on_key(key(KeyCode::Enter)), PanelAction::None);
+            let out = render_panel(&mut app, 60, 40);
+            assert!(out.contains("コンソールで許可"), "{out}");
+            app.on_key(key(KeyCode::Up));
+            let out = render_panel(&mut app, 60, 40);
+            assert!(!out.contains("コンソールで許可"), "{out}");
+            assert!(out.contains("Enter  固定"), "{out}");
+
+            // Every width: the row is marked, and the hint takes one line.
+            app.list.select(Some(2));
+            app.on_key(key(KeyCode::Enter));
+            for ja in [true, false] {
+                app.ja = ja;
+                let (mark, hint) = if ja {
+                    ("不可", "コンソールで許可")
+                } else {
+                    ("n/a", "in console")
+                };
+                for w in 20..60 {
+                    let out = render_panel(&mut app, w, 40);
+                    let row = line(&out, "├ deep");
+                    assert!(
+                        row.contains(mark) || row.contains("unavailable"),
+                        "{w}\n{out}"
+                    );
+                    assert!(out.contains(hint), "{w}\n{out}");
+                    assert_eq!(wrap_notice(app.allow_hint(), w as usize - 4).len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pin_the_key_may_not_use_goes_back_to_auto_and_says_so() {
+        let dir = store::tests::tmpdir("panel-access");
+        let mut app = refresh_app(PanelMode::Sidebar, "x/a", &["x/a"]);
+        app.models_active.provider = Some("p2".into());
+        let saved = Models {
+            provider: None,
+            ..app.models_active.clone()
+        };
+        store::save_models(&dir, &saved).unwrap();
+        let access = Access::new(
+            Fetch::begin("k1"),
+            [("x/a".to_string(), vec!["p2".to_string()])].into(),
+        );
+        app.on_access_saved(&dir, access.clone(), Ok(Saved::OtherKey));
+        assert_eq!(app.access, Access::default());
+        app.on_access_saved(&dir, access, Ok(Saved::Yes(Some("p2".into()))));
+        let out = render_panel(&mut app, 38, 40);
+        assert!(out.contains("経由 p2 は利用不可になりました"), "{out}");
+        assert!(out.contains("自動に戻しました"), "{out}");
+        assert!(out.contains("自動 (1社)"), "{out}");
+
+        // A fetch is running until its access checks end, whatever failed before; `r` pressed
+        // meanwhile is answered then.
+        app.models_fetching = true;
+        app.on_models(Err(GatewayError::Http(500)));
+        assert!(app.models_fetching);
+        app.on_models(list(&["x/a"]));
+        let same = app.providers.clone();
+        app.on_providers_saved(&dir, Some(same), Ok(Saved::Yes(None)));
+        assert!(app.models_fetching);
+        app.begin_refresh();
+        let unknown = Access::new(Fetch::begin("k1"), Default::default());
+        app.on_access_saved(&dir, unknown, Ok(Saved::Yes(None)));
+        assert!(!app.models_fetching);
+        let out = render_panel(&mut app, 38, 40);
+        assert!(
+            out.contains("✓ 更新済") && out.contains("自動 (2社)"),
+            "{out}"
+        );
+        assert!(!out.contains("不可"), "the old mark is gone: {out}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A panel on `ids` with `active` in use, and the providers `x/a` runs on.
     fn refresh_app(mode: PanelMode, active: &str, ids: &[&str]) -> PanelApp {
         let mut app = PanelApp::new(
@@ -3560,7 +3828,6 @@ mod tests {
             app.begin_refresh();
             app.models_fetching = true;
             app.on_models(Err(err));
-            assert!(!app.models_fetching);
             assert_eq!(app.rows().len(), 4, "models and provider rows stay");
             let out = render_panel(&mut app, 38, 40);
             assert!(out.contains(&format!("✗ 更新失敗 · {why}")), "{out}");
@@ -3682,6 +3949,7 @@ mod tests {
             for text in [
                 "✓ 更新済 · モデル +12 −3\npi・dsh はすぐ選べます\nclaude・codex は ↵ で選び再起動",
                 "経由 tencent は一覧から消えました\n自動に戻しました",
+                "経由 tencent は利用不可になりました\n自動に戻しました",
                 "⚠ 使用中のモデルが一覧にありません\n↵ で別のモデルを選んでください",
             ] {
                 let rows = wrap_notice(text, w);

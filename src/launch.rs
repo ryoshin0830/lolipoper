@@ -355,20 +355,6 @@ fn write_shell_rc_and_exec(dir: &Path, user_shell: &str) -> Result<String> {
     }
 }
 
-/// Rewrites harness files when `models-state.json` still pins a provider the gateway cannot
-/// route (e.g. after upgrading from an older lolipoper that offered it). `store::load_models`
-/// already drops the pin, so this only has to put the plain model back into pi and dsh.
-fn repair_excluded_pin(dir: &Path) {
-    let raw = store::load_models_raw(dir);
-    if raw
-        .provider
-        .as_deref()
-        .is_some_and(gateway::is_excluded_provider)
-    {
-        let _ = write_models(dir, &store::load_models(dir));
-    }
-}
-
 /// Ensures an existing `pi/models.json` always points at the current `gateway::base_url()`,
 /// preventing stale debug URLs from persisting into release launches (S-12).
 fn ensure_pi_base_url(dir: &Path) {
@@ -410,7 +396,6 @@ fn prepare(dir: &Path, user_shell: &str) -> Result<()> {
     }
     {
         let _lock = ModelsLock::wait(dir)?;
-        repair_excluded_pin(dir);
         ensure_pi_base_url(dir);
         let _ = sync_dsh(dir, None);
     }
@@ -834,10 +819,10 @@ pub fn switch_key(dir: &Path, state: &mut State, id: &str) -> Result<()> {
     state.save(dir)
 }
 
-/// What became of a fetched list or catalog.
+/// What became of a fetched list, catalog or access.
 #[derive(Debug, PartialEq)]
 pub enum Saved {
-    /// Written. For a catalog: the pinned provider it no longer has, now back to auto.
+    /// Written. For a catalog or access: the pinned provider it rules out, now back to auto.
     Yes(Option<String>),
     /// A newer list is already there; nothing was written.
     Newer,
@@ -907,13 +892,19 @@ impl Pick {
     }
 
     /// False, and nothing is written, if the key or the choice changed since the pick (it may
-    /// have waited for the lock).
+    /// have waited for the lock), or another panel has learnt that the key may not use it.
     pub fn apply(&self, lock: &ModelsLock, dir: &Path) -> Result<bool> {
         let key_id = State::load(dir)?.last.unwrap_or_default();
-        if (key_id, store::load_models(dir)) != self.over {
+        let denied = self.is_denied(&Access::load(dir, &key_id));
+        if denied || (key_id, store::load_models(dir)) != self.over {
             return Ok(false);
         }
         apply_models(lock, dir, &self.models).map(|()| true)
+    }
+
+    pub fn is_denied(&self, access: &Access) -> bool {
+        let m = &self.models;
+        matches!((&m.active, &m.provider), (Some(id), Some(p)) if access.denies(id, p))
     }
 }
 
@@ -982,32 +973,98 @@ pub fn save_providers(
     if last.fetch.as_ref() != Some(fetch) {
         return Ok(Saved::Newer);
     }
-    let Some(providers) = providers.cloned().map(gateway::sanitize_providers) else {
+    let Some(providers) = providers else {
         return Ok(Saved::Yes(None));
     };
-    store::save_providers_cache(dir, &providers)?;
-    let saved = store::load_models_raw(dir);
-    let Some(auto) = without_gone_provider(&saved, &last.list.ids, &providers) else {
+    store::save_providers_cache(dir, providers)?;
+    unpin_if(lock, dir, &last.list.ids, |id, p| {
+        !gateway::providers_for(providers, id).contains(p)
+    })
+}
+
+/// Back to auto when `gone` says so of the model and provider saved now. A model that is not
+/// in `ids` any more keeps its pair: the user is asked to pick again.
+fn unpin_if(
+    lock: &ModelsLock,
+    dir: &Path,
+    ids: &[String],
+    gone: impl FnOnce(&str, &String) -> bool,
+) -> Result<Saved> {
+    let saved = store::load_models(dir);
+    let (Some(id), Some(p)) = (&saved.active, &saved.provider) else {
         return Ok(Saved::Yes(None));
+    };
+    if !ids.contains(id) || !gone(id, p) {
+        return Ok(Saved::Yes(None));
+    }
+    let auto = Models {
+        provider: None,
+        ..saved.clone()
     };
     apply_models(lock, dir, &auto)?;
     Ok(Saved::Yes(saved.provider))
 }
 
-/// `m` without its pinned provider, when the catalog no longer lists that for the model.
-/// A model that is gone from `ids` keeps its pair: the user is asked to pick again.
-pub fn without_gone_provider(
-    m: &Models,
-    ids: &[String],
-    providers: &gateway::Providers,
-) -> Option<Models> {
-    let (id, p) = (m.active.as_ref()?, m.provider.as_ref()?);
-    (ids.contains(id)
-        && (gateway::is_excluded_provider(p) || !gateway::providers_for(providers, id).contains(p)))
-    .then(|| Models {
-        provider: None,
-        ..m.clone()
-    })
+pub const ACCESS_FILE: &str = "provider-access.json";
+/// Older than this, saved access is still shown but checked again at once.
+const ACCESS_FRESH_NS: u64 = 900 * 1_000_000_000;
+
+/// `provider-access.json`: the providers one key may not use, by model. Only what the gateway
+/// was asked about and denied is here; anything else is not known to be unavailable.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Access {
+    fetch: Option<Fetch>,
+    denied: gateway::Providers,
+}
+
+impl Access {
+    pub fn new(fetch: Fetch, denied: gateway::Providers) -> Self {
+        Self {
+            fetch: Some(fetch),
+            denied,
+        }
+    }
+
+    /// What was saved for `key_id`; nothing is known from another key's.
+    pub fn load(dir: &Path, key_id: &str) -> Self {
+        store::read_json::<Self>(&dir.join(ACCESS_FILE))
+            .filter(|a| a.fetch.as_ref().is_some_and(|f| f.key_id == key_id))
+            .unwrap_or_default()
+    }
+
+    pub fn is_fresh(&self) -> bool {
+        self.fetch.as_ref().is_some_and(|f| {
+            now_ns()
+                .checked_sub(f.began_ns)
+                .is_some_and(|age| age < ACCESS_FRESH_NS)
+        })
+    }
+
+    pub fn denies(&self, id: &str, provider: &str) -> bool {
+        self.denied
+            .get(id)
+            .is_some_and(|ps| ps.iter().any(|p| p == provider))
+    }
+}
+
+/// Saves what `access` denies, unless the key was switched or a fetch that began later was
+/// saved. A pinned provider it denies goes back to auto first: if that fails, nothing is saved.
+/// A fetch that failed saves an empty one, so that no panel goes on showing old marks.
+pub fn save_access(lock: &ModelsLock, dir: &Path, access: &Access) -> Result<Saved> {
+    let Some(fetch) = &access.fetch else {
+        return Ok(Saved::Newer);
+    };
+    if !fetch.has_current_key(dir)? {
+        return Ok(Saved::OtherKey);
+    }
+    let last = Access::load(dir, &fetch.key_id).fetch;
+    if last.is_some_and(|f| f.began_ns > fetch.began_ns && f.began_ns <= now_ns()) {
+        return Ok(Saved::Newer);
+    }
+    let ids = SavedList::load(dir).list.ids;
+    let saved = unpin_if(lock, dir, &ids, |id, p| access.denies(id, p))?;
+    store::write_json(&dir.join(ACCESS_FILE), access)?;
+    Ok(saved)
 }
 
 /// The files a model pick writes.
@@ -1082,7 +1139,6 @@ fn launch_pick(prev: Models, ids: &[String]) -> Models {
         active: kept.or(pick_models(ids).active),
         fetched: !ids.is_empty(),
     }
-    .sanitized()
 }
 
 pub fn prepare_session(dir: &Path) -> Result<()> {
@@ -3901,31 +3957,106 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
         );
 
         // A model that is gone altogether keeps its pair: the user picks.
-        let gone = pinned("m/z", "p1");
-        assert_eq!(without_gone_provider(&gone, &ids(&["m/x"]), &now), None);
+        store::save_models(&dir, &pinned("m/z", "p1")).unwrap();
+        let saved = save_providers(&lock, &dir, &fetch, Some(&now)).unwrap();
+        assert_eq!(saved, Saved::Yes(None));
+        assert_eq!(store::load_models(&dir), pinned("m/z", "p1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        // An unroutable provider is dropped even if an old catalog still lists it, and
-        // save_providers clears the pin from the stored models and harness files.
-        let blocked = pinned("m/x", "deepinfra");
-        let old = catalog("m/x", &["alibaba", "deepinfra"]);
+    #[test]
+    fn a_denied_provider_is_unpinned_for_its_own_key_only() {
+        let dir = store::tests::tmpdir("access");
+        use_key(&dir, "k1");
+        let pinned = |m: &str, p: &str| Models {
+            provider: Some(p.into()),
+            ..pick(m)
+        };
+        let lock = ModelsLock::wait(&dir).unwrap();
+        store::save_models(&dir, &pinned("m/x", "deepinfra")).unwrap();
+        let fetch = Fetch::begin("k1");
+        save_model_list(&lock, &dir, &fetch, &served(&["m/x", "m/y"])).unwrap();
+        let cat = catalog("m/x", &["alibaba", "deepinfra"]);
         assert_eq!(
-            without_gone_provider(&blocked, &ids(&["m/x"]), &old),
-            Some(pick("m/x"))
+            save_providers(&lock, &dir, &fetch, Some(&cat)).unwrap(),
+            Saved::Yes(None)
         );
-        store::save_models(&dir, &pinned("m/x", "alibaba")).unwrap();
-        fs::write(
-            dir.join("models-state.json"),
-            r#"{"active":"m/x","provider":"deepinfra","fetched":true}"#,
-        )
-        .unwrap();
-        let saved = save_providers(&lock, &dir, &fetch, Some(&old)).unwrap();
-        assert_eq!(saved, Saved::Yes(Some("deepinfra".into())));
+        let pi_default = || {
+            store::read_json::<serde_json::Value>(&dir.join("pi/settings.json")).unwrap()
+                ["defaultModel"]
+                .clone()
+        };
+        let access = |f: &Fetch, m: &str, ps: &[&str]| Access::new(f.clone(), catalog(m, ps));
+
+        // Allowed, or not known for this model: the pin stays.
+        for a in [
+            access(&fetch, "m/x", &["alibaba"]),
+            access(&fetch, "m/y", &["deepinfra"]),
+            Access::new(fetch.clone(), Default::default()),
+        ] {
+            assert_eq!(save_access(&lock, &dir, &a).unwrap(), Saved::Yes(None));
+            assert_eq!(store::load_models(&dir), pinned("m/x", "deepinfra"));
+            assert!(!a.denies("m/x", "deepinfra"));
+            assert!(Access::load(&dir, "k1") == a && a.is_fresh());
+        }
+
+        // Denied: back to auto, in the harness files too.
+        apply_models(&lock, &dir, &pinned("m/x", "deepinfra")).unwrap();
+        assert_eq!(pi_default(), "deepinfra/m/x");
+        let denied = access(&fetch, "m/x", &["deepinfra"]);
+
+        // The pin cannot be taken out of every file: nothing is saved, the access neither.
+        let patch = fs::read(dsh_patch_path(&dir)).unwrap();
+        fs::write(dsh_patch_path(&dir), "broken").unwrap();
+        let before = fs::read(dir.join(ACCESS_FILE)).unwrap();
+        assert!(save_access(&lock, &dir, &denied).is_err());
+        assert_eq!(fs::read(dir.join(ACCESS_FILE)).unwrap(), before);
+        assert_eq!(store::load_models(&dir), pinned("m/x", "deepinfra"));
+        fs::write(dsh_patch_path(&dir), patch).unwrap();
+
+        assert_eq!(
+            save_access(&lock, &dir, &denied).unwrap(),
+            Saved::Yes(Some("deepinfra".into()))
+        );
         assert_eq!(store::load_models(&dir), pick("m/x"));
-        let raw = store::read_json::<serde_json::Value>(&dir.join("models-state.json"));
-        assert_eq!(
-            raw,
-            Some(serde_json::json!({"active":"m/x","fetched":true}))
+        assert_eq!(pi_default(), "m/x");
+        // Only what was asked about: a provider the catalog gains later is not known.
+        assert!(denied.denies("m/x", "deepinfra") && !denied.denies("m/x", "new"));
+
+        // Another panel, which has not seen this yet, cannot pin it any more.
+        let pick_it = |p: &str| Pick::new(&dir, "k1", pinned("m/x", p));
+        assert!(!pick_it("deepinfra").apply(&lock, &dir).unwrap());
+        assert_eq!(store::load_models(&dir), pick("m/x"));
+        assert_eq!(pi_default(), "m/x");
+        assert!(pick_it("alibaba").apply(&lock, &dir).unwrap());
+
+        // A later fetch that failed, even before its list was saved: old marks go, a pin stays.
+        std::thread::sleep(Duration::from_millis(2));
+        let failed = Access::new(Fetch::begin("k1"), Default::default());
+        assert_eq!(save_access(&lock, &dir, &failed).unwrap(), Saved::Yes(None));
+        assert!(!Access::load(&dir, "k1").denies("m/x", "deepinfra"));
+        assert_eq!(store::load_models(&dir), pinned("m/x", "alibaba"));
+        // The answer of the fetch before it comes too late.
+        assert_eq!(save_access(&lock, &dir, &denied).unwrap(), Saved::Newer);
+
+        // Another key: k1's answer is not used, and one that arrives late is not saved.
+        use_key(&dir, "k2");
+        assert_eq!(Access::load(&dir, "k2"), Access::default());
+        assert!(!Access::load(&dir, "k2").is_fresh());
+        let before = fs::read(dir.join(ACCESS_FILE)).unwrap();
+        let late = Access::new(Fetch::begin("k1"), catalog("m/x", &["alibaba"]));
+        assert_eq!(save_access(&lock, &dir, &late).unwrap(), Saved::OtherKey);
+        assert_eq!(fs::read(dir.join(ACCESS_FILE)).unwrap(), before);
+
+        // Kept too long to be trusted without asking again.
+        let old = Access::new(
+            Fetch {
+                key_id: "k1".into(),
+                began_ns: now_ns() - ACCESS_FRESH_NS - 1,
+            },
+            Default::default(),
         );
+        assert!(!old.is_fresh());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4215,58 +4346,6 @@ echo '{"models":[{"slug":"a","display_name":"A","support_verbosity":true}]}'
             )
             .is_err()
         );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn an_old_excluded_pin_is_repaired_in_pi_and_dsh_files() {
-        let dir = store::tests::tmpdir("repair-excluded-pin");
-        fs::create_dir_all(dir.join("pi")).unwrap();
-        fs::create_dir_all(dir.join("dsh")).unwrap();
-        fs::write(
-            dir.join("models-state.json"),
-            r#"{"active":"m/x","provider":"deepinfra","fetched":true}"#,
-        )
-        .unwrap();
-        store::write_json(
-            &dir.join("pi/models.json"),
-            &serde_json::json!({"providers":{"lolipop":{"models":[
-                {"id":"m/x"},{"id":"deepinfra/m/x"}
-            ]}}}),
-        )
-        .unwrap();
-        store::write_json(
-            &dir.join("pi/settings.json"),
-            &serde_json::json!({"defaultProvider":"lolipop","defaultModel":"deepinfra/m/x"}),
-        )
-        .unwrap();
-        store::write_json(
-            &dsh_patch_path(&dir),
-            &serde_json::json!([
-                {"id":"llm-pi-ai","config":{"providers":{"lolipop":{"models":[
-                    {"id":"m/x"},{"id":"deepinfra/m/x"}
-                ]}}}},
-                {"id":"agent-default-model","config":{"provider":"lolipop","model":"deepinfra/m/x"}}
-            ]),
-        )
-        .unwrap();
-        repair_excluded_pin(&dir);
-        let models = store::load_models(&dir);
-        assert_eq!(models.provider, None);
-        assert_eq!(models.routed().as_deref(), Some("m/x"));
-        let settings =
-            store::read_json::<serde_json::Value>(&dir.join("pi/settings.json")).unwrap();
-        assert_eq!(settings["defaultModel"], "m/x");
-        let dsh = store::read_json::<serde_json::Value>(&dsh_patch_path(&dir)).unwrap();
-        assert_eq!(dsh[1]["config"]["model"], "m/x");
-        let pi = store::read_json::<serde_json::Value>(&dir.join("pi/models.json")).unwrap();
-        let pi_ids: Vec<_> = pi["providers"]["lolipop"]["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|m| m["id"].as_str())
-            .collect();
-        assert_eq!(pi_ids, ["m/x"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
