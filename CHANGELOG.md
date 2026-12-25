@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/ryoshin0830/lolipoper/compare/v0.7.2...v0.8.0) (2026-12-25)
+
+
+### Features
+
+* **providers:** mark providers the key cannot use as unavailable ([7bb5413](https://github.com/ryoshin0830/lolipoper/commit/7bb5413c461bf5b8edacb254642bf404a0fc29ec))
+* **providers:** mark providers the key cannot use as unavailable ([fb500b2](https://github.com/ryoshin0830/lolipoper/commit/fb500b2be7771e9653128803afd7b12ffdfe2bd8)), closes [#37](https://github.com/ryoshin0830/lolipoper/issues/37)
+
+
+### Bug Fixes
+
+* **providers:** keep access marks and pins in step ([9db3cd8](https://github.com/ryoshin0830/lolipoper/commit/9db3cd8ac7f240b126021c39891dd176889d61af)), closes [#37](https://github.com/ryoshin0830/lolipoper/issues/37)
+
 ## [0.7.2](https://github.com/ryoshin0830/lolipoper/compare/v0.7.1...v0.7.2) (2026-12-24)
 
 
